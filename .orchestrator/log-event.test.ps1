@@ -322,6 +322,9 @@ if (Test-Path -LiteralPath $failure) { throw (Get-Content -LiteralPath $failure 
     $identity.Replace(',"head":',',"head":null,"head":')
     ('[' + $identity + ']')
     $identity.Replace('908101','908101.0')
+    $identity.Replace($landingParams.LandedHead,($landingParams.LandedHead+'\u0000'))
+    $identity.Replace('"landed"','"landed\u0000"')
+    $identity.Replace('"head"','"head\u0000"')
   )
   foreach ($bad in $controls) {
     Set-Content -LiteralPath $history -Value $bad

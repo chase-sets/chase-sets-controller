@@ -1108,14 +1108,16 @@ function Test-RecordedLandingIdentity([System.Text.Json.JsonElement]$Row,[int]$N
   $kindMatches = $headMatches = $prMatches = $false
   foreach ($property in $Row.EnumerateObject()) {
     if (-not $names.Add($property.Name)) { return $false }
-    switch -CaseSensitive ($property.Name) {
-      'kind' { $kindMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.GetString() -ceq 'landed' }
-      'head' { $headMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.GetString() -ceq $Head }
-      'pr' {
-        $n = 0
-        $prMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and
-          $property.Value.TryGetInt32([ref]$n) -and $n -eq $Number
-      }
+    # PowerShell's case-sensitive string comparisons can ignore characters
+    # such as NUL; the JSON comparisons are ordinal on the decoded strings.
+    if ($property.NameEquals('kind')) {
+      $kindMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.ValueEquals('landed')
+    } elseif ($property.NameEquals('head')) {
+      $headMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.ValueEquals($Head)
+    } elseif ($property.NameEquals('pr')) {
+      $n = 0
+      $prMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and
+        $property.Value.TryGetInt32([ref]$n) -and $n -eq $Number
     }
   }
   return ($kindMatches -and $headMatches -and $prMatches)
