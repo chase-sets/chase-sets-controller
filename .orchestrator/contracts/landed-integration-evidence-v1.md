@@ -16,6 +16,15 @@ an unclassified target defaults to INDETERMINATE and refuses the entire apply.
 The plan records observation, never terminal authority, and is not an input
 to replay. A fresh invocation always recollects and validates the census.
 
+The `log-event.ps1 -Kind landed` caller records the landing before starting the
+census. If native mergeability is unresolved, it reports
+`LANDED_ROW_RECORDED_CENSUS_DEFERRED`; other census exceptions report
+`LANDED_ROW_RECORDED_CENSUS_FAILED` with the original reason. Both remain
+failures of the follow-up, not of the durable landing write. They do not
+start a background retry. Once the cause clears, retry the same PR and
+landed head: the writer returns the original row and runs a fresh census
+without appending another landing. Existing history is not rewritten.
+
 MISSING_WORKTREE retains that complete plan, then returns the named
 `CENSUS_UNKNOWN_WORKTREE_<pr>` refusal with no mutation rows or launches.
 Controller-file targets never enter the product launcher or no-owner claim;

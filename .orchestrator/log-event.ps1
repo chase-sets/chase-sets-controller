@@ -1099,10 +1099,43 @@ if ($strictController -and -not $controllerCorrection) {
 # resolved exactly as the append below resolves it.
 $integrationDuplicate = $false
 $laneTimeAlreadyRecorded = $false
+$recordedLandingLine = $null
 $targetParent = Split-Path -Parent ([IO.Path]::GetFullPath($target))
+
+function Find-RecordedLanding([string]$Path,[int]$Number,[string]$Head) {
+  try {
+    $stream = [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+  } catch [IO.FileNotFoundException] {
+    return
+  }
+  try {
+    if ($stream.Length -eq 0) { return }
+    $stream.Position = $stream.Length - 1
+    if ($stream.ReadByte() -ne 10) { throw 'LANDED_HISTORY_UNTERMINATED: refusing to append or retry' }
+    $stream.Position = 0
+    $reader = [IO.StreamReader]::new($stream)
+    try {
+      while ($null -ne ($priorLine = $reader.ReadLine())) {
+        # The canonical logger emits the ASCII hex SHA literally. Parse only
+        # possible matches; do not materialize the ledger under its writer lock.
+        if (-not $priorLine.Contains($Head,[StringComparison]::Ordinal)) { continue }
+        $prior = $priorLine | ConvertFrom-Json -DateKind String
+        if ($prior.kind -ceq 'landed' -and $prior.head -ceq $Head -and
+            (Test-SupportedPositivePr $prior.pr) -and [int]$prior.pr -eq $Number) {
+          return $priorLine
+        }
+      }
+    } finally { $reader.Dispose() }
+  } finally { $stream.Dispose() }
+}
+
 Invoke-WithOrchestrationLogLock -Root $targetParent -Body {
   if (-not (Test-Path -LiteralPath $targetParent -PathType Container)) {
     throw "log target parent does not exist: $targetParent"
+  }
+  if ($Kind -ceq 'landed') {
+    $script:recordedLandingLine = Find-RecordedLanding ([IO.Path]::GetFullPath($target)) ([int]$rawPr) $LandedHead
+    if ($null -ne $script:recordedLandingLine) { return }
   }
   if ($controllerPrelogVoid -or ($strictController -and $Kind -ceq 'dispatch') -or ($DispatchRoutingSchema -ceq 'watchdog-dispatch-routing/v3' -and $StrictControllerLaunch)) {
     # Read once under the same append lock as v3 publication. A refusal and a
@@ -1319,9 +1352,20 @@ if ($boardEnabled) {
   }
 }
 
+if ($recordedLandingLine) { $line = $recordedLandingLine }
 Write-Output $line
 if ($Kind -ceq 'landed') {
   $censusArguments=@{LandedPr=[int]$rawPr;LandedHead=$LandedHead;HistoryPath=$target;RuntimeRoot=(Split-Path -Parent ([IO.Path]::GetFullPath($target)))}
   if ($LandedIntegrationFixture) {$censusArguments.FixturePath=$LandedIntegrationFixture;$censusArguments.SynchronousDispatch=$true}
-  & $LandedIntegrationScript @censusArguments | Write-Output
+  try {
+    & $LandedIntegrationScript @censusArguments | Write-Output
+  } catch {
+    $cause = $_.Exception
+    $status = if ($cause.Message -ceq 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY') {
+      'LANDED_ROW_RECORDED_CENSUS_DEFERRED'
+    } else {
+      'LANDED_ROW_RECORDED_CENSUS_FAILED'
+    }
+    throw [InvalidOperationException]::new("${status}: landing $rawPr/$LandedHead is recorded; census incomplete: $($cause.Message)",$cause)
+  }
 }

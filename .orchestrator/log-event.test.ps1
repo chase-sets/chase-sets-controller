@@ -1,4 +1,4 @@
-[CmdletBinding()]param([switch]$AuthorityOnly,[switch]$RetiredOnly,[switch]$StrictOnly,[switch]$CapacityOnly,[switch]$BoardOnly,[switch]$ToddActionOnly)
+[CmdletBinding()]param([switch]$AuthorityOnly,[switch]$RetiredOnly,[switch]$StrictOnly,[switch]$CapacityOnly,[switch]$BoardOnly,[switch]$ToddActionOnly,[switch]$LandedOnly)
 if($CapacityOnly){& (Join-Path $PSScriptRoot 'dispatch-routing-data.test.ps1') -Case capacity-logger;return}
 $ErrorActionPreference='Stop';$logger=Join-Path $PSScriptRoot 'log-event.ps1';$root=Join-Path ([IO.Path]::GetTempPath()) ('log-event-test-'+[guid]::NewGuid().ToString('N'))
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
@@ -269,7 +269,55 @@ function Test-ToddActionLogger {
   Assert-Log (-not(Test-Path -LiteralPath $boardMarker)) 'a todd-action refusal moved the delivery board'
   Write-Output "PASS #9228 todd-action/v1: closed row, latest-state appends, two actions per issue, no board move; $($refusals.Count) omitted/one-field-mismatch/extra/foreign/rebound refusals append nothing"
 }
+function Test-LandedRetry {
+  $history=Join-Path $root 'landed.jsonl'
+  $stub=Join-Path $root 'census.ps1'
+  $failure=Join-Path $root 'census-error.txt'
+  Set-Content -LiteralPath $stub -Value @'
+param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot)
+$rows=@(Get-Content -LiteralPath $HistoryPath | ForEach-Object { $_ | ConvertFrom-Json } |
+  Where-Object { $_.kind -ceq 'landed' -and $_.pr -eq $LandedPr -and $_.head -ceq $LandedHead })
+if ($rows.Count -ne 1) { throw "fixture expected one durable row before census, got $($rows.Count)" }
+$failure=Join-Path $RuntimeRoot 'census-error.txt'
+if (Test-Path -LiteralPath $failure) { throw (Get-Content -LiteralPath $failure -Raw).Trim() }
+'synthetic-census-complete'
+'@
+  $landingParams=@{Log='dispatch';Kind='landed';Pr=908101;LandedHead=('a'*40);OutFile=$history;NoBoard=$true;LandedIntegrationScript=$stub}
+  Set-Content -LiteralPath $failure -Value 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'
+  $deferred=''
+  try { & $logger @landingParams | Out-Null } catch { $deferred=$_.Exception.Message }
+  $first=[IO.File]::ReadAllText($history)
+  $row=$first|ConvertFrom-Json
+  Assert-Log ($row.pr -eq $landingParams.Pr -and $row.head -ceq $landingParams.LandedHead) 'deferred census lost the landing'
+
+  Set-Content -LiteralPath $failure -Value 'fixture TLS handshake failure'
+  $failed=''
+  try { & $logger @landingParams | Out-Null } catch { $failed=$_.Exception.Message }
+  Assert-Log ([IO.File]::ReadAllText($history) -ceq $first) 'same landing appended a duplicate after census failure'
+  Assert-Log ($deferred -cmatch '^LANDED_ROW_RECORDED_CENSUS_DEFERRED:.*CENSUS_UNKNOWN_NATIVE_MERGEABILITY') 'unknown mergeability was not distinguished from append failure'
+  Assert-Log ($failed -cmatch '^LANDED_ROW_RECORDED_CENSUS_FAILED:.*fixture TLS handshake failure') 'other follow-up failure was hidden or marked transient'
+
+  Remove-Item -LiteralPath $failure
+  $retry=@(& $logger @landingParams)
+  Assert-Log ($retry.Count -eq 2 -and $retry[0] -ceq $first.TrimEnd("`r","`n") -and $retry[1] -ceq 'synthetic-census-complete') 'retry did not return the original row and complete the census'
+  Assert-Log ([IO.File]::ReadAllText($history) -ceq $first) 'successful retry touched historical bytes'
+
+  $changed=$landingParams.Clone();$changed.LandedHead='b'*40
+  & $logger @changed | Out-Null
+  $changed=$landingParams.Clone();$changed.Pr++
+  & $logger @changed | Out-Null
+  $actual=@(Get-Content -LiteralPath $history | ForEach-Object { $_ | ConvertFrom-Json })
+  Assert-Log ($actual.Count -eq 3 -and $actual[1].head -ceq ('b'*40) -and $actual[2].pr -eq 908102) 'deduplication suppressed a different PR or head'
+
+  [IO.File]::AppendAllText($history,'{"kind":')
+  $partial=[IO.File]::ReadAllText($history)
+  Assert-Refused { & $logger @landingParams | Out-Null } '^LANDED_HISTORY_UNTERMINATED'
+  Assert-Log ([IO.File]::ReadAllText($history) -ceq $partial) 'partial history changed on refusal'
+  Write-Output 'PASS landed retry preserves one row per PR/head and keeps census failures visible'
+}
+
 try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'events.jsonl';$head='a'*40
+  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly -and -not $ToddActionOnly){Test-LandedRetry;if($LandedOnly){return}}
   if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly){Test-ToddActionLogger;if($ToddActionOnly){return}}
   $snapshot=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'controller-skills/model-routing/capability-matrix.json') | ConvertFrom-Json
   $fixture=New-RoutingMatrixFixture -Root (Join-Path $root 'routing-state') -Snapshot $snapshot -BenchmarkRows @(New-RoutingCostBenchmarkRows)
