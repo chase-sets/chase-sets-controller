@@ -1,4 +1,4 @@
-[CmdletBinding()]param([switch]$AuthorityOnly,[switch]$RetiredOnly,[switch]$StrictOnly,[switch]$CapacityOnly,[switch]$BoardOnly,[switch]$ToddActionOnly,[switch]$LandedOnly)
+[CmdletBinding()]param([switch]$AuthorityOnly,[switch]$RetiredOnly,[switch]$StrictOnly,[switch]$CapacityOnly,[switch]$BoardOnly,[switch]$ToddActionOnly,[switch]$LandedOnly,[switch]$LandedSharingOnly)
 if($CapacityOnly){& (Join-Path $PSScriptRoot 'dispatch-routing-data.test.ps1') -Case capacity-logger;return}
 $ErrorActionPreference='Stop';$logger=Join-Path $PSScriptRoot 'log-event.ps1';$root=Join-Path ([IO.Path]::GetTempPath()) ('log-event-test-'+[guid]::NewGuid().ToString('N'))
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
@@ -313,11 +313,63 @@ if (Test-Path -LiteralPath $failure) { throw (Get-Content -LiteralPath $failure 
   $partial=[IO.File]::ReadAllText($history)
   Assert-Refused { & $logger @landingParams | Out-Null } '^LANDED_HISTORY_UNTERMINATED'
   Assert-Log ([IO.File]::ReadAllText($history) -ceq $partial) 'partial history changed on refusal'
+
+  Set-Content -LiteralPath $stub -Value "'synthetic-census-complete'"
+  $identity = '{"kind":"landed","pr":908101,"head":"' + $landingParams.LandedHead + '"}'
+  $controls = @(
+    $identity.Replace('908101','"908101"')
+    $identity.Replace('"kind":"landed"','"kind":["landed"]')
+    $identity.Replace(',"head":',',"head":null,"head":')
+    ('[' + $identity + ']')
+    $identity.Replace('908101','908101.0')
+  )
+  foreach ($bad in $controls) {
+    Set-Content -LiteralPath $history -Value $bad
+    $result = @(& $logger @landingParams)
+    $rows = @(Get-Content -LiteralPath $history)
+    Assert-Log ($rows.Count -eq 2 -and $rows[0] -ceq $bad -and $result[0] -ceq $rows[1]) 'noncanonical identity suppressed the canonical landing'
+    $newRow = $rows[1] | ConvertFrom-Json
+    Assert-Log ($newRow.pr -is [long] -and $newRow.pr -eq 908101 -and $newRow.head -ceq $landingParams.LandedHead) 'canonical landing has unexpected identity'
+  }
   Write-Output 'PASS landed retry preserves one row per PR/head and keeps census failures visible'
 }
 
+function Test-LandedSharingRetry {
+  if (-not $IsWindows) { return }
+  $stub = Join-Path $root 'landed-sharing-census.ps1'
+  Set-Content -LiteralPath $stub -Value @'
+param($RuntimeRoot)
+[IO.File]::AppendAllText((Join-Path $RuntimeRoot 'landed-sharing-census.txt'),"called`n")
+'fixture-census-complete'
+'@
+  $marker = Join-Path $root 'landed-sharing-census.txt'
+  $history = Join-Path $root 'landed-sharing.jsonl'
+  [IO.File]::WriteAllText($history,'')
+  $landingParams=@{Log='dispatch';Kind='landed';Pr=908103;LandedHead=('c'*40);OutFile=$history;NoBoard=$true;LandedIntegrationScript=$stub}
+  $exclusive = [IO.File]::Open($history,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+  $child = [PowerShell]::Create()
+  try {
+    [void]$child.AddScript({ param($Handle) [Threading.Thread]::Sleep(1500); $Handle.Dispose() }).AddArgument($exclusive)
+    $async = $child.BeginInvoke()
+    try { $result = @(& $logger @landingParams) }
+    finally { [void]$child.EndInvoke($async) }
+  } finally { $child.Dispose(); $exclusive.Dispose() }
+  Assert-Log ($result.Count -eq 2 -and $result[1] -ceq 'fixture-census-complete') 'transient exclusive handle lost the landed write or census'
+  Assert-Log (@(Get-Content -LiteralPath $history).Count -eq 1) 'transient sharing retry did not record exactly one row'
+
+  $before = [IO.File]::ReadAllText($history)
+  $exclusive = [IO.File]::Open($history,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  try { Assert-Refused { & $logger @landingParams | Out-Null } '^ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED' }
+  finally { $timer.Stop(); $exclusive.Dispose() }
+  Assert-Log ($timer.Elapsed.TotalSeconds -ge 29 -and $timer.Elapsed.TotalSeconds -lt 35) 'landed sharing retry exceeded the governed budget'
+  Assert-Log (([IO.File]::ReadAllText($history) -ceq $before) -and @(Get-Content -LiteralPath $marker).Count -eq 1) 'sharing exhaustion changed the ledger or ran a second census'
+  Write-Output 'PASS landed sharing transient and exhausted paths use the governed open budget'
+}
+
 try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'events.jsonl';$head='a'*40
-  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly -and -not $ToddActionOnly){Test-LandedRetry;if($LandedOnly){return}}
+  if($LandedSharingOnly){Test-LandedSharingRetry;return}
+  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly -and -not $ToddActionOnly){Test-LandedRetry;if($LandedOnly){return};Test-LandedSharingRetry}
   if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly){Test-ToddActionLogger;if($ToddActionOnly){return}}
   $snapshot=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'controller-skills/model-routing/capability-matrix.json') | ConvertFrom-Json
   $fixture=New-RoutingMatrixFixture -Root (Join-Path $root 'routing-state') -Snapshot $snapshot -BenchmarkRows @(New-RoutingCostBenchmarkRows)
