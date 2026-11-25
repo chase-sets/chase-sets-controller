@@ -769,6 +769,20 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   Invoke-GraphControl 'outer-and-file-page-101' (New-GraphQueue -OuterCount 101 -TargetPosition 101 -TargetFileCount 101) $true
   Invoke-GraphControl 'terminal-authority-stops-before-effects' (New-GraphQueue -TargetFileCount 1) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop
 
+  $listShape=New-GraphQueue -TargetFileCount 1
+  ($listShape | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].changedFiles=[long]-1
+  Invoke-GraphControl 'open-list-shape-diagnostic' $listShape $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=list fields=changedFiles'
+
+  $beforeMismatch=New-GraphQueue -TargetFileCount 1
+  $beforeNode=($beforeMismatch | Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest
+  $beforeNode.mergeable='UNKNOWN'
+  $beforeNode.mergeStateStatus='UNKNOWN'
+  Invoke-GraphControl 'open-list-detail-merge-state-mismatch' $beforeMismatch $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=mergeable,mergeStateStatus'
+
+  $headMismatch=New-GraphQueue -TargetFileCount 1
+  ($headMismatch | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].headRefOid=('9'*40)
+  Invoke-GraphControl 'open-list-detail-head-mismatch' $headMismatch $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=headRefOid'
+
   $missingQueue=New-GraphQueue -OuterCount 2 -TargetPosition 1 -TargetFileCount 1
   foreach($step in $missingQueue){
     if($step.name-ceq'open-page-1'){$step.payload.data.repository.pullRequests.nodes[1].mergeStateStatus='DIRTY'}
