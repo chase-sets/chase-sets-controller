@@ -38,7 +38,6 @@ $rows=Read-DigestRows $dispatchPath 500
 if($rows.Count-eq0){throw 'lifecycle log has no rows'}
 $latest=@($rows|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]
 $laneText=Get-DigestLaneText
-$queued=@($rows|Where-Object{$_.pr}|Group-Object pr|ForEach-Object{@($_.Group|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]}|Where-Object{[string]$_.kind-ceq'enqueue'})
 $deploy=@($rows|Where-Object{[string]$_.kind-ceq'deploy-verified'}|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)
 $openBreakers=@($rows|Where-Object{[string]$_.kind-in@('breaker-open','breaker-clear')}|Group-Object{"$($_.issue)/$($_.pr)"}|ForEach-Object{@($_.Group|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]}|Where-Object{[string]$_.kind-ceq'breaker-open'})
 $openDecisions=@($rows|Where-Object{[string]$_.kind-in@('decision-filed','decision-resolved')}|Group-Object issue|ForEach-Object{@($_.Group|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]}|Where-Object{[string]$_.kind-ceq'decision-filed'})
@@ -47,7 +46,7 @@ foreach($row in Read-DigestRows $costPath 5000){if([string]$row.ts -like "$today
 $stamp=[datetimeoffset]::Parse([string]$latest.ts).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
 $body=@(
   "**Cycle digest — $stamp**",'', '| | |','|---|---|',
-  "| Merge queue | $($queued.Count) lifecycle-confirmed |",
+  '| Merge queue | unknown (no current queue snapshot) |',
   "| Lanes | $laneText |",
   "| Real deploy | $(if($deploy.Count){[string]$deploy[0].outcome}else{'unknown'}) |",
   "| Open breakers | $($openBreakers.Count) |",

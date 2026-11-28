@@ -28,7 +28,9 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
   foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
-  Assert-Digest ($body-match'Merge queue \| 1'-and$body-match'Real deploy \| PASS'-and$body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  Assert-Digest ($body-match'Real deploy \| PASS'-and$body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  $queueUnknown='| Merge queue | unknown (no current queue snapshot) |'
+  Assert-Digest ($body.Contains($queueUnknown)) 'a literal enqueue receipt does not establish current queue occupancy'
   # Copy the real renderer beside a synthetic reducer, isolated from live ownership records.
   $publisher=Join-Path $root 'digest-publish.ps1'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'digest-publish.ps1') -Destination $publisher
@@ -45,6 +47,15 @@ function Get-LiveDispatchOwnership {
 '@ | Set-Content -LiteralPath (Join-Path $root 'dispatch-ownership.ps1')
   $ownershipLog=Join-Path $root 'historical-dispatch.jsonl'
   [IO.File]::WriteAllLines($ownershipLog,@(1..105|ForEach-Object{[ordered]@{kind='dispatch';lane="historic-$_";ts=$now.ToString('o')}|ConvertTo-Json -Compress}))
+  # Confirmed exact-head fallback receipts lack a literal enqueue row, but
+  # counting either kind cannot establish current membership from a tail.
+  foreach($pr in 9002,9003) {
+    $head=[string]($pr-9000)*40
+    $receipt=[ordered]@{kind='landing-stall';landingStallSchema='landing-stall/v1';ts=$now.ToString('o');pr=$pr;head=$head
+      refusalReason='HISTORY_TRUNCATED';passReceiptIdentity=('c'*64)
+      enqueue=@{attempted=$true;result='confirmed';reason='DIRECT_ENQUEUE_CONFIRMED';entryId="MQE_SYNTHETIC_$pr";expectedHeadOid=$head;jump=$false}}
+    [IO.File]::AppendAllText($ownershipLog,($receipt|ConvertTo-Json -Compress)+"`n")
+  }
   $counts=[ordered]@{candidates=4;examined=4;active=4;inactive=0;legacyLiveOwners=0;lingeringAttempts=0;rejected=0;probeFailures=0;truncated=0}
   $census=[ordered]@{activeLanes=@(1..4|ForEach-Object{@{lane="live-$_"}});health=@{status='ok';counts=$counts;diagnostics=@()}}
   function Assert-CensusDigest($Fixture,[string]$Expected,[bool]$Called=$true){
@@ -52,6 +63,7 @@ function Get-LiveDispatchOwnership {
     $trace=Join-Path $root 'census-calls'
     $before=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
     $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    Assert-Digest ($render.Contains($queueUnknown)) 'confirmed fallback receipts are not a current queue count'
     Assert-Digest ($render.Contains("| Lanes | $Expected |")) "expected lane cell '$Expected', got '$(@($render -split '\r?\n' -match '^\| Lanes')[0])'"
     $after=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
     Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
