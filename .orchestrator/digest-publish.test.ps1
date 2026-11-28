@@ -28,7 +28,62 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
   foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
-  Assert-Digest ($body-match'Merge queue \| 1'-and$body-match'Lanes \| 1 active'-and$body-match'Real deploy \| PASS'-and$body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  Assert-Digest ($body-match'Merge queue \| 1'-and$body-match'Real deploy \| PASS'-and$body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  # Copy the real renderer beside a synthetic reducer, isolated from live ownership records.
+  $publisher=Join-Path $root 'digest-publish.ps1'
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'digest-publish.ps1') -Destination $publisher
+  @'
+function Get-LiveDispatchOwnership {
+  param($RuntimeRoot,$ContainerRoot,$TempRoot)
+  if($RuntimeRoot -cne $PSScriptRoot -or $ContainerRoot -cne (Split-Path -Parent $PSScriptRoot) -or $TempRoot -cne [IO.Path]::GetTempPath()){throw 'unexpected census roots'}
+  [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'census-calls'),"called`n")
+  $fixture=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'census.json')|ConvertFrom-Json
+  if($fixture.fail){throw 'synthetic census probe failure'}
+  if($fixture.extraOutput){'unexpected ownership output'}
+  $fixture
+}
+'@ | Set-Content -LiteralPath (Join-Path $root 'dispatch-ownership.ps1')
+  $ownershipLog=Join-Path $root 'historical-dispatch.jsonl'
+  [IO.File]::WriteAllLines($ownershipLog,@(1..105|ForEach-Object{[ordered]@{kind='dispatch';lane="historic-$_";ts=$now.ToString('o')}|ConvertTo-Json -Compress}))
+  $counts=[ordered]@{candidates=4;examined=4;active=4;inactive=0;legacyLiveOwners=0;lingeringAttempts=0;rejected=0;probeFailures=0;truncated=0}
+  $census=[ordered]@{activeLanes=@(1..4|ForEach-Object{@{lane="live-$_"}});health=@{status='ok';counts=$counts;diagnostics=@()}}
+  function Assert-CensusDigest($Fixture,[string]$Expected,[bool]$Called=$true){
+    ConvertTo-Json -InputObject $Fixture -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'census.json')
+    $trace=Join-Path $root 'census-calls'
+    $before=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
+    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    Assert-Digest ($render.Contains("| Lanes | $Expected |")) "expected lane cell '$Expected', got '$(@($render -split '\r?\n' -match '^\| Lanes')[0])'"
+    $after=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
+    Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
+  }
+  Assert-CensusDigest $census '4 active'
+  $census.extraOutput=$true
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $census.Remove('extraOutput')
+  $census.health.status='partial'
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $census.health.status='ok'
+  $counts.active=3
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $counts.active=4
+  foreach($field in 'legacyLiveOwners','lingeringAttempts','rejected','probeFailures','truncated'){
+    $counts[$field]=1
+    Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+    $counts[$field]=0
+  }
+  $counts.examined=3
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $counts.examined=4
+  $counts.inactive='0'
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $counts.inactive=4
+  $counts.active=0
+  $census.activeLanes=@()
+  Assert-CensusDigest $census '0 active'
+  Assert-CensusDigest @{fail=$true} 'unknown (ownership census unavailable)'
+  Assert-CensusDigest @{} 'unknown (ownership census incomplete)'
+  Rename-Item -LiteralPath (Join-Path $root 'dispatch-ownership.ps1') -NewName 'dispatch-ownership.missing'
+  Assert-CensusDigest $census 'unknown (ownership census unavailable)' $false
   [IO.File]::AppendAllText($log,'{malformed'+"`n",[Text.UTF8Encoding]::new($false));$failed=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-Null}catch{$failed=$true};Assert-Digest $failed 'malformed lifecycle history was rendered as success'
-  Write-Output 'PASS digest renders lifecycle, deploy, breaker, decision, queue, lane, daily spend and pinned Waiting-on-Todd link evidence without unsupported assignment claims'
+  Write-Output 'PASS digest renders canonical ownership or unknown and preserves bounded lifecycle, spend and Waiting-on-Todd evidence'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
