@@ -9,7 +9,7 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     [ordered]@{ts=$now.AddMinutes(-2).ToString('o');kind='decision-filed';issue=4388},
     [ordered]@{ts=$now.AddSeconds(-90).ToString('o');kind='decision-filed';pr=9001},
     [ordered]@{ts=$now.AddMinutes(-1).ToString('o');kind='deploy-verified';outcome='PASS'}
-  );[IO.File]::WriteAllLines($log,@($rows|ForEach-Object{$_|ConvertTo-Json -Compress}),[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText($cost,([ordered]@{ts=$now.ToString('o');usd=12.5}|ConvertTo-Json -Compress)+"`n",[Text.UTF8Encoding]::new($false))
+  );[IO.File]::WriteAllLines($log,@($rows|ForEach-Object{$_|ConvertTo-Json -Compress}),[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText($cost,([ordered]@{ts=$now.ToString('o');transcript='synthetic-a';usd=12.5;costSource='stream-json'}|ConvertTo-Json -Compress)+"`n",[Text.UTF8Encoding]::new($false))
   $waiting=Join-Path $root 'waiting-on-todd.psd1';[IO.File]::WriteAllText($waiting,"@{ Repo = 'synthetic/chase-sets'; PinnedIssue = 909229; Assignee = 'synthetic-todd'; DoneWindowDays = 7 }",[Text.UTF8Encoding]::new($false))
   $body=&(Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
   Assert-Digest ($body.Contains('**Waiting on Todd:** #909229 lists every packaged operator action') -and -not $body.Contains('Open for Todd')) 'digest does not link the synthetic pinned Waiting-on-Todd issue'
@@ -29,7 +29,8 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
   foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
-  Assert-Digest ($body-match'12\.50') 'digest omitted bounded spend evidence'
+  $spendUnknown='| Spend today | unknown (daily completeness unavailable) |'
+  Assert-Digest ($body.Contains($spendUnknown) -and $body.Contains('| Recorded cost, partial | USD 12.50 (stream-reported) |')) 'a cost row is partial evidence, not complete daily spend'
   $breakerUnknown='| Open breakers | unknown (no current breaker snapshot) |'
   $decisionUnknown='**Open decisions:** unknown (no current decision snapshot).'
   Assert-Digest ($body.Contains($breakerUnknown)) 'an in-tail breaker-open event is not current breaker authority'
@@ -78,6 +79,47 @@ function Get-LiveDispatchOwnership {
     Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
   }
   Assert-CensusDigest $census '4 active'
+  $costFixture=Join-Path $root 'cost-controls.jsonl'
+  $costToday=$now.ToString('o')
+  $costYesterday=$now.AddDays(-1).ToString('o')
+  $costTodayAtNegativeOffset=([datetimeoffset]::new($now.UtcDateTime.Date,[TimeSpan]::Zero)).ToOffset([TimeSpan]::FromHours(-2)).ToString('o')
+  function Assert-CostDigest([string]$Expected){
+    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $costFixture -WaitingOnToddConfig $waiting|Out-String
+    Assert-Digest ($render.Contains($spendUnknown) -and $render.Contains("| Recorded cost, partial | $Expected |")) "expected partial cost '$Expected' without claiming complete spend"
+    Assert-Digest ($render.Contains('| Lanes | 4 active |')) 'missing or degraded cost suppressed healthy independent ownership'
+  }
+  Assert-CostDigest 'unknown (cost telemetry unavailable)'
+  [IO.File]::WriteAllText($costFixture,'')
+  Assert-CostDigest 'unknown (no valid cost rows for UTC day)'
+  $badCostRows=@(
+    @{transcript='null';ts=$costToday;usd=$null;usdCurrent=99;costSource='stream-json'},
+    @{transcript='negative';ts=$costToday;usd=-1;costSource='stream-json'},
+    @{transcript='string';ts=$costToday;usd='9';costSource='stream-json'},
+    @{transcript='unknown';ts=$costToday;usd=1;costSource='unexpected'},
+    @{transcript='date-only';ts=$now.ToString('yyyy-MM-dd');usd=5;costSource='stream-json'},
+    @{ts=$costToday;usd=11;costSource='stream-json'},
+    @{transcript='utc-rollover';ts=$costYesterday;usd=17;costSource='stream-json'}
+  )
+  [IO.File]::WriteAllLines($costFixture,@($badCostRows|ForEach-Object{$_|ConvertTo-Json -Compress}))
+  Assert-CostDigest 'unknown (no valid cost rows for UTC day)'
+  $validCostRows=@(
+    @{transcript='estimate';ts=$costToday;usd=20;costSource='stream-json'},
+    @{transcript='estimate';ts=$costToday;usd=2.50;usdCurrent=88;costSource='token-derived-short-exact'},
+    @{transcript='rolled-back';ts=$costToday;usd=30;costSource='stream-json'},
+    @{transcript='rolled-back';ts=$costYesterday;usd=30;costSource='stream-json'},
+    @{transcript='superseded-by-null';ts=$costToday;usd=30;costSource='stream-json'},
+    @{transcript='superseded-by-null';ts=$costToday;usd=$null;costSource='none'},
+    @{transcript='upper';ts=$costTodayAtNegativeOffset;usd=1.25;costSource='token-derived-long-upper-bound'}
+  )
+  [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
+  Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound)'
+  $zeroLine=@{transcript='zero';ts=$costToday;usd=0;costSource='stream-json'}|ConvertTo-Json -Compress
+  [IO.File]::WriteAllLines($costFixture,([string[]](@($zeroLine)*5000)))
+  Assert-CostDigest 'USD 0.00 (stream-reported)'
+  [IO.File]::AppendAllText($costFixture,"$zeroLine`n")
+  Assert-CostDigest 'unknown (cost history exceeds 5,000 rows)'
+  [IO.File]::WriteAllText($costFixture,'{malformed')
+  Assert-CostDigest 'unknown (malformed cost history)'
   $deployLog=Join-Path $root 'deploy-history.jsonl'
   foreach($case in @(
     @{name='absent';rows=@($rows[0]);expected="$deployUnknown |"},
