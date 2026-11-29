@@ -39,6 +39,13 @@ if($rows.Count-eq0){throw 'lifecycle log has no rows'}
 $latest=@($rows|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]
 $laneText=Get-DigestLaneText
 $deploy=@($rows|Where-Object{[string]$_.kind-ceq'deploy-verified'}|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)
+$deployText='unknown (no current deploy snapshot)'
+if($deploy.Count){
+  $deployStamp=[datetimeoffset]::Parse([string]$deploy[0].ts).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+  $outcome=$deploy[0].outcome
+  if($outcome -isnot [string] -or [string]::IsNullOrWhiteSpace($outcome)){$outcome='outcome not recorded'}
+  $deployText+="; last recorded verification: $outcome at $deployStamp"
+}
 $openBreakers=@($rows|Where-Object{[string]$_.kind-in@('breaker-open','breaker-clear')}|Group-Object{"$($_.issue)/$($_.pr)"}|ForEach-Object{@($_.Group|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]}|Where-Object{[string]$_.kind-ceq'breaker-open'})
 $openDecisions=@($rows|Where-Object{[string]$_.kind-in@('decision-filed','decision-resolved')}|Group-Object issue|ForEach-Object{@($_.Group|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]}|Where-Object{[string]$_.kind-ceq'decision-filed'})
 $today=[datetimeoffset]::UtcNow.ToString('yyyy-MM-dd');$spend=0.0
@@ -48,7 +55,7 @@ $body=@(
   "**Cycle digest — $stamp**",'', '| | |','|---|---|',
   '| Merge queue | unknown (no current queue snapshot) |',
   "| Lanes | $laneText |",
-  "| Real deploy | $(if($deploy.Count){[string]$deploy[0].outcome}else{'unknown'}) |",
+  "| Real deploy | $deployText |",
   "| Open breakers | $($openBreakers.Count) |",
   ('| Spend today | `${0:N2} |' -f $spend),'',
   "**Open decisions:** $(if($openDecisions.Count){(@($openDecisions|ForEach-Object{"#$($_.issue)"})-join' ')}else{'none.'})",'',

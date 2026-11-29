@@ -28,7 +28,10 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
   foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
-  Assert-Digest ($body-match'Real deploy \| PASS'-and$body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  Assert-Digest ($body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  $deployUnknown='| Real deploy | unknown (no current deploy snapshot)'
+  $deployStamp=$now.AddMinutes(-1).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+  Assert-Digest ($body.Contains("$deployUnknown; last recorded verification: PASS at $deployStamp |")) 'a recorded deploy outcome must be timestamped history, not current deploy health'
   $queueUnknown='| Merge queue | unknown (no current queue snapshot) |'
   Assert-Digest ($body.Contains($queueUnknown)) 'a literal enqueue receipt does not establish current queue occupancy'
   # Copy the real renderer beside a synthetic reducer, isolated from live ownership records.
@@ -69,6 +72,18 @@ function Get-LiveDispatchOwnership {
     Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
   }
   Assert-CensusDigest $census '4 active'
+  $deployLog=Join-Path $root 'deploy-history.jsonl'
+  foreach($case in @(
+    @{name='absent';rows=@($rows[0]);expected="$deployUnknown |"},
+    @{name='missing';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified'}},
+    @{name='blank';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified';outcome='  '}}
+  )){
+    [IO.File]::WriteAllLines($deployLog,@($case.rows|ForEach-Object{$_|ConvertTo-Json -Compress}))
+    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $deployLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    $expected=if($case.expected){$case.expected}else{"$deployUnknown; last recorded verification: outcome not recorded at $($now.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')) |"}
+    Assert-Digest ($render.Contains($expected)) "$($case.name) deploy evidence must not yield a blank cell or fall back to an older outcome"
+    Assert-Digest ($render.Contains('| Lanes | 4 active |')) "$($case.name) deploy evidence suppressed healthy independent ownership"
+  }
   $census.extraOutput=$true
   Assert-CensusDigest $census 'unknown (ownership census incomplete)'
   $census.Remove('extraOutput')
