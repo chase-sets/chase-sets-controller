@@ -191,6 +191,29 @@ Assert-Velocity (-not (Get-VelocityOutcomeCommitted 'no marker')) "missing marke
 
 $syntheticFailures=[Collections.Generic.List[string]]::new()
 function Case([string]$Name,[scriptblock]$Body) {try{&$Body;Write-Output "PASS $Name (synthetic)"}catch{$syntheticFailures.Add("${Name}: $($_.Exception.Message)");Write-Output "FAIL ${Name}: $($_.Exception.Message)";Write-Output $_.ScriptStackTrace}}
+Case 'graphql-errors-do-not-emit-partial-responses' {
+  $priorExit=Get-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+  $savedExit=if($null -ne $priorExit){$priorExit.Value}
+  function gh {
+    $global:LASTEXITCODE=$fixtureExit
+    $fixtureResponse
+  }
+  try {
+    foreach($fixture in @(
+      @{exit=1;response='{"data":{"issue":{"body":"SYNTHETIC_PRIVATE_BODY"}},"errors":[{"message":"NOT_FOUND"}]}';message='gh graphql failed (exit 1)'}
+      @{exit=0;response='{"data":{"issue":{"body":"SYNTHETIC_PRIVATE_BODY"}},"errors":[{"message":"NOT_FOUND"}]}';message='gh graphql returned errors'}
+      @{exit=0;response='SYNTHETIC_PRIVATE_BODY';message='gh graphql response was not valid JSON'}
+      @{exit=0;response='{"data":null}';message='gh graphql response was missing data'}
+    )){
+      $fixtureExit=$fixture.exit;$fixtureResponse=$fixture.response
+      $message=try{$null=Invoke-VelocityGraphQL 'query{node{id}}' @{}}catch{$_.Exception.Message}
+      Assert-Velocity ($message -ceq $fixture.message) "GraphQL failure refuses data with a bounded diagnostic (expected $($fixture.message))"
+    }
+  } finally {
+    if($null -eq $priorExit){Remove-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue}
+    else{$global:LASTEXITCODE=$savedExit}
+  }
+}
 Case 'platform-held-labels-only' {
   $held=Issue 919301 @('dispatch:platform')
   $returning=Issue 919302 @('dispatch:platform-return')
@@ -1070,12 +1093,15 @@ function Get-LiveDispatchOwnership($Runtime,$Temp,$Container) {
     $script:syntheticIssue=[pscustomobject]@{number=$issueNumber;title='Synthetic product';body='synthetic product';labels=[pscustomobject]@{totalCount=1;nodes=@([pscustomobject]@{name='kind:product'})};milestone=[pscustomobject]@{number=148;state='OPEN';description='<!-- outcome: {"version":1,"track":"commerce","status":"committed"} -->'};blockedBy=[pscustomobject]@{totalCount=0;nodes=@()}}
     $script:syntheticPr=[pscustomobject]@{number=$prNumber;body='';repository=[pscustomobject]@{nameWithOwner='synthetic/velocity'};headRefOid=$head;isDraft=$false;mergeQueueEntry=[pscustomobject]@{id='MQE_SYNTHETIC_8526';state='QUEUED'};commits=[pscustomobject]@{nodes=@([pscustomobject]@{commit=[pscustomobject]@{oid=$head;committedDate=$clock.ToString('o');statusCheckRollup=[pscustomobject]@{state='SUCCESS'}}})};closingIssuesReferences=[pscustomobject]@{totalCount=1;nodes=@([pscustomobject]@{number=$issueNumber;labels=$script:syntheticIssue.labels})}}
     $script:syntheticMerges=@();$script:syntheticOpenPrs=$true;$script:syntheticAdditionalPr=$null
-    $script:syntheticMergeIssue=[pscustomobject]@{number=$issueNumber;title='Synthetic merged product';body='synthetic closed issue';labels=$script:syntheticIssue.labels;milestone=$script:syntheticIssue.milestone}
+    $script:syntheticMergeIssue=[pscustomobject]@{__typename='Issue';number=$issueNumber;title='Synthetic merged product';body='synthetic closed issue';labels=$script:syntheticIssue.labels;milestone=$script:syntheticIssue.milestone}
+    $prRefNumber=$prNumber+100
+    $prRef=[pscustomobject]@{__typename='PullRequest';number=$prRefNumber}
     function Invoke-VelocityGraphQL([string]$Query,[hashtable]$Variables){
       if($Query -match 'issueOrPullRequest\(number:(?:0|-)'){throw 'synthetic GraphQL refuses non-positive issue number'}
-      if($Query.Contains('issue(number:')){
+      if($Query -match 'm\d+: issueOrPullRequest\(number:'){
         Assert-Velocity ($Query.Contains('labels(first:30){totalCount') -and $Query.Contains('milestone{number state description}') -and $Query.Contains('number title body')) 'merged body lookup requests complete product-definition inputs'
-        return [pscustomobject]@{repository=[pscustomobject]@{"i$issueNumber"=$script:syntheticMergeIssue}}
+        Assert-Velocity ($Query.Contains('__typename') -and $Query.Contains('... on PullRequest{number}')) 'merged body lookup requests typed native identity'
+        return [pscustomobject]@{repository=[pscustomobject]@{"m$issueNumber"=$script:syntheticMergeIssue;"m$prRefNumber"=$prRef}}
       }
       if($Variables['q'] -like '*is:merged*'){
         foreach($field in @('number body repository','mergedAt','closingIssuesReferences(first:5){totalCount','labels(first:30){totalCount')){Assert-Velocity ($Query.Contains($field)) "merged collector requests $field"}
@@ -1169,6 +1195,21 @@ function Get-LiveDispatchOwnership($Runtime,$Temp,$Container) {
     $savedIssue=$script:syntheticIssue;$script:syntheticIssue=$null
     $facts=Collect;$r=Get-VelocityReport $facts ([datetime]::UtcNow) @()
     Assert-Velocity ($facts.complete -and $facts.lastProductMergeAt -ceq $mergedAt -and $r.metrics.productMerges7d -eq 1 -and @($r.metrics.flowingProductIssues).Count -eq 0) 'closed Refs-only product issue counts as throughput but not in-flight work'
+    $script:syntheticMerges[0].body="Refs #$issueNumber; Refs #$prRefNumber"
+    $facts=Collect;$r=Get-VelocityReport $facts ([datetime]::UtcNow) @()
+    Assert-Velocity ($facts.complete -and $r.metrics.productMerges7d -eq 1 -and @($facts.merges[0].issues).Count -eq 1 -and $facts.merges[0].issues[0].number -eq $issueNumber) 'a typed PR reference preserves the valid sibling issue without becoming an issue itself'
+    $script:syntheticMerges[0].body="Refs #$prRefNumber"
+    $facts=Collect
+    Assert-Velocity ($facts.complete -and $null -eq $facts.lastProductMergeAt -and @($facts.merges[0].issues).Count -eq 0) 'a PR-only reference does not attribute product throughput'
+    $script:syntheticMerges[0].body="Refs #$issueNumber; Refs #$prRefNumber"
+    $prRef.__typename='Unexpected'
+    $facts=Collect
+    Assert-Velocity (-not $facts.complete -and @($facts.merges).Count -eq 0) 'an unexpected type refuses the merged batch, including its valid sibling'
+    $prRef.__typename='PullRequest'
+    $prRef.number++
+    $facts=Collect
+    Assert-Velocity (-not $facts.complete -and @($facts.merges).Count -eq 0) 'a mismatched PR identity is not silently discarded'
+    $prRef.number=$prRefNumber
     $script:syntheticIssue=$savedIssue
     $script:syntheticMerges[0].body='synthetic landing without body links'
     foreach($kind in @('enqueue','landed')){

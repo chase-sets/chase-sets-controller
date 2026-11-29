@@ -663,10 +663,17 @@ function Invoke-VelocityGraphQL([string]$Query, [hashtable]$Variables) {
   foreach ($key in $Variables.Keys) {
     if ($null -ne $Variables[$key]) { $arguments += @("-f", "$key=$($Variables[$key])") }
   }
-  $raw = & gh @arguments 2>&1
-  if ($LASTEXITCODE -ne 0) { throw "gh graphql failed: $(($raw | Out-String).Trim())" }
-  $parsed = ($raw | Out-String) | ConvertFrom-Json
-  if ($null -ne $parsed.PSObject.Properties["errors"] -and $null -ne $parsed.errors) { throw "gh graphql returned errors" }
+  try { $raw = & gh @arguments 2>&1 }
+  catch { throw "gh graphql invocation failed" }
+  if ($LASTEXITCODE -ne 0) { throw "gh graphql failed (exit $LASTEXITCODE)" }
+  try { $parsed = ($raw | Out-String) | ConvertFrom-Json -ErrorAction Stop }
+  catch { throw "gh graphql response was not valid JSON" }
+  if ($null -ne $parsed -and $null -ne $parsed.PSObject.Properties['errors'] -and $null -ne $parsed.errors) {
+    throw "gh graphql returned errors"
+  }
+  if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['data'] -or $parsed.data -isnot [pscustomobject]) {
+    throw "gh graphql response was missing data"
+  }
   return $parsed.data
 }
 
@@ -1013,18 +1020,26 @@ function Get-VelocityFacts([string]$Container, [datetime]$Now, [string]$Qualific
       $references[[int]$pr.number]=@(Get-VelocityPrIssueReferences $pr $facts.dispatchRows $Now @('enqueue','landed'))
       foreach($issue in @($pr.closingIssuesReferences.nodes)){$mergeIssues[[int]$issue.number]=$issue}
     }
-    # Body/lifecycle references can name closed issues, absent from the open
-    # product census. Resolve their milestone and ownership inputs in bulk.
+    # Closed issues are absent from the open census. Resolve their product
+    # inputs in bulk without mistaking a bare PR reference for an issue.
     $needed=@($references.Values | ForEach-Object { $_ } | Sort-Object -Unique | Where-Object { -not $mergeIssues.ContainsKey([int]$_) })
     for($offset=0;$offset -lt $needed.Count;$offset+=50){
       $chunk=@($needed[$offset..([math]::Min($offset+49,$needed.Count-1))])
-      $selections=($chunk | ForEach-Object { "i$($_): issue(number:$($_)){$issueFields}" }) -join ' '
+      $selections=($chunk | ForEach-Object { "m$($_): issueOrPullRequest(number:$($_)){__typename ... on Issue{$issueFields} ... on PullRequest{number}}" }) -join ' '
       $repo=$script:VelocityRepo.Split('/')
       $data=Invoke-VelocityGraphQL ('query{repository(owner:"'+$repo[0]+'",name:"'+$repo[1]+'"){'+$selections+'}}') @{}
       foreach($number in $chunk){
-        $node=Get-VelocityValue $data.repository "i$number"
-        if($null -eq $node -or $node.number -ne $number){throw "merged issue unresolved:$number"}
-        $mergeIssues[[int]$number]=$node
+        $property=$data.repository.PSObject.Properties["m$number"]
+        if ($null -eq $property -or $property.Value -isnot [pscustomobject]) { throw "merged issue unresolved:$number" }
+        $node=$property.Value
+        if ($null -eq $node.PSObject.Properties['number'] -or $null -eq $node.PSObject.Properties['__typename'] -or
+            ($node.number -isnot [int] -and $node.number -isnot [long]) -or $node.number -ne $number -or
+            $node.__typename -isnot [string]) { throw "merged issue unresolved:$number" }
+        switch -CaseSensitive ($node.__typename) {
+          'Issue' { $mergeIssues[[int]$number]=$node }
+          'PullRequest' { }
+          default { throw "merged issue unresolved:$number" }
+        }
       }
     }
     foreach ($issue in $mergeIssues.Values) { Complete-VelocityIssueConnections $issue }
@@ -1033,7 +1048,7 @@ function Get-VelocityFacts([string]$Container, [datetime]$Now, [string]$Qualific
       $pr=$_
       [pscustomobject][ordered]@{
         pr=[int]$pr.number;mergedAt=[string]$pr.mergedAt
-        issues=@($references[[int]$pr.number] | ForEach-Object {
+        issues=@($references[[int]$pr.number] | Where-Object { $mergeIssues.ContainsKey([int]$_) } | ForEach-Object {
           $issue=$mergeIssues[[int]$_]
           $labels=@($issue.labels.nodes | ForEach-Object { [string]$_.name })
           $projected = ConvertTo-VelocityIssue $issue
