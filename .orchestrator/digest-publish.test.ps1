@@ -7,6 +7,7 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     [ordered]@{ts=$now.AddMinutes(-4).ToString('o');kind='enqueue';pr=9001},
     [ordered]@{ts=$now.AddMinutes(-3).ToString('o');kind='breaker-open';issue=1;pr=2},
     [ordered]@{ts=$now.AddMinutes(-2).ToString('o');kind='decision-filed';issue=4388},
+    [ordered]@{ts=$now.AddSeconds(-90).ToString('o');kind='decision-filed';pr=9001},
     [ordered]@{ts=$now.AddMinutes(-1).ToString('o');kind='deploy-verified';outcome='PASS'}
   );[IO.File]::WriteAllLines($log,@($rows|ForEach-Object{$_|ConvertTo-Json -Compress}),[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText($cost,([ordered]@{ts=$now.ToString('o');usd=12.5}|ConvertTo-Json -Compress)+"`n",[Text.UTF8Encoding]::new($false))
   $waiting=Join-Path $root 'waiting-on-todd.psd1';[IO.File]::WriteAllText($waiting,"@{ Repo = 'synthetic/chase-sets'; PinnedIssue = 909229; Assignee = 'synthetic-todd'; DoneWindowDays = 7 }",[Text.UTF8Encoding]::new($false))
@@ -28,7 +29,11 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
   foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
-  Assert-Digest ($body-match'Open breakers \| 1'-and$body-match'12\.50'-and$body-match'#4388') 'digest omitted bounded lifecycle or spend evidence'
+  Assert-Digest ($body-match'12\.50') 'digest omitted bounded spend evidence'
+  $breakerUnknown='| Open breakers | unknown (no current breaker snapshot) |'
+  $decisionUnknown='**Open decisions:** unknown (no current decision snapshot).'
+  Assert-Digest ($body.Contains($breakerUnknown)) 'an in-tail breaker-open event is not current breaker authority'
+  Assert-Digest ($body.Contains($decisionUnknown) -and -not $body.Contains('#4388')) 'identified and unidentified decision filings are not current operator tasks'
   $deployUnknown='| Real deploy | unknown (no current deploy snapshot)'
   $deployStamp=$now.AddMinutes(-1).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
   Assert-Digest ($body.Contains("$deployUnknown; last recorded verification: PASS at $deployStamp |")) 'a recorded deploy outcome must be timestamped history, not current deploy health'
@@ -67,6 +72,7 @@ function Get-LiveDispatchOwnership {
     $before=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
     $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
     Assert-Digest ($render.Contains($queueUnknown)) 'confirmed fallback receipts are not a current queue count'
+    Assert-Digest ($render.Contains($breakerUnknown) -and $render.Contains($decisionUnknown)) 'no breaker or decision rows in the tail does not prove zero'
     Assert-Digest ($render.Contains("| Lanes | $Expected |")) "expected lane cell '$Expected', got '$(@($render -split '\r?\n' -match '^\| Lanes')[0])'"
     $after=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
     Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
