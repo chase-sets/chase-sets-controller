@@ -159,6 +159,36 @@ function Get-LiveDispatchOwnership {
   Assert-CensusDigest @{} 'unknown (ownership census incomplete)'
   Rename-Item -LiteralPath (Join-Path $root 'dispatch-ownership.ps1') -NewName 'dispatch-ownership.missing'
   Assert-CensusDigest $census 'unknown (ownership census unavailable)' $false
+
+  # Synthetic capture only: never call the real GitHub CLI in this control.
+  $postStub=Join-Path $root 'fake-publish.ps1'
+  @'
+if($args.Count -ne 7 -or ($args[0..5] -join ' ') -cne 'issue comment 909230 --repo synthetic/chase-sets --body-file'){exit 64}
+$bodyPath=$args[6]
+[IO.File]::AppendAllLines((Join-Path $PSScriptRoot 'post-calls'),[string[]]@($bodyPath))
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'posted-body'),[IO.File]::ReadAllText($bodyPath))
+if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'reject-post')){Write-Output 'synthetic publish rejected';exit 71}
+exit 0
+'@ | Set-Content -LiteralPath $postStub
+  $publishArgs=@{Tracking=909230;Repo='synthetic/chase-sets';DispatchLog=$ownershipLog;CostLedger=$costFixture;WaitingOnToddConfig=$waiting;GhCommand=$postStub}
+  $postCalls=Join-Path $root 'post-calls'
+  $postedBody=Join-Path $root 'posted-body'
+  $inputHashes=(Get-FileHash -LiteralPath @($ownershipLog,$costFixture,$waiting)).Hash -join ','
+  $dryBody=& $publisher @publishArgs -DryRun
+  Assert-Digest (-not (Test-Path -LiteralPath $postCalls) -and -not (Test-Path -LiteralPath $postedBody)) 'digest DryRun invoked the publisher'
+  Assert-Digest (((Get-FileHash -LiteralPath @($ownershipLog,$costFixture,$waiting)).Hash -join ',') -ceq $inputHashes) 'digest DryRun changed its input files'
+  $postResult=(& $publisher @publishArgs|Out-String)|ConvertFrom-Json
+  Assert-Digest ($postResult.ok -eq $true -and $postResult.tracking -eq 909230) 'accepted synthetic publication did not report success'
+  Assert-Digest ([IO.File]::ReadAllText($postedBody) -ceq $dryBody) 'normal digest did not post the same generated body as DryRun'
+  $calls=@(Get-Content -LiteralPath $postCalls)
+  Assert-Digest ($calls.Count -eq 1 -and -not (Test-Path -LiteralPath $calls[0])) 'successful publication did not invoke once and remove its temporary body'
+  New-Item -ItemType File -Path (Join-Path $root 'reject-post')|Out-Null
+  $postFailure=$null
+  $failureOutput=[Collections.Generic.List[object]]::new()
+  try{& $publisher @publishArgs|ForEach-Object{$failureOutput.Add($_)}}catch{$postFailure=$_.Exception.Message}
+  $calls=@(Get-Content -LiteralPath $postCalls)
+  Assert-Digest ($postFailure -eq 'digest post failed: synthetic publish rejected' -and $failureOutput.Count -eq 0 -and $calls.Count -eq 2 -and -not (Test-Path -LiteralPath $calls[1])) 'failed publication was hidden, retried, or left its temporary body'
+
   [IO.File]::AppendAllText($log,'{malformed'+"`n",[Text.UTF8Encoding]::new($false));$failed=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-Null}catch{$failed=$true};Assert-Digest $failed 'malformed lifecycle history was rendered as success'
   Write-Output 'PASS digest renders canonical ownership or unknown and preserves bounded lifecycle, spend and Waiting-on-Todd evidence'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
