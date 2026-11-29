@@ -773,6 +773,10 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   ($listShape | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].changedFiles=[long]-1
   Invoke-GraphControl 'open-list-shape-diagnostic' $listShape $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=list fields=changedFiles'
 
+  $listNumber=New-GraphQueue -TargetFileCount 1
+  ($listNumber | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].number='not-a-pr-number'
+  Invoke-GraphControl 'open-list-invalid-pr-number-diagnostic' $listNumber $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=unknown phase=list fields=number'
+
   $beforeMismatch=New-GraphQueue -TargetFileCount 1
   $beforeNode=($beforeMismatch | Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest
   $beforeNode.mergeable='UNKNOWN'
