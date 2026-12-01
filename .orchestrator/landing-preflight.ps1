@@ -755,7 +755,7 @@ function Get-ChangeScopeOutputMaps([string]$LogText) {
     "exposure_posture_changed", "exposure_posture_categories",
     "exposure_posture_categories_json"
   )
-  $scopeKeys = $legacyKeys + @('scope_json')
+  $scopeKeys = $legacyKeys + @('scope_json', 'required_proof_paths_json')
   # JSON permits each ASCII key character to be literal or Unicode-escaped,
   # even when a broken value prevents materializing the document's keys.
   $keyPattern = '"(?:' + (@(foreach ($key in $scopeKeys) {
@@ -784,6 +784,11 @@ function Get-ChangeScopeOutputMaps([string]$LogText) {
     if (-not $scopeShaped) { continue }
     $current = Test-ObjectProperty $candidate 'scope_json'
     if ($current) { $expectedKeys += 'scope_json' }
+    $hasProofPaths = Test-ObjectProperty $candidate 'required_proof_paths_json'
+    if ($hasProofPaths) {
+      if (-not $current) { $invalidCandidate = $true; continue }
+      $expectedKeys += 'required_proof_paths_json'
+    }
     if (-not (Test-ExactKeys $candidate $expectedKeys)) { $invalidCandidate = $true; continue }
     $allStrings = $true
     foreach ($key in $expectedKeys) {
@@ -805,7 +810,27 @@ function Get-ChangeScopeOutputMaps([string]$LogText) {
         compose_smoke = 'composeSmokeRequired'; exposure_posture_changed = 'exposurePostureChanged'
       }
       $scope = ConvertFrom-ClosedJson $candidate.scope_json
-      if (-not (Test-ExactKeys $scope ($arrays + @($booleans.Values) + @('integrationRiskReason')))) { $invalidCandidate = $true; continue scopeCandidate }
+      $scopeKeysExpected = $arrays + @($booleans.Values) + @('integrationRiskReason')
+      $proofFlags = @('catalogUatSyntheticRequired', 'cortenMarketplaceBrowserRequired',
+        'cortenAdminBrowserRequired', 'cortenPublicBrowserRequired', 'cortenPilotCheckRequired')
+      if ($hasProofPaths) { $scopeKeysExpected += @('requiredProofPaths') + $proofFlags }
+      if (-not (Test-ExactKeys $scope $scopeKeysExpected)) { $invalidCandidate = $true; continue scopeCandidate }
+      if ($hasProofPaths) {
+        foreach ($field in $proofFlags) {
+          if ($scope[$field] -isnot [bool]) { $invalidCandidate = $true; continue scopeCandidate }
+        }
+        if ($scope.requiredProofPaths -isnot [Array]) { $invalidCandidate = $true; continue scopeCandidate }
+        foreach ($proof in $scope.requiredProofPaths) {
+          if (-not (Test-ExactKeys $proof @('version', 'ownerContext', 'proofSetId', 'path')) -or
+              $proof.version -isnot [long] -or $proof.version -ne 1 -or
+              $proof.ownerContext -isnot [string] -or $proof.ownerContext -cnotmatch '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$' -or
+              $proof.proofSetId -isnot [string] -or [string]::IsNullOrWhiteSpace($proof.proofSetId) -or
+              $proof.path -isnot [string] -or $proof.path -match '[\\:\x00-\x1f\x7f]|(?:^|/)\.{1,2}(?:/|$)' -or
+              @($proof.path.Split('/') | Where-Object { $_ -ceq '' }).Count -gt 0) {
+            $invalidCandidate = $true; continue scopeCandidate
+          }
+        }
+      }
       foreach ($field in $arrays) {
         if ($scope[$field] -isnot [Array]) { $invalidCandidate = $true; continue scopeCandidate }
         foreach ($item in $scope[$field]) { if ($item -isnot [string]) { $invalidCandidate = $true; continue scopeCandidate } }
@@ -850,6 +875,7 @@ function Get-ChangeScopeOutputMaps([string]$LogText) {
         exposure_posture_categories_json = $scope.exposurePostureCategories
         e2e_suite_batches_json = $suiteBatches
       }
+      if ($hasProofPaths) { $encoded.required_proof_paths_json = $scope.requiredProofPaths }
       foreach ($key in $encoded.Keys) {
         # Decode without pipeline enumeration: [] and [one] remain arrays. JSON
         # spelling/escaping is not authority; typed values and order must agree.

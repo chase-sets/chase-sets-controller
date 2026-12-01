@@ -421,6 +421,7 @@ function Test-NativeCurrentScopeOutput {
   }
   Write-Output 'PASS scope-owner-AST retiredHelpers=3 definitions=0 productionCalls=0'
   $current = $native[0].value
+  Test-RequiredProofScopeOutput $current
   $legacy = Copy-TestValue $current
   $legacy.Remove('scope_json')
   $legacyLog = ConvertTo-ScopeTestLog $legacy
@@ -602,6 +603,47 @@ console.log(JSON.stringify({cases,batches,fields:Object.keys(seed),outputs:Objec
   Invoke-ScopeParserMutant 'discard-invalid-scope-candidate' 'Get-ChangeScopeOutputMaps' 'if ($invalidCandidate)' 'if ($false)' ($invalidLog + "`n" + $legacyLog) 1
   Write-Output "PASS closed-current-scope-consistency one-variable-negatives=$($negativeLogs.Count) malformed-current-no-downgrade invalidcandidate-not-hidden"
   $script:scopeParityMaps = $producer.cases
+}
+
+function Test-RequiredProofScopeOutput($PriorMap) {
+  $map = Copy-TestValue $PriorMap
+  $scope = ConvertFrom-Json -InputObject $map.scope_json -AsHashtable -Depth 32
+  $flags = @('catalogUatSyntheticRequired', 'cortenMarketplaceBrowserRequired',
+    'cortenAdminBrowserRequired', 'cortenPublicBrowserRequired', 'cortenPilotCheckRequired')
+  foreach ($flag in $flags) { $scope[$flag] = $false }
+  $proof = [ordered]@{version=1; ownerContext='catalog'; proofSetId='compare'; path='bounded-contexts/catalog/compare.test.ts'}
+  foreach ($paths in (,([object[]]@()) + ,([object[]]@($proof)))) {
+    $scope.requiredProofPaths = $paths
+    $map.required_proof_paths_json = ConvertTo-Json -InputObject $paths -Depth 32 -Compress
+    $map.scope_json = ConvertTo-Json -InputObject $scope -Depth 32 -Compress
+    $parsed = @(Get-ChangeScopeOutputMaps (ConvertTo-ScopeTestLog $map))
+    Assert-True ($parsed.Count -eq 1 -and $parsed[0].value.deploy -ceq $PriorMap.deploy) "exact proof-path scope shape with $($paths.Count) proofs"
+  }
+  $badCases = [Collections.Generic.List[object]]::new()
+  foreach ($flag in $flags) {
+    $wrong = Copy-TestValue $scope
+    $wrong[$flag] = 'false'
+    $candidate = Copy-TestValue $map
+    $candidate.scope_json = ConvertTo-Json -InputObject $wrong -Depth 32 -Compress
+    $badCases.Add($candidate)
+  }
+  $extra = Copy-TestValue $map; $extra.unexpected = 'false'; $badCases.Add($extra)
+  $incomplete = Copy-TestValue $map; $incomplete.Remove('scope_json'); $badCases.Add($incomplete)
+  $missingProofOutput = Copy-TestValue $map; $missingProofOutput.Remove('required_proof_paths_json'); $badCases.Add($missingProofOutput)
+  $mismatch = Copy-TestValue $map; $mismatch.required_proof_paths_json = '[]'; $badCases.Add($mismatch)
+  $proof.extra = $false
+  $badRecord = Copy-TestValue $map
+  $badRecord.required_proof_paths_json = ConvertTo-Json -InputObject @($proof) -Depth 32 -Compress
+  $badRecord.scope_json = ConvertTo-Json -InputObject $scope -Depth 32 -Compress
+  $badCases.Add($badRecord)
+  $priorLog = ConvertTo-ScopeTestLog $PriorMap
+  foreach ($candidate in $badCases) {
+    $log = ConvertTo-ScopeTestLog $candidate
+    Assert-True (@(Get-ChangeScopeOutputMaps $log).Count -eq 0 -and
+      @(Get-ChangeScopeOutputMaps ($log + "`n" + $priorLog)).Count -eq 0) 'invalid proof-path scope cannot become a trusted or ignored candidate'
+  }
+  Assert-True (@(Get-ChangeScopeOutputMaps ('{"required_proof_paths_\u006ason":broken}' + "`n" + $priorLog)).Count -eq 0) 'malformed escaped proof-path output cannot hide beside prior map'
+  Assert-True (@(Get-ChangeScopeOutputMaps ($priorLog + "`n" + (ConvertTo-ScopeTestLog $map))).Count -eq 2) 'mixed prior and proof-path maps are ambiguous'
 }
 
 function Invoke-ScopeCollectorControl($Job, $Run, $Check, [string]$Log, [string]$Function = '', [string]$Before = '', [string]$After = '') {
