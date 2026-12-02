@@ -1755,7 +1755,11 @@ function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid
   $query = @'
 query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$name){
   pullRequest(number:$pr){id number headRefOid timelineItems(first:100,after:$cursor){
-    totalCount pageInfo{hasNextPage endCursor} nodes{__typename ... on Node{id}}
+    totalCount pageInfo{hasNextPage endCursor} nodes{
+      __typename ... on Node{id}
+      ... on AddedToMergeQueueEvent{createdAt}
+      ... on RemovedFromMergeQueueEvent{createdAt beforeCommit{oid} reason}
+    }
   }}
 }}
 '@
@@ -1772,13 +1776,30 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$ow
   $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $events = [Collections.Generic.List[object]]::new()
   foreach ($node in $connection.nodes) {
-    if (-not (Test-ExactKeys $node @('__typename', 'id')) -or
+    $keys = @('__typename', 'id')
+    $isAdd = $node.__typename -ceq 'AddedToMergeQueueEvent'
+    $isRemove = $node.__typename -ceq 'RemovedFromMergeQueueEvent'
+    if ($isAdd -or $isRemove) { $keys += 'createdAt' }
+    if ($isRemove) { $keys += @('beforeCommit', 'reason') }
+    if (-not (Test-ExactKeys $node $keys) -or
         $node.__typename -isnot [string] -or $node.__typename -cnotmatch '\A[A-Z][A-Za-z0-9]*\z' -or
         $node.id -isnot [string] -or $node.id -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or -not $ids.Add($node.id)) {
       return $unknown
     }
-    if ($node.__typename -cin @('AddedToMergeQueueEvent', 'RemovedFromMergeQueueEvent')) {
-      $events.Add([ordered]@{ id = $node.id; kind = $node.__typename })
+    if ($isAdd -or $isRemove) {
+      if (-not (Test-RequiredCheckInstant $node.createdAt)) { return $unknown }
+      $event = [ordered]@{ id = $node.id; kind = $node.__typename; createdAt = $node.createdAt }
+      if ($isRemove) {
+        if ($node.reason -isnot [string] -or [string]::IsNullOrWhiteSpace($node.reason) -or
+            ($null -ne $node.beforeCommit -and
+             (-not (Test-ExactKeys $node.beforeCommit @('oid')) -or
+              $node.beforeCommit.oid -isnot [string] -or $node.beforeCommit.oid -cnotmatch '\A[a-f0-9]{40}\z'))) {
+          return $unknown
+        }
+        $event.beforeCommitOid = $node.beforeCommit.oid
+        $event.reason = $node.reason
+      }
+      $events.Add($event)
     } elseif ($node.__typename -match 'MergeQueue') {
       return $unknown
     }

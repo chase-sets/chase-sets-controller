@@ -1792,8 +1792,9 @@ function Test-RepairQueueTimeline {
     @{ __typename = 'DeployedEvent'; id = 'D_SYNTHETIC_REPAIR' }
   )
   $events = @(
-    @{ __typename = 'AddedToMergeQueueEvent'; id = 'ADD_SYNTHETIC_REPAIR' },
-    @{ __typename = 'RemovedFromMergeQueueEvent'; id = 'REMOVE_SYNTHETIC_REPAIR' }
+    @{ __typename = 'AddedToMergeQueueEvent'; id = 'ADD_SYNTHETIC_REPAIR'; createdAt = '2026-12-01T14:08:08Z' },
+    @{ __typename = 'RemovedFromMergeQueueEvent'; id = 'REMOVE_SYNTHETIC_REPAIR'; createdAt = '2026-12-01T14:28:04Z';
+       beforeCommit = @{ oid = 'e' * 40 }; reason = 'failed_checks' }
   )
   $cases = @(
     @{ name = 'complete no queue events'; first = New-SyntheticConnection $nodes; count = 0 },
@@ -1808,6 +1809,9 @@ function Test-RepairQueueTimeline {
        second = New-SyntheticConnection @($events[0]) 6; secondHead = 'd' * 40 },
     @{ name = 'wrong PR node'; first = New-SyntheticConnection $nodes; responseId = 'PR_SYNTHETIC_OTHER' },
     @{ name = 'missing event id'; first = New-SyntheticConnection @(@{ __typename = 'AddedToMergeQueueEvent' }) },
+    @{ name = 'invalid event timestamp'; first = New-SyntheticConnection @($events[0] + @{} | ForEach-Object { $_.createdAt = 'invalid'; $_ }) },
+    @{ name = 'malformed before commit'; first = New-SyntheticConnection @($events[1] + @{} | ForEach-Object { $_.beforeCommit = @{oid = 'not-an-oid'}; $_ }) },
+    @{ name = 'missing group commit remains absent'; first = New-SyntheticConnection @($events[1] + @{} | ForEach-Object { $_.beforeCommit = $null; $_ }); count = 1 },
     @{ name = 'unknown queue event'; first = New-SyntheticConnection @(@{ __typename = 'MovedInMergeQueueEvent'; id = 'MQ_SYNTHETIC' }) }
   )
   foreach ($case in $cases) {
@@ -1833,8 +1837,14 @@ function Test-RepairQueueTimeline {
     }
     if ($case.name -ceq 'complete paged queue pair') {
       Assert-True ($result.queueEvents[0].kind -ceq 'AddedToMergeQueueEvent' -and $result.queueEvents[0].id -ceq $events[0].id -and
-        $result.queueEvents[1].kind -ceq 'RemovedFromMergeQueueEvent' -and $result.queueEvents[1].id -ceq $events[1].id) (
+        $result.queueEvents[0].createdAt -ceq $events[0].createdAt -and
+        $result.queueEvents[1].kind -ceq 'RemovedFromMergeQueueEvent' -and $result.queueEvents[1].id -ceq $events[1].id -and
+        $result.queueEvents[1].createdAt -ceq $events[1].createdAt -and
+        $result.queueEvents[1].beforeCommitOid -ceq $events[1].beforeCommit.oid -and $result.queueEvents[1].reason -ceq 'failed_checks') (
           "repair queue timeline retains ordered event identities (observed=$($result.queueEvents | ConvertTo-Json -Compress))")
+    }
+    if ($case.name -ceq 'missing group commit remains absent') {
+      Assert-True ($null -eq $result.queueEvents[0].beforeCommitOid) 'a native null group commit does not gain an inferred identity'
     }
   }
   Write-Output 'PASS repair queue timeline reconciles unfiltered pages, exact PR identity, and queue event presence'
