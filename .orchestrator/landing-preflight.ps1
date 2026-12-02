@@ -1745,22 +1745,7 @@ query($owner:String!,$name:String!,$cursor:String){
   [ordered]@{ complete = $true; pullRequests = @($rows | Sort-Object number) }
 }
 
-function Get-RepairQueueSourceBinding([int]$Number, [string]$NodeId, [string]$SourceOid, [string]$EntryId, [string]$BaseOid) {
-  if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $EntryId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
-      $SourceOid -cnotmatch '\A[a-f0-9]{40}\z' -or $BaseOid -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
-  $query = @'
-query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){
-  mergeQueue(branch:"main"){entries(first:2){totalCount pageInfo{hasNextPage} nodes{...BindingEntry}}}
-  pullRequest(number:$pr){id number headRefOid state baseRefName mergeQueueEntry{...BindingEntry}}
-}}
-fragment BindingEntry on MergeQueueEntry{
-  id enqueuedAt jump baseCommit{oid} headCommit{oid} pullRequest{id number headRefOid}
-}
-'@
-  $owner, $name = $Repository.Split("/")
-  $response = Invoke-GhGraphQl $query @{ owner = $owner; name = $name; pr = $Number }
-  if (-not $response.complete) { return $null }
-  $repo = $response.payload.data.repository
+function ConvertTo-RepairQueueSourceBinding($Repo, [int]$Number, [string]$NodeId, [string]$SourceOid, [string]$EntryId, [string]$BaseOid) {
   $pull = $repo.pullRequest
   $queue = $repo.mergeQueue.entries
   if (-not (Test-ExactKeys $pull @('id','number','headRefOid','state','baseRefName','mergeQueueEntry')) -or
@@ -1790,9 +1775,34 @@ fragment BindingEntry on MergeQueueEntry{
     $groupOid = $entry.headCommit.oid
     $enqueuedAt = $entry.enqueuedAt
   }
-  # This binds the live group, not a later regrouping or standing admission.
   [ordered]@{ pr = $Number; prNodeId = $NodeId; sourceOid = $SourceOid; queueEntryId = $EntryId;
     baseOid = $BaseOid; groupOid = $groupOid; enqueuedAt = $enqueuedAt }
+}
+
+function Get-RepairQueueSourceBinding([int]$Number, [string]$NodeId, [string]$SourceOid, [string]$EntryId, [string]$BaseOid) {
+  if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $EntryId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
+      $SourceOid -cnotmatch '\A[a-f0-9]{40}\z' -or $BaseOid -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
+  $query = @'
+query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){
+  mergeQueue(branch:"main"){entries(first:2){totalCount pageInfo{hasNextPage} nodes{...BindingEntry}}}
+  pullRequest(number:$pr){id number headRefOid state baseRefName mergeQueueEntry{...BindingEntry}}
+}}
+fragment BindingEntry on MergeQueueEntry{
+  id enqueuedAt jump baseCommit{oid} headCommit{oid} pullRequest{id number headRefOid}
+}
+'@
+  $owner, $name = $Repository.Split("/")
+  $vars = @{ owner = $owner; name = $name; pr = $Number }
+  $firstResponse = Invoke-GhGraphQl $query $vars
+  if ($firstResponse.complete -isnot [bool] -or -not $firstResponse.complete) { return $null }
+  $first = ConvertTo-RepairQueueSourceBinding $firstResponse.payload.data.repository $Number $NodeId $SourceOid $EntryId $BaseOid
+  if ($null -eq $first) { return $null }
+  $secondResponse = Invoke-GhGraphQl $query $vars
+  if ($secondResponse.complete -isnot [bool] -or -not $secondResponse.complete) { return $null }
+  $second = ConvertTo-RepairQueueSourceBinding $secondResponse.payload.data.repository $Number $NodeId $SourceOid $EntryId $BaseOid
+  if ($null -eq $second -or $second.groupOid -cne $first.groupOid -or $second.enqueuedAt -cne $first.enqueuedAt) { return $null }
+  # This binds the observed live group, not a later regrouping or permission to enqueue.
+  $second
 }
 
 function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid) {

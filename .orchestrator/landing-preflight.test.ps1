@@ -1408,7 +1408,8 @@ foreach ($functionName in @(
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
-    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource"
+    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
+    "ConvertTo-RepairQueueSourceBinding"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1800,7 +1801,7 @@ function Test-RepairQueueSourceBinding {
     pullRequest = @{ id = $node; number = $number; headRefOid = $source; state = 'OPEN'; baseRefName = 'main'; mergeQueueEntry = $entry }
   } | ConvertTo-Json -Compress -Depth 12
   $cases = @(
-    @{ name = 'two exact views'; accepted = $true },
+    @{ name = 'two stable reads'; accepted = $true; reads = 2 },
     @{ name = 'provider incomplete'; incomplete = $true },
     @{ name = 'omitted exact entry'; edit = { param($r) $r.pullRequest.mergeQueueEntry = $null } },
     @{ name = 'partial queue page'; edit = { param($r) $r.mergeQueue.entries.pageInfo.hasNextPage = $true } },
@@ -1814,18 +1815,44 @@ function Test-RepairQueueSourceBinding {
     @{ name = 'changed enqueue time'; edit = { param($r) $r.pullRequest.mergeQueueEntry.enqueuedAt = '2026-12-02T14:08:51Z' } },
     @{ name = 'replacement queue entry'; edit = { param($r) $r.pullRequest.mergeQueueEntry.id = 'MQE_REPLACEMENT' } },
     @{ name = 'malformed nested PR shape'; edit = { param($r) $r.pullRequest.mergeQueueEntry.pullRequest.headRefOid = @($r.pullRequest.headRefOid) } },
-    @{ name = 'queue jump'; edit = { param($r) $r.mergeQueue.entries.nodes[0].jump = $true } }
+    @{ name = 'queue jump'; edit = { param($r) $r.mergeQueue.entries.nodes[0].jump = $true } },
+    @{ name = 'second transport read incomplete'; secondIncomplete = $true; reads = 2 },
+    @{ name = 'truthy completion field is not native success'; completion = 'true' },
+    @{ name = 'entry disappeared between reads'; reads = 2; secondEdit = {
+      param($r)
+      $r.mergeQueue.entries.totalCount = 0
+      $r.mergeQueue.entries.nodes = @()
+      $r.pullRequest.mergeQueueEntry = $null
+    } },
+    @{ name = 'both views regrouped between reads'; reads = 2; secondEdit = {
+      param($r)
+      $r.mergeQueue.entries.nodes[0].headCommit.oid = 'd' * 40
+      $r.pullRequest.mergeQueueEntry.headCommit.oid = 'd' * 40
+    } },
+    @{ name = 'both timestamps changed between reads'; reads = 2; secondEdit = {
+      param($r)
+      $r.mergeQueue.entries.nodes[0].enqueuedAt = '2026-12-02T14:08:51Z'
+      $r.pullRequest.mergeQueueEntry.enqueuedAt = '2026-12-02T14:08:51Z'
+    } }
   )
   foreach ($case in $cases) {
     $repo = $fixture | ConvertFrom-Json -DateKind String -AsHashtable
     if ($case.edit) { & $case.edit $repo }
+    $later = $fixture | ConvertFrom-Json -DateKind String -AsHashtable
+    if ($case.secondEdit) { & $case.secondEdit $later }
+    $observed = @{ reads = 0 }
     $script:collectionGraphResponder = {
       param($Query, $Variables)
       if ($Variables.pr -ne $number -or -not $Query.Contains('mergeQueue(branch:"main")') -or
           -not $Query.Contains('pullRequest(number:$pr)')) { throw 'repair source proof must observe both native views' }
-      [ordered]@{ complete = -not $case.incomplete; payload = @{ data = @{ repository = $repo } } }
+      $observed.reads += 1
+      $complete = if ($case.ContainsKey('completion')) { $case.completion }
+        else { -not ($case.incomplete -or ($observed.reads -eq 2 -and $case.secondIncomplete)) }
+      [ordered]@{ complete = $complete; payload = @{ data = @{ repository = if ($observed.reads -eq 1) { $repo } else { $later } } } }
     }.GetNewClosure()
     $binding = Get-RepairQueueSourceBinding $number $node $source $entryId $base
+    $expectedReads = if ($case.reads) { $case.reads } else { 1 }
+    Assert-True ($observed.reads -eq $expectedReads) "repair source observation count: $($case.name)"
     if ($case.accepted) {
       Assert-True ($binding.pr -eq $number -and $binding.prNodeId -ceq $node -and $binding.queueEntryId -ceq $entryId -and
         $binding.sourceOid -ceq $source -and $binding.baseOid -ceq $base -and $binding.groupOid -ceq $group -and
@@ -1834,7 +1861,7 @@ function Test-RepairQueueSourceBinding {
       Assert-True ($null -eq $binding) "repair group source binding failed open: $($case.name)"
     }
   }
-  Write-Output 'PASS repair group source binding requires exact sole native queue entry and matching PR view'
+  Write-Output 'PASS repair group source binding requires two stable complete native reads'
 }
 
 function Test-RepairQueueTimeline {
