@@ -1807,6 +1807,51 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$ow
   [ordered]@{ complete = $true; queueEvents = @($events) }
 }
 
+function Get-RepairMergeGroupRuns([datetimeoffset]$From, [datetimeoffset]$Through) {
+  $unknown = [ordered]@{ complete = $false; runs = @() }
+  if ($From -eq [datetimeoffset]::MinValue -or $Through -lt $From) { return $unknown }
+  $fromUtc = $From.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+  $throughUtc = $Through.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+  $fromInstant = [datetimeoffset]::Parse($fromUtc, [Globalization.CultureInfo]::InvariantCulture)
+  $throughInstant = [datetimeoffset]::Parse($throughUtc, [Globalization.CultureInfo]::InvariantCulture)
+  $created = [uri]::EscapeDataString("$fromUtc..$throughUtc")
+  $endpoint = "repos/$Repository/actions/workflows/platform-pr.yml/runs?event=merge_group&created=$created"
+  $runs = [Collections.Generic.List[object]]::new()
+  $ids = [Collections.Generic.HashSet[long]]::new()
+  $total = $null
+  for ($page = 1; $page -le 10; $page++) {
+    $response = Invoke-GhRestJson @("$endpoint&per_page=100&page=$page")
+    $value = $response.value
+    if (-not $response.complete -or -not (Test-WholeNumber $value.total_count 0) -or
+        $value.total_count -ge 1000 -or $value.workflow_runs -isnot [Array]) { return $unknown }
+    if ($null -eq $total) { $total = [long]$value.total_count }
+    $remaining = [Math]::Min(100, $total - $runs.Count)
+    if ([long]$value.total_count -ne $total -or $value.workflow_runs.Count -ne $remaining) { return $unknown }
+    foreach ($run in $value.workflow_runs) {
+      if (-not (Test-WholeNumber $run.id 1) -or -not $ids.Add([long]$run.id) -or
+          -not (Test-WholeNumber $run.run_attempt 1) -or -not (Test-WholeNumber $run.check_suite_id 1) -or
+          $run.event -isnot [string] -or $run.event -cne 'merge_group' -or
+          $run.path -isnot [string] -or $run.path -cne '.github/workflows/platform-pr.yml' -or
+          $run.head_sha -isnot [string] -or $run.head_sha -cnotmatch '\A[a-f0-9]{40}\z' -or
+          -not (Test-RequiredCheckInstant $run.created_at) -or -not (Test-RequiredCheckInstant $run.updated_at) -or
+          $run.status -isnot [string] -or $run.status -cnotin @('completed','queued','in_progress','requested','waiting','pending') -or
+          -not (Test-ObjectProperty $run 'conclusion') -or
+          ($run.status -ceq 'completed' -and
+            ($run.conclusion -isnot [string] -or $run.conclusion -cnotin @('success','failure','cancelled','neutral','skipped','timed_out','action_required','startup_failure','stale'))) -or
+          ($run.status -cne 'completed' -and $null -ne $run.conclusion)) { return $unknown }
+      $rowCreated = [datetimeoffset]::Parse($run.created_at, [Globalization.CultureInfo]::InvariantCulture)
+      $rowUpdated = [datetimeoffset]::Parse($run.updated_at, [Globalization.CultureInfo]::InvariantCulture)
+      if ($rowCreated -lt $fromInstant -or $rowCreated -gt $throughInstant -or $rowUpdated -lt $rowCreated) { return $unknown }
+      $runs.Add([ordered]@{
+        id = [long]$run.id; attempt = [long]$run.run_attempt; checkSuiteId = [long]$run.check_suite_id; groupOid = $run.head_sha
+        createdAt = $run.created_at; updatedAt = $run.updated_at; status = $run.status; conclusion = $run.conclusion
+      })
+    }
+    if ($runs.Count -eq $total) { return [ordered]@{ complete = $true; runs = @($runs) } }
+  }
+  $unknown
+}
+
 function Get-FrontierQueue {
   $query = @'
 query($owner:String!,$name:String!,$cursor:String){

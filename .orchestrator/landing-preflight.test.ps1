@@ -1406,7 +1406,8 @@ foreach ($functionName in @(
     "Invoke-RetryConsumptionProtocol", "Get-ConfigurationSha256",
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
-    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration", "Get-RepairQueueTimeline"
+    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
+    "Get-RepairQueueTimeline", "Get-RepairMergeGroupRuns"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1850,9 +1851,66 @@ function Test-RepairQueueTimeline {
   Write-Output 'PASS repair queue timeline reconciles unfiltered pages, exact PR identity, and queue event presence'
 }
 
+function Test-RepairMergeGroupRuns {
+  $from = [datetimeoffset]'2026-12-02T14:08:00Z'
+  $through = [datetimeoffset]'2026-12-02T14:12:00Z'
+  $path = 'repos/chase-sets/chase-sets/actions/workflows/platform-pr.yml/runs?event=merge_group&created=2026-12-02T14%3A08%3A00Z..2026-12-02T14%3A12%3A00Z&per_page=100'
+  $run = @{
+    id = 900101; run_attempt = 1; check_suite_id = 900201; event = 'merge_group'; path = '.github/workflows/platform-pr.yml'
+    head_sha = 'a' * 40; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'
+    status = 'completed'; conclusion = 'success'; pull_requests = @()
+  }
+  $page = @(1..100 | ForEach-Object { $copy = @{} + $run; $copy.id = 900000 + $_; $copy })
+  $cases = @(
+    @{ name = 'empty'; total = 0; rows = @(); expected = 0 },
+    @{ name = 'exact terminal run'; total = 1; rows = @($run); expected = 1 },
+    @{ name = 'two pages'; total = 101; rows = $page; next = @($run); nextTotal = 101; expected = 101 },
+    @{ name = 'missing second page'; total = 101; rows = $page },
+    @{ name = 'moving count'; total = 101; rows = $page; next = @($run); nextTotal = 102 },
+    @{ name = 'duplicate across pages'; total = 101; rows = $page; next = @($page[0]); nextTotal = 101 },
+    @{ name = 'count mismatch'; total = 2; rows = @($run) },
+    @{ name = 'provider window limit'; total = 1000; rows = $page },
+    @{ name = 'wrong event'; key = 'event'; value = 'pull_request' },
+    @{ name = 'wrong workflow path'; key = 'path'; value = '.github/workflows/other.yml' },
+    @{ name = 'created outside the bound'; key = 'created_at'; value = '2026-12-02T14:12:01Z' },
+    @{ name = 'malformed attempt'; key = 'run_attempt'; value = '1' },
+    @{ name = 'terminal without conclusion'; key = 'conclusion'; value = $null }
+  )
+  foreach ($case in $cases) {
+    $rows = $case.rows
+    $total = $case.total
+    if ($case.key) {
+      $changed = @{} + $run
+      $changed[$case.key] = $case.value
+      $rows = @($changed)
+      $total = 1
+    }
+    $script:collectionRestResponses = @{
+      "$path&page=1" = (@{ total_count = $total; workflow_runs = $rows } | ConvertTo-Json -Compress -Depth 8)
+    }
+    if ($case.next) {
+      $script:collectionRestResponses["$path&page=2"] = (
+        @{ total_count = $case.nextTotal; workflow_runs = $case.next } | ConvertTo-Json -Compress -Depth 8)
+    }
+    $result = Get-RepairMergeGroupRuns $from $through
+    if ($case.ContainsKey('expected')) {
+      Assert-True ($result.complete -eq $true -and $result.runs.Count -eq $case.expected) "repair workflow history: $($case.name)"
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.runs.Count -eq 0) "repair workflow history failed open: $($case.name)"
+    }
+    if ($case.name -ceq 'exact terminal run') {
+      Assert-True ($result.runs[0].id -eq $run.id -and $result.runs[0].attempt -eq $run.run_attempt -and
+        $result.runs[0].checkSuiteId -eq $run.check_suite_id -and $result.runs[0].groupOid -ceq $run.head_sha -and
+        $result.runs[0].conclusion -ceq 'success') 'repair workflow history preserves exact group/run/attempt/suite identity'
+    }
+  }
+  Write-Output 'PASS repair workflow history reconciles bounded complete pages and exact run identity'
+}
+
 try {
   if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
     Test-RepairQueueTimeline
+    Test-RepairMergeGroupRuns
     if ($RegressionOnly -eq 'RepairQueueTimelineOnly') { return }
   }
   $mockGh = New-MockGh
