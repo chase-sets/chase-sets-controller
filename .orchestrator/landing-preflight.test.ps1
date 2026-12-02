@@ -1933,7 +1933,15 @@ function Test-RepairQueueWorkflowJoin {
     @{ name = 'wrong group'; events = $pair; field = 'groupOid'; value = 'f' * 40 },
     @{ name = 'unfinished run'; events = $pair; field = 'status'; value = 'in_progress' },
     @{ name = 'before enqueue'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:08:49Z' },
-    @{ name = 'after removal'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:36:41Z' }
+    @{ name = 'after removal'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:36:41Z' },
+    @{ name = 'single failed first attempt remains visible'; events = $pair; field = 'conclusion'; value = 'failure'; expected = 1 },
+    @{ name = 'successful rerun masks the first attempt'; events = $pair; field = 'attempt'; value = 2 },
+    @{ name = 'another group while queued cannot be excluded'; events = $pair;
+       runs = @($run, ($run + @{} | ForEach-Object { $_.id = 900102; $_.groupOid = 'f' * 40; $_.conclusion = 'failure'; $_ })) },
+    @{ name = 'another group at the removal second is ambiguous'; events = $pair;
+       runs = @($run, ($run + @{} | ForEach-Object { $_.id = 900102; $_.groupOid = 'f' * 40; $_.createdAt = $remove.createdAt; $_ })) },
+    @{ name = 'another group outside the interval does not create ambiguity'; events = $pair; expected = 1;
+       runs = @($run, ($run + @{} | ForEach-Object { $_.id = 900102; $_.groupOid = 'f' * 40; $_.createdAt = '2026-12-02T14:36:41Z'; $_ })) }
   )
   $cases[6].events[2].createdAt = '2026-12-02T14:37:00Z'
   $cases[6].events[3].createdAt = '2026-12-02T14:38:00Z'
@@ -1952,12 +1960,13 @@ function Test-RepairQueueWorkflowJoin {
       if ($case.expected -eq 1) {
         Assert-True ($result.groups[0].run.id -eq $run.id -and $result.groups[0].run.attempt -eq $run.attempt -and
           $result.groups[0].removal.beforeCommitOid -ceq $group -and $result.groups[0].add.id -ceq $add.id) 'joined group preserves exact add/removal/run facts'
+        Assert-True ($result.groups[0].run.conclusion -ceq $runs[0].conclusion) 'joined group preserves the terminal conclusion'
       }
     } else {
       Assert-True ($result.complete -eq $false -and $result.groups.Count -eq 0) "repair queue/run join failed open: $($case.name)"
     }
   }
-  Write-Output 'PASS repair queue workflow join refuses missing, duplicate, unstable, and nonterminal group evidence'
+  Write-Output 'PASS repair queue workflow join refuses missing, ambiguous, rerun, and nonterminal group evidence'
 }
 
 function Test-RepairQueueWorkflowHistory {

@@ -1876,15 +1876,28 @@ function Join-RepairQueueWorkflowHistory($Timeline, $Workflow) {
     if ($event.kind -cne 'RemovedFromMergeQueueEvent' -or $null -eq $entry -or
         $event.beforeCommitOid -isnot [string] -or $event.beforeCommitOid -cnotmatch '\A[a-f0-9]{40}\z' -or
         -not $seen.Add($event.beforeCommitOid)) { return $unknown }
-    # A group SHA joins provider facts, but does not prove the historical PR
-    # source head, the breaker signature, or permission to enqueue again.
-    $matches = @($Workflow.runs | Where-Object { $_.groupOid -ceq $event.beforeCommitOid })
-    if ($matches.Count -ne 1 -or $matches[0].status -cne 'completed' -or
-        -not (Test-RequiredCheckInstant $matches[0].createdAt)) { return $unknown }
-    $created = [datetimeoffset]::Parse($matches[0].createdAt, [Globalization.CultureInfo]::InvariantCulture)
     $enteredAt = [datetimeoffset]::Parse($entry.createdAt, [Globalization.CultureInfo]::InvariantCulture)
-    if ($created -lt $enteredAt -or $created -gt $at) { return $unknown }
-    $groups.Add([ordered]@{ add = $entry; removal = $event; run = $matches[0] })
+    $match = $null
+    foreach ($run in $Workflow.runs) {
+      if (-not (Test-RequiredCheckInstant $run.createdAt)) { return $unknown }
+      $created = [datetimeoffset]::Parse($run.createdAt, [Globalization.CultureInfo]::InvariantCulture)
+      $inInterval = $created -ge $enteredAt -and $created -le $at
+      if ($run.groupOid -cne $event.beforeCommitOid) {
+        # The removal only names the final group. Another run in the interval
+        # could be a regrouping of this entry, not an unrelated PR.
+        if ($inInterval) { return $unknown }
+        continue
+      }
+      # The list exposes only the latest attempt. A rerun cannot establish
+      # the prior failure count without exact attempt-level evidence.
+      if ($null -ne $match -or -not $inInterval -or $run.status -cne 'completed' -or
+          -not (Test-WholeNumber $run.attempt 1) -or $run.attempt -ne 1) { return $unknown }
+      $match = $run
+    }
+    # Even a unique group does not prove the historical source head, the
+    # breaker signature, or permission to enqueue again.
+    if ($null -eq $match) { return $unknown }
+    $groups.Add([ordered]@{ add = $entry; removal = $event; run = $match })
     $entry = $null
   }
   if ($null -ne $entry) { return $unknown }
