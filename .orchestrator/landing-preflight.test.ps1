@@ -3284,9 +3284,11 @@ if ([string]$staging.status -ceq "in_progress") {
       $preflight = $mutantPath
       $bypass = Invoke-LoggedProductionPreflight $deployHistory
     } finally { $preflight = $originalPreflight }
+    $mutantPredecessorQueries = Get-JobQueryCount $bypass $previousRun
     Assert-True ($bypass.result.status -ceq 'eligible' -and
       $bypass.result.reason -ceq 'REPORT_ONLY_ELIGIBLE' -and $bypass.result.mutationCount -eq 0 -and
-      (Get-JobQueryCount $bypass $previousRun) -eq 0) 'AC12 always-healthy mutant must expose admission without reading the failed predecessor'
+      $mutantPredecessorQueries -eq 0) ("AC12 always-healthy mutant must expose admission without reading the failed predecessor; " +
+        "observed=$($bypass.result.status)/$($bypass.result.reason), mutations=$($bypass.result.mutationCount), predecessorQueries=$mutantPredecessorQueries")
     Write-Output 'KILLED AC12 mutant=in-progress-always-healthy: failed-predecessor control refuses; isolated mutant admits without predecessor read'
 
     $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture 'runs-completion-restored.json' (New-RealDeployRunFixture)
