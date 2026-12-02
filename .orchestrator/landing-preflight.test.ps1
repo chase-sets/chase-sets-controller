@@ -2865,6 +2865,7 @@ if ([string]$staging.status -ceq "in_progress") {
     $mutantPath = Join-Path $testRoot 'landing-preflight-always-healthy-mutant.ps1'
     [IO.File]::WriteAllText($mutantPath, $mutant, [Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Destination $testRoot
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'routing-data.ps1') -Destination $testRoot
     $failedPredecessorRuns = Copy-TestValue $completionRuns
     $failedPredecessorRuns[1].conclusion = 'failure'
     Set-DeployFixtures $failedPredecessorRuns @{
