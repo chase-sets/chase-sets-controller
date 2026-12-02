@@ -1407,7 +1407,7 @@ foreach ($functionName in @(
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
-    "Get-RepairQueueTimeline", "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory"
+    "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun", "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1983,15 +1983,23 @@ function Test-RepairQueueWorkflowHistory {
   $events = @($add, $remove)
   $run = @{ id = 900101; run_attempt = 1; check_suite_id = 900201; event = 'merge_group'; path = '.github/workflows/platform-pr.yml';
     head_sha = $group; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'; status = 'completed'; conclusion = 'success' }
+  $attemptEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1'
   $cases = @(
     @{ name = 'stable exact pair'; nodes = $events; expected = 1; reads = 2 },
+    @{ name = 'stable failed attempt'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2 },
     @{ name = 'stable empty history'; nodes = @(); expected = 0; reads = 2 },
     @{ name = 'head changed after workflow read'; nodes = $events; afterHead = ('d' * 40); reads = 2 },
     @{ name = 'timeline changed at same count'; nodes = $events; afterNodes = @($add, ($remove + @{} | ForEach-Object {
           $_.beforeCommit = @{ oid = 'f' * 40 }; $_ })); reads = 2 },
     @{ name = 'late removal'; nodes = @($add, ($remove + @{} | ForEach-Object { $_.createdAt = '2026-12-02T14:41:00Z'; $_ })); reads = 1 },
     @{ name = 'event before PR creation'; nodes = @(($add + @{} | ForEach-Object { $_.createdAt = '2026-12-02T13:59:00Z'; $_ }), $remove); reads = 1 },
-    @{ name = 'workflow history unavailable'; nodes = $events; missingWorkflow = $true; reads = 1 }
+    @{ name = 'workflow history unavailable'; nodes = $events; missingWorkflow = $true; reads = 1 },
+    @{ name = 'attempt unavailable'; nodes = $events; missingAttempt = $true; reads = 1 },
+    @{ name = 'attempt from different repository'; nodes = $events; field = 'repository'; value = @{ full_name = 'other/repo' }; reads = 1 },
+    @{ name = 'attempt number differs'; nodes = $events; field = 'run_attempt'; value = 2; reads = 1 },
+    @{ name = 'attempt group differs'; nodes = $events; field = 'head_sha'; value = ('f' * 40); reads = 1 },
+    @{ name = 'attempt check suite differs'; nodes = $events; field = 'check_suite_id'; value = 900202; reads = 1 },
+    @{ name = 'attempt disagrees on conclusion'; nodes = $events; field = 'conclusion'; value = 'failure'; reads = 1 }
   )
   foreach ($case in $cases) {
     $observed = @{ reads = 0 }
@@ -2009,21 +2017,29 @@ function Test-RepairQueueWorkflowHistory {
       [ordered]@{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = $pull } } } }
     }.GetNewClosure()
     $script:collectionRestResponses = @{}
+    $listedRun = @{} + $run
+    if ($case.conclusion) { $listedRun.conclusion = $case.conclusion }
     if (-not $case.missingWorkflow) {
-      $script:collectionRestResponses[$endpoint] = @{ total_count = 1; workflow_runs = @($run) } | ConvertTo-Json -Compress
+      $script:collectionRestResponses[$endpoint] = @{ total_count = 1; workflow_runs = @($listedRun) } | ConvertTo-Json -Compress
+    }
+    if (-not $case.missingAttempt -and $case.nodes.Count -gt 0) {
+      $detail = $listedRun + @{ repository = @{ full_name = 'chase-sets/chase-sets' } }
+      if ($case.field) { $detail[$case.field] = $case.value }
+      $script:collectionRestResponses[$attemptEndpoint] = $detail | ConvertTo-Json -Compress
     }
     $result = Get-RepairQueueWorkflowHistory $number $id $head $through
     Assert-True ($observed.reads -eq $case.reads) "repair history graph reads: $($case.name)"
     if ($case.ContainsKey('expected')) {
       Assert-True ($result.complete -eq $true -and $result.groups.Count -eq $case.expected) "repair history: $($case.name)"
       if ($case.expected -eq 1) {
-        Assert-True ($result.groups[0].run.groupOid -ceq $group -and $result.groups[0].run.id -eq $run.id) 'repair history retains exact group and run'
+        Assert-True ($result.groups[0].run.groupOid -ceq $group -and $result.groups[0].run.id -eq $run.id -and
+          $result.groups[0].run.conclusion -ceq $listedRun.conclusion) 'repair history retains exact group, run and conclusion'
       }
     } else {
       Assert-True ($result.complete -eq $false -and $result.groups.Count -eq 0) "repair history failed open: $($case.name)"
     }
   }
-  Write-Output 'PASS repair history bounds runs by exact PR creation and rejects changed queue timeline evidence'
+  Write-Output 'PASS repair history confirms exact workflow attempts and rejects changed timeline or attempt evidence'
 }
 
 try {

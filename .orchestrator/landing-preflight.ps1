@@ -1811,6 +1811,26 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$ow
   [ordered]@{ complete = $true; createdAt = $identity.createdAt; queueEvents = @($events) }
 }
 
+function ConvertTo-RepairMergeGroupRun($Run) {
+  if (-not (Test-WholeNumber $Run.id 1) -or
+      -not (Test-WholeNumber $Run.run_attempt 1) -or -not (Test-WholeNumber $Run.check_suite_id 1) -or
+      $Run.event -isnot [string] -or $Run.event -cne 'merge_group' -or
+      $Run.path -isnot [string] -or $Run.path -cne '.github/workflows/platform-pr.yml' -or
+      $Run.head_sha -isnot [string] -or $Run.head_sha -cnotmatch '\A[a-f0-9]{40}\z' -or
+      -not (Test-RequiredCheckInstant $Run.created_at) -or -not (Test-RequiredCheckInstant $Run.updated_at) -or
+      $Run.status -isnot [string] -or $Run.status -cnotin @('completed','queued','in_progress','requested','waiting','pending') -or
+      -not (Test-ObjectProperty $Run 'conclusion') -or
+      ($Run.status -ceq 'completed' -and
+        ($Run.conclusion -isnot [string] -or $Run.conclusion -cnotin @('success','failure','cancelled','neutral','skipped','timed_out','action_required','startup_failure','stale'))) -or
+      ($Run.status -cne 'completed' -and $null -ne $Run.conclusion)) { return $null }
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  if ([datetimeoffset]::Parse($Run.updated_at, $culture) -lt [datetimeoffset]::Parse($Run.created_at, $culture)) { return $null }
+  [ordered]@{
+    id = [long]$Run.id; attempt = [long]$Run.run_attempt; checkSuiteId = [long]$Run.check_suite_id; groupOid = $Run.head_sha
+    createdAt = $Run.created_at; updatedAt = $Run.updated_at; status = $Run.status; conclusion = $Run.conclusion
+  }
+}
+
 function Get-RepairMergeGroupRuns([datetimeoffset]$From, [datetimeoffset]$Through) {
   $unknown = [ordered]@{ complete = $false; runs = @() }
   if ($From -eq [datetimeoffset]::MinValue -or $Through -lt $From) { return $unknown }
@@ -1831,25 +1851,12 @@ function Get-RepairMergeGroupRuns([datetimeoffset]$From, [datetimeoffset]$Throug
     if ($null -eq $total) { $total = [long]$value.total_count }
     $remaining = [Math]::Min(100, $total - $runs.Count)
     if ([long]$value.total_count -ne $total -or $value.workflow_runs.Count -ne $remaining) { return $unknown }
-    foreach ($run in $value.workflow_runs) {
-      if (-not (Test-WholeNumber $run.id 1) -or -not $ids.Add([long]$run.id) -or
-          -not (Test-WholeNumber $run.run_attempt 1) -or -not (Test-WholeNumber $run.check_suite_id 1) -or
-          $run.event -isnot [string] -or $run.event -cne 'merge_group' -or
-          $run.path -isnot [string] -or $run.path -cne '.github/workflows/platform-pr.yml' -or
-          $run.head_sha -isnot [string] -or $run.head_sha -cnotmatch '\A[a-f0-9]{40}\z' -or
-          -not (Test-RequiredCheckInstant $run.created_at) -or -not (Test-RequiredCheckInstant $run.updated_at) -or
-          $run.status -isnot [string] -or $run.status -cnotin @('completed','queued','in_progress','requested','waiting','pending') -or
-          -not (Test-ObjectProperty $run 'conclusion') -or
-          ($run.status -ceq 'completed' -and
-            ($run.conclusion -isnot [string] -or $run.conclusion -cnotin @('success','failure','cancelled','neutral','skipped','timed_out','action_required','startup_failure','stale'))) -or
-          ($run.status -cne 'completed' -and $null -ne $run.conclusion)) { return $unknown }
-      $rowCreated = [datetimeoffset]::Parse($run.created_at, [Globalization.CultureInfo]::InvariantCulture)
-      $rowUpdated = [datetimeoffset]::Parse($run.updated_at, [Globalization.CultureInfo]::InvariantCulture)
-      if ($rowCreated -lt $fromInstant -or $rowCreated -gt $throughInstant -or $rowUpdated -lt $rowCreated) { return $unknown }
-      $runs.Add([ordered]@{
-        id = [long]$run.id; attempt = [long]$run.run_attempt; checkSuiteId = [long]$run.check_suite_id; groupOid = $run.head_sha
-        createdAt = $run.created_at; updatedAt = $run.updated_at; status = $run.status; conclusion = $run.conclusion
-      })
+    foreach ($raw in $value.workflow_runs) {
+      $run = ConvertTo-RepairMergeGroupRun $raw
+      if ($null -eq $run -or -not $ids.Add($run.id)) { return $unknown }
+      $rowCreated = [datetimeoffset]::Parse($run.createdAt, [Globalization.CultureInfo]::InvariantCulture)
+      if ($rowCreated -lt $fromInstant -or $rowCreated -gt $throughInstant) { return $unknown }
+      $runs.Add($run)
     }
     if ($runs.Count -eq $total) { return [ordered]@{ complete = $true; runs = @($runs) } }
   }
@@ -1917,11 +1924,22 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
   }
   $workflow = Get-RepairMergeGroupRuns $from $Through
   if (-not $workflow.complete) { return $unknown }
+  $history = Join-RepairQueueWorkflowHistory $before $workflow
+  if (-not $history.complete) { return $unknown }
+  foreach ($group in $history.groups) {
+    $expected = $group.run
+    $detail = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($expected.id)/attempts/$($expected.attempt)")
+    if (-not $detail.complete -or $detail.value.repository.full_name -isnot [string] -or
+        $detail.value.repository.full_name -cne $Repository) { return $unknown }
+    $actual = ConvertTo-RepairMergeGroupRun $detail.value
+    if ($null -eq $actual -or
+        (ConvertTo-Json -InputObject $expected -Compress) -cne (ConvertTo-Json -InputObject $actual -Compress)) { return $unknown }
+  }
   $after = Get-RepairQueueTimeline $Number $NodeId $HeadOid
   if (-not $after.complete -or $before.createdAt -cne $after.createdAt -or
       (ConvertTo-Json -InputObject $before.queueEvents -Depth 4 -Compress) -cne
         (ConvertTo-Json -InputObject $after.queueEvents -Depth 4 -Compress)) { return $unknown }
-  Join-RepairQueueWorkflowHistory $before $workflow
+  $history
 }
 
 function Get-FrontierQueue {
