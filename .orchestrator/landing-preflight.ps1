@@ -31,6 +31,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $preflightSchema = "landing-preflight/v1"
+$standingRepairLogLockPath = Join-Path $PSScriptRoot "orchestration-log-lock.psm1"
+# Read overrides are diagnostic inputs, never a second attempt ledger.
+$standingRepairLedgerPath = Join-Path $PSScriptRoot "dispatch-log.jsonl"
 $frontierAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-authority.json"
 $frontierRetryAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-retry-authority.json"
 $frontierAuthorityIssue = 7476
@@ -1591,6 +1594,110 @@ function Get-PipelineBreakerObservation($History) {
         }
       })
     unpairedClears = $unpairedClears
+  }
+}
+
+function Invoke-StandingRepairReservation(
+  [int]$MaxRows, [long]$MaxBytes, $BreakerRow, $Candidate
+) {
+  if ($Action -cne 'Apply' -or $MutationDisabled) {
+    return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_MUTATION_DISABLED' }
+  }
+  $closed = [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_INVALID_IDENTITY' }
+  if ($BreakerRow.key -isnot [string] -or $BreakerRow.key -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -or
+      $BreakerRow.rowSha256 -isnot [string] -or $BreakerRow.rowSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+      -not (Test-WholeNumber $BreakerRow.line 1) -or
+      -not (Test-WholeNumber $Candidate.pr 1) -or $Candidate.pr -gt [int]::MaxValue -or
+      $Candidate.prNodeId -isnot [string] -or $Candidate.prNodeId -cnotmatch '\APR_[A-Za-z0-9_=-]+\z' -or
+      $Candidate.headOid -isnot [string] -or $Candidate.headOid -cnotmatch '\A[a-f0-9]{40}\z') { return $closed }
+  try {
+    Import-Module $standingRepairLogLockPath -ErrorAction Stop
+    $path = [IO.Path]::GetFullPath($standingRepairLedgerPath)
+    Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $path) -Body {
+      $history = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxRows -MaxBytes $MaxBytes
+      if (-not $history.complete) { return [ordered]@{ reserved = $false; reason = $history.reason } }
+      $breaker = Get-PipelineBreakerObservation $history
+      if (-not $breaker.complete -or $breaker.openRows.Count -ne 1 -or
+          $breaker.openRows[0].key -cne $BreakerRow.key -or
+          $breaker.openRows[0].line -ne $BreakerRow.line -or
+          $breaker.openRows[0].rowSha256 -cne $BreakerRow.rowSha256) {
+        return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_BREAKER_MOVED' }
+      }
+      foreach ($entry in $history.rows) {
+        $row = $entry.value
+        if ($row.kind -ine 'repair-attempt-consumed') { continue }
+        if (-not (Test-ExactKeys $row @('ts','kind','schemaVersion','reason','circuitKey','breakerLine','breakerRowSha256','pr','prNodeId','head')) -or
+            $row.kind -isnot [string] -or $row.kind -cne 'repair-attempt-consumed' -or
+            $row.schemaVersion -isnot [string] -or $row.schemaVersion -cne 'standing-circuit-repair/v1' -or
+            $row.reason -isnot [string] -or $row.reason -cne 'STANDING_CIRCUIT_REPAIR' -or -not (Test-RequiredCheckInstant $row.ts) -or
+            $row.circuitKey -isnot [string] -or $row.circuitKey -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -or
+            -not (Test-WholeNumber $row.breakerLine 1) -or $row.breakerLine -ge $entry.line -or
+            $row.breakerRowSha256 -isnot [string] -or $row.breakerRowSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+            -not (Test-WholeNumber $row.pr 1) -or $row.pr -gt [int]::MaxValue -or
+            $row.prNodeId -isnot [string] -or $row.prNodeId -cnotmatch '\APR_[A-Za-z0-9_=-]+\z' -or
+            $row.head -isnot [string] -or $row.head -cnotmatch '\A[a-f0-9]{40}\z') {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' }
+        }
+        # A changed PR, head or repeated opening of the same circuit cannot
+        # mint a second token. Do not infer re-arm authority from these rows.
+        if ($row.circuitKey -ceq $BreakerRow.key) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_ALREADY_CONSUMED' }
+        }
+      }
+      $record = [ordered]@{
+        ts = [DateTimeOffset]::UtcNow.ToString('o'); kind = 'repair-attempt-consumed'
+        schemaVersion = 'standing-circuit-repair/v1'; reason = 'STANDING_CIRCUIT_REPAIR'
+        circuitKey = $BreakerRow.key; breakerLine = $BreakerRow.line; breakerRowSha256 = $BreakerRow.rowSha256
+        pr = $Candidate.pr; prNodeId = $Candidate.prNodeId; head = $Candidate.headOid
+      }
+      $encoding = [Text.UTF8Encoding]::new($false)
+      $bytes = $encoding.GetBytes(($record | ConvertTo-Json -Compress) + [Environment]::NewLine)
+      $originalLength = [long]$history.audit.bytes
+      if ($bytes.Length -gt ($MaxBytes - $originalLength) -or $history.rows[-1].line -ge $MaxRows) {
+        return [ordered]@{ reserved = $false; reason = 'HISTORY_TRUNCATED' }
+      }
+      $inputStream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+      try {
+        # The reader skips blank lines. Require the last decoded row to be the
+        # physical tail so its line number is also the append budget boundary.
+        $tailLength = $history.rows[-1].byteLength + 2
+        $tail = [byte[]]::new([int][Math]::Min($tailLength, $originalLength))
+        if ($inputStream.Length -ne $originalLength) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' }
+        }
+        [void]$inputStream.Seek(-$tail.Length, [IO.SeekOrigin]::End)
+        $inputStream.ReadExactly($tail)
+        $tailText = $encoding.GetString($tail)
+        if (-not ($tailText.EndsWith($history.rows[-1].raw + "`n", [StringComparison]::Ordinal) -or
+            $tailText.EndsWith($history.rows[-1].raw + "`r`n", [StringComparison]::Ordinal))) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' }
+        }
+      } finally { $inputStream.Dispose() }
+      $stream = Open-OrchestrationLogAppendStream -Path $path
+      try {
+        if ($stream.Length -ne $originalLength) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_MOVED' }
+        }
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+      } finally { $stream.Dispose() }
+      $reread = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+      try {
+        $actual = [byte[]]::new($bytes.Length)
+        if ($reread.Length -ne ($originalLength + $bytes.Length) -or
+            $reread.Seek($originalLength, [IO.SeekOrigin]::Begin) -ne $originalLength) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_UNCONFIRMED' }
+        }
+        $reread.ReadExactly($actual)
+        if ([Convert]::ToHexString($actual) -cne [Convert]::ToHexString($bytes)) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_UNCONFIRMED' }
+        }
+      } finally { $reread.Dispose() }
+      [ordered]@{ reserved = $true; reason = 'STANDING_CIRCUIT_REPAIR'; record = $record }
+    }
+  } catch {
+    # A write may have landed. Never retry or authorize a mutation on error.
+    [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_UNCONFIRMED' }
   }
 }
 

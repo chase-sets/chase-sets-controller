@@ -23,6 +23,7 @@ $ErrorActionPreference = "Stop"
 $routingTestScope=Enter-RoutingDataTestScope
 
 $preflight = Join-Path $PSScriptRoot "landing-preflight.ps1"
+$standingRepairLogLockPath = Join-Path $PSScriptRoot "orchestration-log-lock.psm1"
 $fixture = Join-Path $PSScriptRoot "landing-preflight.fixture.json"
 Import-Module (Join-Path $PSScriptRoot "review-head-contract.psm1") -Force -DisableNameChecking
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("landing-preflight-test-" + [guid]::NewGuid().ToString("N"))
@@ -1409,7 +1410,7 @@ foreach ($functionName in @(
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
-    "ConvertTo-RepairQueueSourceBinding"
+    "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2103,6 +2104,75 @@ function Test-RepairQueueHistoricalSourceCases {
   Write-Output 'PASS historical repair groups require exact retained live source bindings'
 }
 
+function Invoke-TestStandingRepairReservation([string]$Ledger, [int]$MaxRows, [long]$MaxBytes, $Breaker, $Target) {
+  $standingRepairLedgerPath = $Ledger
+  Invoke-StandingRepairReservation $MaxRows $MaxBytes $Breaker $Target
+}
+
+function Test-StandingRepairReservation {
+  $instant = [DateTimeOffset]::Parse('2030-05-09T01:02:03Z')
+  $opening = New-BreakerEvent 'breaker-open' 900111 900112 $instant
+  $target = @{ pr = 900200; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = 'a' * 40 }
+  $ledger = New-History @($opening)
+  $observed = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $ledger)).openRows[0]
+  $Action = 'Report'
+  $MutationDisabled = $false
+  $report = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  $Action = 'Apply'
+  $MutationDisabled = $true
+  $disabledApply = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  Assert-True (-not $report.reserved -and $report.reason -ceq 'REPAIR_RESERVATION_MUTATION_DISABLED' -and
+    -not $disabledApply.reserved -and $disabledApply.reason -ceq 'REPAIR_RESERVATION_MUTATION_DISABLED' -and
+    (Read-ExactHeadReviewHistory -Path $ledger).rows.Count -eq 1) 'Report and mutation-disabled Apply must not consume'
+  $MutationDisabled = $false
+  $first = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  $after = Read-ExactHeadReviewHistory -Path $ledger
+  Assert-True ($first.reserved -eq $true -and $first.reason -ceq 'STANDING_CIRCUIT_REPAIR' -and
+    $after.complete -and $after.rows.Count -eq 2 -and $after.rows[1].value.head -ceq $target.headOid -and
+    $after.rows[1].value.breakerRowSha256 -ceq $observed.rowSha256) "reservation did not persist one exact row: $($first.reason)"
+
+  $before = [IO.File]::ReadAllText($ledger)
+  $differentHead = $target + @{}; $differentHead.headOid = 'b' * 40
+  $differentPr = $target + @{}; $differentPr.pr = 900201; $differentPr.prNodeId = 'PR_SYNTHETIC_OTHER'
+  foreach ($candidate in @($target, $differentHead, $differentPr)) {
+    $retry = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $candidate
+    Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') "reservation replay did not fail closed: $($retry.reason)"
+  }
+  Assert-True ([IO.File]::ReadAllText($ledger) -ceq $before) 'replays may not append or rewrite the ledger'
+  $reopened = New-BreakerEvent 'breaker-open' 900111 900112 ($instant.AddMinutes(1))
+  $repeat = New-History @($opening, $after.rows[1].raw, $reopened)
+  $replacement = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $repeat)).openRows[0]
+  $repeatResult = Invoke-TestStandingRepairReservation $repeat 100 1048576 $replacement $target
+  Assert-True (-not $repeatResult.reserved -and $repeatResult.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') 'a repeated open cannot reset a circuit'
+
+  $cleared = New-BreakerEvent 'breaker-clear' 900111 900112 ($instant.AddMinutes(1))
+  $another = New-BreakerEvent 'breaker-open' 900113 900114 ($instant.AddMinutes(1))
+  $torn = New-History @($opening)
+  [IO.File]::WriteAllText($torn, [IO.File]::ReadAllText($torn).TrimEnd("`r", "`n"))
+  $blank = New-History @($opening, '')
+  $known = New-History @($opening)
+  $malformed = New-History @($opening, '{"kind":"repair-attempt-consumed"}')
+  $cases = @(
+    @{ path = (New-History @($opening, $cleared)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
+    @{ path = (New-History @($opening, $another)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
+    @{ path = (New-History @($reopened)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
+    @{ path = $torn; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $blank; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $malformed; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $known; maxBytes = (Get-Item -LiteralPath $known).Length; reason = 'HISTORY_TRUNCATED' },
+    @{ path = $known; maxRows = 1; reason = 'HISTORY_TRUNCATED' }
+  )
+  foreach ($case in $cases) {
+    $unchanged = [IO.File]::ReadAllText($case.path)
+    $rows = if ($case.maxRows) { $case.maxRows } else { 100 }
+    $bytes = if ($case.maxBytes) { $case.maxBytes } else { 1048576 }
+    $refusal = Invoke-TestStandingRepairReservation $case.path $rows $bytes $observed $target
+    Assert-True (-not $refusal.reserved -and $refusal.reason -ceq $case.reason -and
+      [IO.File]::ReadAllText($case.path) -ceq $unchanged) "repair reservation expected $($case.reason); got $($refusal.reason)"
+  }
+  Write-Output 'PASS standing circuit repair persists one exact reservation and refuses replay or moved/incomplete history'
+}
+
 function Test-RepairQueueWorkflowHistory {
   $head = 'c' * 40
   $group = 'e' * 40
@@ -2184,6 +2254,7 @@ try {
     Test-RepairQueueWorkflowJoin
     Test-RepairQueueWorkflowHistory
     Test-RepairQueueHistoricalSourceCases
+    Test-StandingRepairReservation
     if ($RegressionOnly -eq 'RepairQueueTimelineOnly') { return }
   }
   $mockGh = New-MockGh
