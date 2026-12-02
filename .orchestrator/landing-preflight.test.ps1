@@ -1407,7 +1407,7 @@ foreach ($functionName in @(
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
-    "Get-RepairQueueTimeline", "Get-RepairMergeGroupRuns"
+    "Get-RepairQueueTimeline", "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1907,10 +1907,59 @@ function Test-RepairMergeGroupRuns {
   Write-Output 'PASS repair workflow history reconciles bounded complete pages and exact run identity'
 }
 
+function Test-RepairQueueWorkflowJoin {
+  $group = 'e' * 40
+  $add = @{ id = 'ADD_1'; kind = 'AddedToMergeQueueEvent'; createdAt = '2026-12-02T14:08:50Z' }
+  $remove = @{ id = 'REMOVE_1'; kind = 'RemovedFromMergeQueueEvent'; createdAt = '2026-12-02T14:36:40Z';
+    reason = 'merged'; beforeCommitOid = $group }
+  $run = @{ id = 900101; attempt = 1; checkSuiteId = 900201; groupOid = $group; status = 'completed';
+    conclusion = 'success'; createdAt = '2026-12-02T14:09:09Z'; updatedAt = '2026-12-02T14:36:23Z' }
+  $pair = @($add, $remove)
+  $cases = @(
+    @{ name = 'empty timeline with unrelated run'; events = @(); runs = @($run); expected = 0 },
+    @{ name = 'exact terminal group'; events = $pair; runs = @($run); expected = 1 },
+    @{ name = 'incomplete timeline'; events = $pair; runs = @($run); timelineUnknown = $true },
+    @{ name = 'incomplete workflow'; events = $pair; runs = @($run); workflowUnknown = $true },
+    @{ name = 'orphan removal'; events = @($remove); runs = @($run) },
+    @{ name = 'open queue event'; events = @($add); runs = @($run) },
+    @{ name = 'duplicate group'; events = @($add, $remove, (@{} + $add), (@{} + $remove)); runs = @($run) },
+    @{ name = 'no native run'; events = $pair; runs = @() },
+    @{ name = 'ambiguous group'; events = $pair; runs = @($run, (@{} + $run)) },
+    @{ name = 'wrong group'; events = $pair; field = 'groupOid'; value = 'f' * 40 },
+    @{ name = 'unfinished run'; events = $pair; field = 'status'; value = 'in_progress' },
+    @{ name = 'before enqueue'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:08:49Z' },
+    @{ name = 'after removal'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:36:41Z' }
+  )
+  $cases[6].events[2].createdAt = '2026-12-02T14:37:00Z'
+  $cases[6].events[3].createdAt = '2026-12-02T14:38:00Z'
+  $cases[8].runs[1].id = 900102
+  foreach ($case in $cases) {
+    $runs = $case.runs
+    if ($case.field) {
+      $changed = @{} + $run
+      $changed[$case.field] = $case.value
+      $runs = @($changed)
+    }
+    $result = Join-RepairQueueWorkflowHistory @{complete = -not $case.timelineUnknown; queueEvents = $case.events} (
+      @{complete = -not $case.workflowUnknown; runs = $runs})
+    if ($case.ContainsKey('expected')) {
+      Assert-True ($result.complete -eq $true -and $result.groups.Count -eq $case.expected) "repair queue/run join: $($case.name)"
+      if ($case.expected -eq 1) {
+        Assert-True ($result.groups[0].run.id -eq $run.id -and $result.groups[0].run.attempt -eq $run.attempt -and
+          $result.groups[0].removal.beforeCommitOid -ceq $group -and $result.groups[0].add.id -ceq $add.id) 'joined group preserves exact add/removal/run facts'
+      }
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.groups.Count -eq 0) "repair queue/run join failed open: $($case.name)"
+    }
+  }
+  Write-Output 'PASS repair queue workflow join refuses missing, duplicate, unstable, and nonterminal group evidence'
+}
+
 try {
   if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
     Test-RepairQueueTimeline
     Test-RepairMergeGroupRuns
+    Test-RepairQueueWorkflowJoin
     if ($RegressionOnly -eq 'RepairQueueTimelineOnly') { return }
   }
   $mockGh = New-MockGh

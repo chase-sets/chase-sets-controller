@@ -1852,6 +1852,41 @@ function Get-RepairMergeGroupRuns([datetimeoffset]$From, [datetimeoffset]$Throug
   $unknown
 }
 
+function Join-RepairQueueWorkflowHistory($Timeline, $Workflow) {
+  $unknown = [ordered]@{ complete = $false; groups = @() }
+  if ($Timeline.complete -ne $true -or $Workflow.complete -ne $true -or
+      $Timeline.queueEvents -isnot [Array] -or $Workflow.runs -isnot [Array]) { return $unknown }
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $groups = [Collections.Generic.List[object]]::new()
+  $entry = $null
+  $previous = [datetimeoffset]::MinValue
+  foreach ($event in $Timeline.queueEvents) {
+    if (-not (Test-RequiredCheckInstant $event.createdAt)) { return $unknown }
+    $at = [datetimeoffset]::Parse($event.createdAt, [Globalization.CultureInfo]::InvariantCulture)
+    if ($at -lt $previous) { return $unknown }
+    $previous = $at
+    if ($event.kind -ceq 'AddedToMergeQueueEvent' -and $null -eq $entry) {
+      $entry = $event
+      continue
+    }
+    if ($event.kind -cne 'RemovedFromMergeQueueEvent' -or $null -eq $entry -or
+        $event.beforeCommitOid -isnot [string] -or $event.beforeCommitOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        -not $seen.Add($event.beforeCommitOid)) { return $unknown }
+    # A group SHA joins provider facts, but does not prove the historical PR
+    # source head, the breaker signature, or permission to enqueue again.
+    $matches = @($Workflow.runs | Where-Object { $_.groupOid -ceq $event.beforeCommitOid })
+    if ($matches.Count -ne 1 -or $matches[0].status -cne 'completed' -or
+        -not (Test-RequiredCheckInstant $matches[0].createdAt)) { return $unknown }
+    $created = [datetimeoffset]::Parse($matches[0].createdAt, [Globalization.CultureInfo]::InvariantCulture)
+    $enteredAt = [datetimeoffset]::Parse($entry.createdAt, [Globalization.CultureInfo]::InvariantCulture)
+    if ($created -lt $enteredAt -or $created -gt $at) { return $unknown }
+    $groups.Add([ordered]@{ add = $entry; removal = $event; run = $matches[0] })
+    $entry = $null
+  }
+  if ($null -ne $entry) { return $unknown }
+  [ordered]@{ complete = $true; groups = @($groups) }
+}
+
 function Get-FrontierQueue {
   $query = @'
 query($owner:String!,$name:String!,$cursor:String){
