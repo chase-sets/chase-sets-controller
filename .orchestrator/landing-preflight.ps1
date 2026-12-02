@@ -1712,10 +1712,25 @@ query($owner:String!,$name:String!,$cursor:String){
   $owner, $name = $Repository.Split("/")
   $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name } { param($p) $p.data.repository.pullRequests }
   if (-not $connection.complete) { return [ordered]@{ complete = $false; pullRequests = @() } }
+  $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $numbers = [Collections.Generic.HashSet[int]]::new()
+  foreach ($pull in $connection.nodes) {
+    if (-not (Test-ExactKeys $pull @("id", "number", "state", "isDraft", "headRefOid", "autoMergeRequest")) -or
+        $pull.id -isnot [string] -or $pull.id -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
+        -not (Test-WholeNumber $pull.number 1) -or [long]$pull.number -gt [int]::MaxValue -or
+        $pull.state -isnot [string] -or $pull.state -cne 'OPEN' -or $pull.isDraft -isnot [bool] -or
+        $pull.headRefOid -isnot [string] -or $pull.headRefOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        ($null -ne $pull.autoMergeRequest -and
+          (-not (Test-ExactKeys $pull.autoMergeRequest @('enabledAt')) -or
+           -not (Test-RequiredCheckInstant $pull.autoMergeRequest.enabledAt))) -or
+        -not $ids.Add($pull.id) -or -not $numbers.Add([int]$pull.number)) {
+      return [ordered]@{ complete = $false; pullRequests = @() }
+    }
+  }
   $rows = [Collections.Generic.List[object]]::new()
   foreach ($pull in @($connection.nodes)) {
     $files = Get-FrontierPullRequestFiles ([int]$pull.number)
-    if ($null -eq $files -or [string]$pull.headRefOid -cnotmatch "^[a-f0-9]{40}$" -or [string]$pull.state -cne "OPEN") {
+    if ($null -eq $files) {
       return [ordered]@{ complete = $false; pullRequests = @() }
     }
     $rows.Add([ordered]@{

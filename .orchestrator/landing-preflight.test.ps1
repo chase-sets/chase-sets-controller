@@ -1405,7 +1405,7 @@ foreach ($functionName in @(
     "Invoke-RetryConsumptionProtocol", "Get-ConfigurationSha256",
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
-    "Get-FrontierPullRequestFiles", "Get-FrontierConfiguration"
+    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1688,6 +1688,56 @@ function Test-FrontierCollectionBoundaries {
       "candidate file mutant $($mutant.name) did not fail closed"
   }
   Write-Output "PASS candidate files construct an ordinal typed set for live seven-file and synthetic single-file controls"
+
+  $lead = [ordered]@{ id = "PR_SYNTHETIC_900010"; number = 900010; state = "OPEN"; isDraft = $false; headRefOid = "a" * 40; autoMergeRequest = $null }
+  $other = [ordered]@{ id = "PR_SYNTHETIC_900011"; number = 900011; state = "OPEN"; isDraft = $true; headRefOid = "b" * 40; autoMergeRequest = [ordered]@{ enabledAt = '2026-12-02T12:17:00Z' } }
+  $fileResult = New-SyntheticGraphResult "files" (New-SyntheticConnection @([ordered]@{ path = "synthetic/control/one-file.txt" }))
+  $frontierCases = @(
+    @{ name = "unique"; rows = @($other, $lead); complete = $true },
+    @{ name = "duplicate-row"; rows = @($lead, $other, $other); complete = $false },
+    @{ name = "duplicate-id"; field = "id"; value = $lead.id },
+    @{ name = "duplicate-number"; field = "number"; value = $lead.number },
+    @{ name = "missing-id"; field = "id"; remove = $true },
+    @{ name = "invalid-id"; field = "id"; value = "PR_SYNTHETIC_INVALID`n" },
+    @{ name = "string-number"; field = "number"; value = "900011" },
+    @{ name = "nonpositive-number"; field = "number"; value = 0 },
+    @{ name = "out-of-range-number"; field = "number"; value = ([long][int]::MaxValue + 1) },
+    @{ name = "string-draft"; field = "isDraft"; value = "false" },
+    @{ name = "malformed-auto-merge"; field = "autoMergeRequest"; value = @{ enabledAt = $null } }
+  )
+  foreach ($case in $frontierCases) {
+    $rows = $case.rows
+    if ($case.field) {
+      $changed = @{} + $other
+      if ($case.remove) { $changed.Remove($case.field) } else { $changed[$case.field] = $case.value }
+      $rows = @($lead, $changed)
+    }
+    $graphResult = [ordered]@{ complete = $true; payload = [ordered]@{ data = [ordered]@{ repository = [ordered]@{
+      pullRequests = New-SyntheticConnection $rows
+    } } } }
+    $fileCalls = [Collections.Generic.List[int]]::new()
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Query -cmatch 'pullRequests\(first:100') { return $graphResult }
+      if ($Query -cmatch 'pullRequest\(number:\$pr\)\{files') {
+        $fileCalls.Add([int]$Variables.pr)
+        return $fileResult
+      }
+      throw "unexpected frontier provider request"
+    }.GetNewClosure()
+    $frontier = Get-FrontierOpenPullRequests
+    if ($case.complete) {
+      $ids = @($frontier.pullRequests | ForEach-Object { $_.id })
+      Assert-True ($frontier.complete -eq $true -and $ids.Count -eq 2 -and
+        $lead.id -cin $ids -and $other.id -cin $ids -and
+        @($frontier.pullRequests | Where-Object { $_.autoMerge -eq $true -and $_.id -ceq $other.id }).Count -eq 1 -and
+        $fileCalls.Count -eq 2) "unique open PRs did not produce a complete frontier"
+    } else {
+      Assert-True ($frontier.complete -eq $false -and $frontier.pullRequests.Count -eq 0 -and
+        $fileCalls.Count -eq 0) "open PR frontier accepted $($case.name) or fetched files before identity validation"
+    }
+  }
+  Write-Output "PASS complete open PR frontier requires unique typed identities before file requests"
 
   # Drive the real configuration builder through the synthetic collaborators
   # REST lifecycle so 1-element token preservation is proven at its consumer.
