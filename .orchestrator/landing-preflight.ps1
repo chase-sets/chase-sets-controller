@@ -1746,7 +1746,7 @@ query($owner:String!,$name:String!,$cursor:String){
 }
 
 function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid) {
-  $unknown = [ordered]@{ complete = $false; queueEvents = @() }
+  $unknown = [ordered]@{ complete = $false; createdAt = $null; queueEvents = @() }
   if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $HeadOid -cnotmatch '\A[a-f0-9]{40}\z') {
     return $unknown
   }
@@ -1754,7 +1754,7 @@ function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid
   # The filtered timeline reports totalCount for the unfiltered connection.
   $query = @'
 query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$name){
-  pullRequest(number:$pr){id number headRefOid timelineItems(first:100,after:$cursor){
+  pullRequest(number:$pr){id number headRefOid createdAt timelineItems(first:100,after:$cursor){
     totalCount pageInfo{hasNextPage endCursor} nodes{
       __typename ... on Node{id}
       ... on AddedToMergeQueueEvent{createdAt}
@@ -1763,13 +1763,17 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$ow
   }}
 }}
 '@
+  $identity = @{ createdAt = $null }
   $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name; pr = $Number } {
     param($payload)
     $pull = $payload.data.repository.pullRequest
-    if (-not (Test-ExactKeys $pull @('id', 'number', 'headRefOid', 'timelineItems')) -or
+    if (-not (Test-ExactKeys $pull @('id', 'number', 'headRefOid', 'createdAt', 'timelineItems')) -or
         $pull.id -isnot [string] -or $pull.id -cne $NodeId -or
         -not (Test-WholeNumber $pull.number 1) -or [long]$pull.number -ne $Number -or
-        $pull.headRefOid -isnot [string] -or $pull.headRefOid -cne $HeadOid) { return $null }
+        $pull.headRefOid -isnot [string] -or $pull.headRefOid -cne $HeadOid -or
+        -not (Test-RequiredCheckInstant $pull.createdAt) -or
+        ($null -ne $identity.createdAt -and $pull.createdAt -cne $identity.createdAt)) { return $null }
+    $identity.createdAt = $pull.createdAt
     $pull.timelineItems
   }
   if (-not $connection.complete) { return $unknown }
@@ -1804,7 +1808,7 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$ow
       return $unknown
     }
   }
-  [ordered]@{ complete = $true; queueEvents = @($events) }
+  [ordered]@{ complete = $true; createdAt = $identity.createdAt; queueEvents = @($events) }
 }
 
 function Get-RepairMergeGroupRuns([datetimeoffset]$From, [datetimeoffset]$Through) {
@@ -1885,6 +1889,26 @@ function Join-RepairQueueWorkflowHistory($Timeline, $Workflow) {
   }
   if ($null -ne $entry) { return $unknown }
   [ordered]@{ complete = $true; groups = @($groups) }
+}
+
+function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$HeadOid, [datetimeoffset]$Through) {
+  $unknown = [ordered]@{ complete = $false; groups = @() }
+  $before = Get-RepairQueueTimeline $Number $NodeId $HeadOid
+  if (-not $before.complete) { return $unknown }
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  $from = [datetimeoffset]::Parse($before.createdAt, $culture)
+  if ($Through -lt $from) { return $unknown }
+  foreach ($event in $before.queueEvents) {
+    $at = [datetimeoffset]::Parse($event.createdAt, $culture)
+    if ($at -lt $from -or $at -gt $Through) { return $unknown }
+  }
+  $workflow = Get-RepairMergeGroupRuns $from $Through
+  if (-not $workflow.complete) { return $unknown }
+  $after = Get-RepairQueueTimeline $Number $NodeId $HeadOid
+  if (-not $after.complete -or $before.createdAt -cne $after.createdAt -or
+      (ConvertTo-Json -InputObject $before.queueEvents -Depth 4 -Compress) -cne
+        (ConvertTo-Json -InputObject $after.queueEvents -Depth 4 -Compress)) { return $unknown }
+  Join-RepairQueueWorkflowHistory $before $workflow
 }
 
 function Get-FrontierQueue {
