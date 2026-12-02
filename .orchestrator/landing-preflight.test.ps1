@@ -636,6 +636,11 @@ function Test-RequiredProofScopeOutput($PriorMap) {
   $badRecord.required_proof_paths_json = ConvertTo-Json -InputObject @($proof) -Depth 32 -Compress
   $badRecord.scope_json = ConvertTo-Json -InputObject $scope -Depth 32 -Compress
   $badCases.Add($badRecord)
+  $innerOnly = Copy-TestValue $map
+  $innerScope = ConvertFrom-Json -InputObject $innerOnly.scope_json -AsHashtable -Depth 32
+  $innerScope.requiredProofPaths[0].description = 'not part of the proof record'
+  $innerOnly.scope_json = ConvertTo-Json -InputObject $innerScope -Depth 32 -Compress
+  $badCases.Add($innerOnly)
   $priorLog = ConvertTo-ScopeTestLog $PriorMap
   foreach ($candidate in $badCases) {
     $log = ConvertTo-ScopeTestLog $candidate
@@ -690,6 +695,60 @@ function Test-SyntheticScopeCollector {
   $positive = Invoke-ScopeCollectorControl $job $run $check $log
   Assert-True ($positive.proven -eq $true -and $positive.classification -ceq 'non-deployable' -and
     $positive.evidence.changedFiles -is [string[]] -and $positive.evidence.changedFiles.Count -eq 0) 'owning-scope-step-required synthetic full collector positive'
+  # Captured from classifyChanges/toGithubOutputMap at product 1c746204ce328f59ab385b07035aa7f7bcce0518.
+  $browserMap = Copy-TestValue $script:scopeParityMaps[0]
+  $browserScope = ConvertFrom-Json -InputObject $browserMap.scope_json -AsHashtable
+  $file = 'deployables/corten-pilot/e2e/admin/catalog-integrations.spec.ts'
+  $workspace = '@chase-sets/public-presence'
+  $browserScope.changedFiles = @($file)
+  $browserScope.affectedWorkspaces = @($workspace)
+  $browserScope.directlyAffectedWorkspaces = @($workspace)
+  $browserScope.directlyTestOnlyAffectedWorkspaces = @($workspace)
+  $browserScope.e2eSuiteIds = @('catalog_admin_integrations')
+  foreach ($flag in @('localChecksRequired', 'unitTestsRequired', 'e2eTestsRequired', 'cortenAdminBrowserRequired')) {
+    $browserScope[$flag] = $true
+  }
+  foreach ($flag in @('catalogUatSyntheticRequired', 'cortenMarketplaceBrowserRequired',
+      'cortenPublicBrowserRequired', 'cortenPilotCheckRequired')) {
+    $browserScope[$flag] = $false
+  }
+  $browserScope.integrationRiskReason = 'No integration-risk change detected'
+  $browserScope.requiredProofPaths = @()
+  $browserMap.changed_files_json = ConvertTo-Json -InputObject @($file) -Compress
+  $browserMap.affected_workspaces = $workspace
+  $browserMap.affected_workspaces_json = ConvertTo-Json -InputObject @($workspace) -Compress
+  $browserMap.directly_affected_workspaces_json = $browserMap.affected_workspaces_json
+  $browserMap.e2e_suites = 'catalog_admin_integrations'
+  $browserMap.e2e_suites_json = '["catalog_admin_integrations"]'
+  $browserMap.e2e_suite_batches_json = '["catalog_admin_integrations","rendered_copy"]'
+  $browserMap.local_checks = 'true'
+  $browserMap.unit_tests = 'true'
+  $browserMap.e2e_tests = 'true'
+  $browserMap.integration_risk_reason = $browserScope.integrationRiskReason
+  $browserMap.required_proof_paths_json = '[]'
+  $browserMap.scope_json = ConvertTo-Json -InputObject $browserScope -Depth 32 -Compress
+  $browserLog = ConvertTo-ScopeTestLog $browserMap
+  $browser = Invoke-ScopeCollectorControl $job $run $check $browserLog
+  Assert-True ($browser.proven -and $browser.classification -ceq 'non-deployable' -and
+    $browser.evidence.changedFiles.Count -eq 1 -and $browser.evidence.changedFiles[0] -ceq $file) 'additive browser batches: Catalog spec-only producer map is proven'
+  $missingDedicated = Copy-TestValue $browserMap
+  $missingDedicated.e2e_suite_batches_json = $browserMap.e2e_suites_json
+  $missing = Invoke-ScopeCollectorControl $job $run $check (ConvertTo-ScopeTestLog $missingDedicated)
+  Assert-True (-not $missing.proven -and $missing.reason -ceq 'CHANGE_SCOPE_OUTPUT_MISSING') 'additive browser batches: required rendered-copy batch cannot be omitted'
+
+  # Pure batchBrowserE2eSuiteIds vector from the same pin: duplicates, ordinary,
+  # fallback-duration, unpaired, and explicitly selected rendered-copy suites.
+  $mixed = Copy-TestValue $browserMap
+  $browserScope.e2eSuiteIds = @('tcgplayer_connector_extension', 'agent_apps', 'corten-marketplace-browser',
+    'admin_platform', 'admin_auth', 'rendered_copy', 'admin_platform')
+  $mixed.scope_json = ConvertTo-Json -InputObject $browserScope -Depth 32 -Compress
+  $mixed.e2e_suites = $browserScope.e2eSuiteIds -join ','
+  $mixed.e2e_suites_json = ConvertTo-Json -InputObject $browserScope.e2eSuiteIds -Compress
+  $mixed.e2e_suite_batches_json = '["agent_apps,corten-marketplace-browser","admin_platform,admin_auth","tcgplayer_connector_extension","rendered_copy"]'
+  Assert-True (@(Get-ChangeScopeOutputMaps (ConvertTo-ScopeTestLog $mixed)).Count -eq 1) 'additive browser batches: pinned mixed vector is accepted'
+  $mixed.e2e_suite_batches_json = '["admin_platform,admin_auth","agent_apps,corten-marketplace-browser","tcgplayer_connector_extension","rendered_copy"]'
+  Assert-True (@(Get-ChangeScopeOutputMaps (ConvertTo-ScopeTestLog $mixed)).Count -eq 0) 'additive browser batches: reordered batches are refused'
+  Write-Output 'PASS additive browser batches: owning-step exact map, dedicated copy, unpaired mixed vector, and equality negatives'
   $cases = @(
     @{name='missing-steps';change={param($j,$r,$c) $j.Remove('steps')};reason='STEP_INCOMPLETE'},
     @{name='object-steps';change={param($j,$r,$c) $j.steps=$j.steps[0]};reason='STEP_INCOMPLETE'},
@@ -729,6 +788,10 @@ function Test-SyntheticScopeCollector {
     & $case.change $j $r $c
     $negative = Invoke-ScopeCollectorControl $j $r $c $log
     Assert-True ($negative.proven -eq $false -and $negative.reason -ceq "CHANGE_SCOPE_$($case.reason)") "owning-scope-step-required $($case.name) intended reason actual=$($negative.reason)"
+    if ($case.name -cin @('job-head', 'wrong-name')) {
+      $negative = Invoke-ScopeCollectorControl $j $r $c $browserLog
+      Assert-True (-not $negative.proven -and $negative.reason -ceq "CHANGE_SCOPE_$($case.reason)") "additive map does not weaken $($case.name) refusal"
+    }
   }
   $mutants = @(
     @{name='ignore-owning-step';case='absent-owning';fn='Get-HostedChangeScopeObservation';before='-not $owningStepComplete';after='$false'},

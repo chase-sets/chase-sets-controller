@@ -599,7 +599,7 @@ function Get-BodySha256([string]$Body) {
 }
 
 function Get-ObjectKeys($Value) {
-  if ($Value -is [Collections.IDictionary]) { return [string[]]@($Value.Keys) }
+  if ($Value -is [Collections.IDictionary]) { return [string[]]@($Value.psbase.Keys) }
   if ($null -eq $Value) { return [string[]]@() }
   return [string[]]@($Value.PSObject.Properties.Name)
 }
@@ -844,18 +844,34 @@ function Get-ChangeScopeOutputMaps([string]$LogText) {
       $expected.e2e_suites = $scope.e2eSuiteIds -join ','
       $expected.exposure_posture_categories = $scope.exposurePostureCategories -join ','
       foreach ($key in $expected.Keys) { if ($candidate[$key] -cne $expected[$key]) { $invalidCandidate = $true; continue scopeCandidate } }
-      # Pinned producer: scripts/e2e-suites.mjs at 2d77c295802c06eb73543a2010babe5d02392fb7.
-      # Keep the duration/order partition and greedy size-two batching in parity.
+      # Historical producer: scripts/e2e-suites.mjs at 2d77c295802c06eb73543a2010babe5d02392fb7.
       $durations = [ordered]@{
         marketplace_browse = 420; marketplace_account = 300; marketplace_checkout = 540
         marketplace_seller = 360; catalog_admin_integrations = 720; catalog_admin_modeling = 660
         admin_growth = 360; admin_commerce = 420; admin_support = 240; admin_platform = 240
         admin_auth = 180; admin_access = 300; platform_mcp_sdk = 90
       }
+      $suiteIds = $scope.e2eSuiteIds
+      $unpaired = [string[]]@()
+      $renderedCopy = $false
+      if ($hasProofPaths) {
+        # Additive producer: scripts/e2e-suites.mjs at 1c746204ce328f59ab385b07035aa7f7bcce0518.
+        $durations = [ordered]@{
+          catalog_admin_integrations = 720; catalog_admin_modeling = 660
+          admin_growth = 360; admin_commerce = 420; admin_support = 240; admin_platform = 240
+          admin_auth = 180; admin_access = 300; platform_mcp_sdk = 90; agent_apps = 60
+          tcgplayer_connector_extension = 1002; tcgplayer_operator_extension = 60; rendered_copy = 900
+        }
+        $copyOwners = @('rendered_copy', 'catalog_admin_integrations', 'catalog_admin_modeling',
+          'admin_growth', 'admin_commerce', 'admin_support', 'admin_access')
+        $renderedCopy = @($suiteIds | Where-Object { $_ -cin $copyOwners }).Count -gt 0
+        if ('tcgplayer_connector_extension' -cin $suiteIds) { $unpaired = @('tcgplayer_connector_extension') }
+        $suiteIds = @($suiteIds | Where-Object { $_ -cne 'rendered_copy' -and $_ -cnotin $unpaired })
+      }
       $order = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
       foreach ($id in $durations.Keys) { $order.Add($id, $order.Count) }
       $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-      $suites = @(foreach ($id in $scope.e2eSuiteIds) {
+      $suites = @(foreach ($id in $suiteIds) {
           if ($seen.Add($id)) {
             [pscustomobject]@{ id = $id; order = $(if ($order.ContainsKey($id)) { $order[$id] } else { 999 }); duration = $(if ($order.ContainsKey($id)) { $durations[$id] } else { 300 }) }
           }
@@ -869,6 +885,8 @@ function Get-ChangeScopeOutputMaps([string]$LogText) {
         $target.duration += $suite.duration
       }
       $suiteBatches = [string[]]@(foreach ($batch in $batches) { (@($batch.suites | Sort-Object -Stable order | ForEach-Object { $_.id }) -join ',') })
+      $suiteBatches += $unpaired
+      if ($renderedCopy) { $suiteBatches += 'rendered_copy' }
       $encoded = [ordered]@{
         changed_files_json = $scope.changedFiles; affected_workspaces_json = $scope.affectedWorkspaces
         directly_affected_workspaces_json = $scope.directlyAffectedWorkspaces; e2e_suites_json = $scope.e2eSuiteIds
