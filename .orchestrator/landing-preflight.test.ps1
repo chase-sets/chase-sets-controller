@@ -8,6 +8,7 @@ param(
     "ExecutedUnrecognizedStaging",
     "SensitivityRequired",
     "BreakerRepairFrontierOnly",
+    "RepairQueueTimelineOnly",
     "Decision7643AdapterOnly",
     "ScopeAwareBreakerOnly",
     "RequiredCheckReducerOnly",
@@ -1405,7 +1406,7 @@ foreach ($functionName in @(
     "Invoke-RetryConsumptionProtocol", "Get-ConfigurationSha256",
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
-    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration"
+    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration", "Get-RepairQueueTimeline"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1779,7 +1780,71 @@ function Test-FrontierCollectionBoundaries {
   Write-Output "PASS collaborators REST lifecycle reaches complete frontier configuration"
 }
 
+function Test-RepairQueueTimeline {
+  $number = 900200
+  $id = 'PR_SYNTHETIC_REPAIR'
+  $head = 'c' * 40
+  $nodes = @(
+    @{ __typename = 'PullRequestCommit'; id = 'C_SYNTHETIC_REPAIR' },
+    @{ __typename = 'IssueComment'; id = 'IC_SYNTHETIC_REPAIR' },
+    @{ __typename = 'ReadyForReviewEvent'; id = 'RR_SYNTHETIC_REPAIR' },
+    @{ __typename = 'CrossReferencedEvent'; id = 'CR_SYNTHETIC_REPAIR' },
+    @{ __typename = 'DeployedEvent'; id = 'D_SYNTHETIC_REPAIR' }
+  )
+  $events = @(
+    @{ __typename = 'AddedToMergeQueueEvent'; id = 'ADD_SYNTHETIC_REPAIR' },
+    @{ __typename = 'RemovedFromMergeQueueEvent'; id = 'REMOVE_SYNTHETIC_REPAIR' }
+  )
+  $cases = @(
+    @{ name = 'complete no queue events'; first = New-SyntheticConnection $nodes; count = 0 },
+    @{ name = 'complete empty timeline'; first = New-SyntheticConnection @(); count = 0 },
+    @{ name = 'complete paged queue pair'; first = New-SyntheticConnection ($nodes + $events[0]) 7 $true 'next';
+       second = New-SyntheticConnection @($events[1]) 7; count = 2 },
+    @{ name = 'count mismatch'; first = New-SyntheticConnection @() 5 },
+    @{ name = 'missing next cursor'; first = New-SyntheticConnection $nodes 6 $true },
+    @{ name = 'across-page duplicate'; first = New-SyntheticConnection $nodes 6 $true 'next';
+       second = New-SyntheticConnection @($nodes[1]) 6 },
+    @{ name = 'head drift on next page'; first = New-SyntheticConnection $nodes 6 $true 'next';
+       second = New-SyntheticConnection @($events[0]) 6; secondHead = 'd' * 40 },
+    @{ name = 'wrong PR node'; first = New-SyntheticConnection $nodes; responseId = 'PR_SYNTHETIC_OTHER' },
+    @{ name = 'missing event id'; first = New-SyntheticConnection @(@{ __typename = 'AddedToMergeQueueEvent' }) },
+    @{ name = 'unknown queue event'; first = New-SyntheticConnection @(@{ __typename = 'MovedInMergeQueueEvent'; id = 'MQ_SYNTHETIC' }) }
+  )
+  foreach ($case in $cases) {
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Query -cnotmatch 'timelineItems\(first:100,after:\$cursor\)' -or $Query -match 'itemTypes' -or $Variables.pr -ne $number) {
+        throw 'repair history requires the exact PR and an unfiltered timeline'
+      }
+      $secondPage = $Variables.cursor -ceq 'next'
+      $pull = [ordered]@{
+        id = if ($case.responseId) { $case.responseId } else { $id }
+        number = $number
+        headRefOid = if ($secondPage -and $case.secondHead) { $case.secondHead } else { $head }
+        timelineItems = if ($secondPage) { $case.second } else { $case.first }
+      }
+      [ordered]@{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = $pull } } } }
+    }.GetNewClosure()
+    $result = Get-RepairQueueTimeline $number $id $head
+    if ($case.ContainsKey('count')) {
+      Assert-True ($result.complete -eq $true -and $result.queueEvents.Count -eq $case.count) "repair queue timeline: $($case.name)"
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.queueEvents.Count -eq 0) "repair queue timeline failed open: $($case.name)"
+    }
+    if ($case.name -ceq 'complete paged queue pair') {
+      Assert-True ($result.queueEvents[0].kind -ceq 'AddedToMergeQueueEvent' -and $result.queueEvents[0].id -ceq $events[0].id -and
+        $result.queueEvents[1].kind -ceq 'RemovedFromMergeQueueEvent' -and $result.queueEvents[1].id -ceq $events[1].id) (
+          "repair queue timeline retains ordered event identities (observed=$($result.queueEvents | ConvertTo-Json -Compress))")
+    }
+  }
+  Write-Output 'PASS repair queue timeline reconciles unfiltered pages, exact PR identity, and queue event presence'
+}
+
 try {
+  if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
+    Test-RepairQueueTimeline
+    if ($RegressionOnly -eq 'RepairQueueTimelineOnly') { return }
+  }
   $mockGh = New-MockGh
   $env:LANDING_PREFLIGHT_MOCK_GRAPH = Write-JsonFixture "graph.json" (New-ProductionGraphFixture)
   $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture "runs.json" (New-RealDeployRunFixture)

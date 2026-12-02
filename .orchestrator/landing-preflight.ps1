@@ -1745,6 +1745,47 @@ query($owner:String!,$name:String!,$cursor:String){
   [ordered]@{ complete = $true; pullRequests = @($rows | Sort-Object number) }
 }
 
+function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid) {
+  $unknown = [ordered]@{ complete = $false; queueEvents = @() }
+  if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $HeadOid -cnotmatch '\A[a-f0-9]{40}\z') {
+    return $unknown
+  }
+  $owner, $name = $Repository.Split("/")
+  # The filtered timeline reports totalCount for the unfiltered connection.
+  $query = @'
+query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$name){
+  pullRequest(number:$pr){id number headRefOid timelineItems(first:100,after:$cursor){
+    totalCount pageInfo{hasNextPage endCursor} nodes{__typename ... on Node{id}}
+  }}
+}}
+'@
+  $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name; pr = $Number } {
+    param($payload)
+    $pull = $payload.data.repository.pullRequest
+    if (-not (Test-ExactKeys $pull @('id', 'number', 'headRefOid', 'timelineItems')) -or
+        $pull.id -isnot [string] -or $pull.id -cne $NodeId -or
+        -not (Test-WholeNumber $pull.number 1) -or [long]$pull.number -ne $Number -or
+        $pull.headRefOid -isnot [string] -or $pull.headRefOid -cne $HeadOid) { return $null }
+    $pull.timelineItems
+  }
+  if (-not $connection.complete) { return $unknown }
+  $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $events = [Collections.Generic.List[object]]::new()
+  foreach ($node in $connection.nodes) {
+    if (-not (Test-ExactKeys $node @('__typename', 'id')) -or
+        $node.__typename -isnot [string] -or $node.__typename -cnotmatch '\A[A-Z][A-Za-z0-9]*\z' -or
+        $node.id -isnot [string] -or $node.id -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or -not $ids.Add($node.id)) {
+      return $unknown
+    }
+    if ($node.__typename -cin @('AddedToMergeQueueEvent', 'RemovedFromMergeQueueEvent')) {
+      $events.Add([ordered]@{ id = $node.id; kind = $node.__typename })
+    } elseif ($node.__typename -match 'MergeQueue') {
+      return $unknown
+    }
+  }
+  [ordered]@{ complete = $true; queueEvents = @($events) }
+}
+
 function Get-FrontierQueue {
   $query = @'
 query($owner:String!,$name:String!,$cursor:String){
