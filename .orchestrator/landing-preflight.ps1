@@ -34,6 +34,9 @@ $preflightSchema = "landing-preflight/v1"
 $standingRepairLogLockPath = Join-Path $PSScriptRoot "orchestration-log-lock.psm1"
 # Read overrides are diagnostic inputs, never a second attempt ledger.
 $standingRepairLedgerPath = Join-Path $PSScriptRoot "dispatch-log.jsonl"
+# Activated circuit bindings belong to reviewed release bytes, not to caller
+# parameters, PR comments, or machine-local authority files.
+$standingRepairAuthorityJson = '{"schemaVersion":"standing-circuit-repair-authority/v1","circuits":[]}'
 $frontierAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-authority.json"
 $frontierRetryAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-retry-authority.json"
 $frontierAuthorityIssue = 7476
@@ -1617,11 +1620,18 @@ function Invoke-StandingRepairReservation(
       $history = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxRows -MaxBytes $MaxBytes
       if (-not $history.complete) { return [ordered]@{ reserved = $false; reason = $history.reason } }
       $breaker = Get-PipelineBreakerObservation $history
-      if (-not $breaker.complete -or $breaker.openRows.Count -ne 1 -or
+      if (-not $breaker.complete -or $breaker.openRows.Count -ne 1 -or $breaker.unpairedClears -ne 0 -or
           $breaker.openRows[0].key -cne $BreakerRow.key -or
           $breaker.openRows[0].line -ne $BreakerRow.line -or
           $breaker.openRows[0].rowSha256 -cne $BreakerRow.rowSha256) {
         return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_BREAKER_MOVED' }
+      }
+      if ($Candidate.receiptIdentity) {
+        $review = Reduce-ExactHeadReview -Pr $Candidate.pr -CurrentHead $Candidate.headOid -History $history
+        if (-not (Test-StandingRepairReview $review $Candidate.headOid) -or
+            $review.latest.receiptIdentity -cne $Candidate.receiptIdentity) {
+          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_REVIEW_MOVED' }
+        }
       }
       foreach ($entry in $history.rows) {
         $row = $entry.value
@@ -3265,6 +3275,7 @@ function Get-ImmediateQueueObservation {
       return [ordered]@{ complete = $false; totalCount = $null; entries = @() }
     }
     $next = $observations[$observationIndex]
+    if ($null -ne $next.standingRepair) { return $next.standingRepair.queue }
     if ($null -ne $next.decision7643Adapter) { return $next.decision7643Adapter.queue }
     if ($null -ne $next.admission) { return $next.admission.queue }
     return [ordered]@{ complete = $false; totalCount = $null; entries = @() }
@@ -3303,7 +3314,7 @@ function Test-PreflightObservation($Observation, $Review) {
   Test-NonHoldPreflightObservation $Observation $Review
 }
 
-function Test-NonHoldPreflightObservation($Observation, $Review) {
+function Test-NonHoldPreflightObservation($Observation, $Review, [switch]$PrerequisitesOnly) {
   $invalid = Test-PreflightPullObservation $Observation
   if ($null -ne $invalid) { return $invalid }
   $pull = $Observation.pr
@@ -3358,6 +3369,7 @@ function Test-NonHoldPreflightObservation($Observation, $Review) {
       [string]$Observation.deploy.conclusion -cne "success") {
     return [pscustomobject][ordered]@{ status = "refused"; reason = "DEPLOY_UNHEALTHY" }
   }
+  if ($PrerequisitesOnly) { return [ordered]@{ status = 'eligible'; reason = 'PREREQUISITES_CURRENT' } }
   if ($Observation.breaker.complete -ne $true) {
     return [pscustomobject][ordered]@{ status = "unknown"; reason = if ($Observation.breaker.reason) { [string]$Observation.breaker.reason } else { "BREAKER_AUTHORITY_UNREADABLE" } }
   }
@@ -3389,6 +3401,17 @@ function Test-NonHoldPreflightObservation($Observation, $Review) {
           scopeAwareBreaker = $true
         }
       }
+      $standing = Test-StandingRepairAdmission $Observation $Review
+      if ($standing) {
+        $script:standingRepairEvaluation = $standing
+        $script:currentAdmission = $standing.admission
+        return [pscustomobject][ordered]@{
+          status = if ($standing.admitted) { 'eligible' } else { 'refused' }
+          reason = if ($standing.admitted) { 'STANDING_CIRCUIT_REPAIR' } else { 'PIPELINE_BREAKER_OPEN' }
+          repair = $standing.admitted
+          standingRepair = $true
+        }
+      }
       return [pscustomobject][ordered]@{ status = "refused"; reason = "PIPELINE_BREAKER_OPEN"; repair = $false; scopeAwareBreaker = $false }
     }
     return [pscustomobject][ordered]@{ status = "eligible"; reason = "BREAKER_REPAIR_FRONTIER_ADMITTED"; repair = $true }
@@ -3401,6 +3424,179 @@ function Get-ReviewReduction([string]$Head) {
   Reduce-ExactHeadReview -Pr $Pr -CurrentHead $Head -History $history
 }
 
+function Test-StandingRepairReview($Review, [string]$Head) {
+  $Review.state -ceq 'authorized' -and $Review.reason -ceq 'LATEST_EXACT_HEAD_PASS' -and $Review.currentHead -ceq $Head -and
+    $Review.latest.reviewedHead -ceq $Head -and $Review.latest.outcome -ceq 'PASS' -and
+    $Review.latest.authorityKind -cne 'rebase-only-continuation' -and
+    $Review.latest.receiptIdentity -cmatch '\A[a-f0-9]{64}\z'
+}
+
+function Get-StandingRepairCircuit($Breaker) {
+  if ($ControllerCandidate -or $Repository -cne 'chase-sets/chase-sets') { return $null }
+  try {
+    $document = if ($fixtureScenario) { [string]$fixtureScenario.standingAuthorityJson } else { $standingRepairAuthorityJson }
+    $doc = ConvertFrom-ClosedJson $document
+    if (-not (Test-ExactKeys $doc @('schemaVersion','circuits')) -or
+        $doc.schemaVersion -cne 'standing-circuit-repair-authority/v1' -or $doc.circuits -isnot [Array]) { return $null }
+    if ($Breaker.complete -ne $true -or $Breaker.healthy -ne $false -or
+        @($Breaker.openRows).Count -ne 1 -or @($Breaker.open).Count -ne 1 -or
+        $Breaker.open[0] -cne $Breaker.openRows[0].key -or $Breaker.unpairedClears -ne 0) { return $null }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $match = $null
+    foreach ($circuit in $doc.circuits) {
+      if (-not (Test-ExactKeys $circuit @('key','breakerRowSha256','incident','incidentNodeId','repair','repairNodeId','repairBodySha256','configurationSha256')) -or
+          $circuit.key -isnot [string] -or $circuit.key -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -or -not $seen.Add($circuit.key) -or
+          -not (Test-WholeNumber $circuit.incident 1) -or $circuit.incident -gt [int]::MaxValue -or
+          -not (Test-WholeNumber $circuit.repair 1) -or $circuit.repair -gt [int]::MaxValue -or $circuit.repair -eq $circuit.incident) { return $null }
+      foreach ($field in @('incidentNodeId','repairNodeId')) {
+        if ($circuit[$field] -isnot [string] -or $circuit[$field] -cnotmatch '\AI_[A-Za-z0-9_=-]+\z') { return $null }
+      }
+      foreach ($field in @('breakerRowSha256','repairBodySha256','configurationSha256')) {
+        if ($circuit[$field] -isnot [string] -or $circuit[$field] -cnotmatch '\A[a-f0-9]{64}\z') { return $null }
+      }
+      if ($circuit.key -ceq $Breaker.openRows[0].key -and $circuit.breakerRowSha256 -ceq $Breaker.openRows[0].rowSha256) { $match = $circuit }
+    }
+    return $match
+  } catch { return $null }
+}
+
+function Get-StandingRepairProviderObservation($Circuit, [string]$Head, [bool]$Audit) {
+  $query = @'
+query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$repair:Int!){repository(owner:$owner,name:$name){
+  autoMergeAllowed mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed viewerPermission
+  defaultBranchRef{name target{... on Commit{oid}}}
+  mergeQueue(branch:"main"){configuration{mergeMethod maximumEntriesToBuild maximumEntriesToMerge minimumEntriesToMerge minimumEntriesToMergeWaitTime checkResponseTimeout mergingStrategy}}
+  pullRequest(number:$pr){id number state isDraft headRefOid baseRefName isCrossRepository mergeable mergeQueueEntry{id}}
+  incident:issue(number:$incident){id number state}
+  repair:issue(number:$repair){id number state body}
+}}
+'@
+  $owner, $name = $Repository.Split('/')
+  $variables = @{ owner = $owner; name = $name; pr = $Pr; incident = $Circuit.incident; repair = $Circuit.repair }
+  $before = Invoke-GhGraphQl $query $variables
+  $repo = $before.payload.data.repository
+  if (-not $before.complete -or $null -eq $repo -or $null -eq $repo.mergeQueue.configuration -or
+      $repo.pullRequest.headRefOid -cne $Head) { return $null }
+  $base = [string]$repo.defaultBranchRef.target.oid
+  if ($base -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
+  $compare = Invoke-GhRestJson @("repos/$Repository/compare/$base...${Head}")
+  if (-not $compare.complete) { return $null }
+  $open = Get-FrontierOpenPullRequests
+  if (-not $open.complete) { return $null }
+  $queue = Get-FrontierQueue
+  if (-not $queue.complete) { return $null }
+  $configuration = Get-FrontierConfiguration @{
+    autoMergeAllowed = $repo.autoMergeAllowed; mergeCommitAllowed = $repo.mergeCommitAllowed
+    rebaseMergeAllowed = $repo.rebaseMergeAllowed; squashMergeAllowed = $repo.squashMergeAllowed
+    viewerPermission = $repo.viewerPermission; mergeQueue = $repo.mergeQueue.configuration
+  } $open
+  $history = if (-not $Audit) { Get-RepairQueueWorkflowHistory $Pr $repo.pullRequest.id $Head ([datetimeoffset]::UtcNow) }
+  $after = Invoke-GhGraphQl $query $variables
+  if (-not $after.complete -or (Get-CanonicalSha256 $repo) -cne (Get-CanonicalSha256 $after.payload.data.repository)) { return $null }
+  [ordered]@{
+    complete = $true; pull = $repo.pullRequest; defaultBranch = $repo.defaultBranchRef
+    compare = $compare.value
+    incident = $repo.incident; repair = $repo.repair; open = $open; queue = $queue
+    configuration = $configuration; history = $history
+  }
+}
+
+function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, $ImmediateQueue = $null) {
+  $circuit = Get-StandingRepairCircuit $Observation.breaker
+  if ($null -eq $circuit) { return $null }
+  $audit = $null -ne $Mutation
+  $pull = $Observation.pr
+  $head = [string]$pull.head
+  $base = [string]$pull.baseHead
+  $prerequisites = if ($audit) { (Test-NonHoldPreflightObservation $Observation $Review -PrerequisitesOnly).status -ceq 'eligible' } else { $true }
+  $exact = $prerequisites -and $pull.baseRefName -ceq 'main' -and $base -cmatch '\A[a-f0-9]{40}\z' -and
+    $pull.id -cmatch '\APR_[A-Za-z0-9_=-]+\z' -and @($pull.requiredContexts).Count -eq 1 -and
+    $pull.requiredContexts[0] -ceq 'PR Required' -and (Test-StandingRepairReview $Review $head)
+  $canonicalInput = [string]::Equals([IO.Path]::GetFullPath($HistoryPath), [IO.Path]::GetFullPath($standingRepairLedgerPath), [StringComparison]::Ordinal)
+  $data = if ($exact -and $canonicalInput) {
+    if ($fixtureScenario) { $Observation.standingRepair }
+    else {
+      try { Get-StandingRepairProviderObservation $circuit $head $audit }
+      catch { $null }
+    }
+  }
+  $candidate = [ordered]@{ id = $pull.id; number = $Pr; headOid = $head; baseOid = $base }
+  $matches = @($data.open.pullRequests | Where-Object { $_.number -eq $Pr })
+  $target = if ($matches.Count -eq 1) { $matches[0] }
+  $collisions = @(
+    foreach ($other in @($data.open.pullRequests | Where-Object { $_.number -ne $Pr })) {
+      foreach ($path in $other.files) {
+        if ($path -cin $target.files) { [ordered]@{ pr = $other.number; path = $path } }
+      }
+    }
+  )
+  $native = $data.pull
+  $inc = $data.incident
+  $repair = $data.repair
+  $marker = "Repairs circuit: https://github.com/$Repository/issues/$($circuit.incident)"
+  $issue = @($pull.closingIssues | Where-Object { $_.number -eq $circuit.repair -and $_.state -ceq 'OPEN' })
+  $conjuncts = [ordered]@{
+    exactReviewAndBase = $exact
+    canonicalHistory = $canonicalInput
+    nativeCandidate = $data.complete -eq $true -and
+      (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','isCrossRepository','mergeable','mergeQueueEntry')) -and
+      $native.id -ceq $pull.id -and (Test-WholeNumber $native.number 1) -and $native.number -eq $Pr -and
+      $native.state -ceq 'OPEN' -and $native.isDraft -is [bool] -and -not $native.isDraft -and
+      $native.isCrossRepository -is [bool] -and -not $native.isCrossRepository -and
+      $native.headRefOid -ceq $head -and $native.baseRefName -ceq 'main' -and $native.mergeable -ceq 'MERGEABLE' -and
+      $data.defaultBranch.name -ceq 'main' -and $data.defaultBranch.target.oid -ceq $base -and
+      $data.compare.base_commit.sha -ceq $base -and $data.compare.merge_base_commit.sha -ceq $base -and
+      $data.compare.status -ceq 'ahead'
+    incidentAndRepair = $inc.id -ceq $circuit.incidentNodeId -and (Test-WholeNumber $inc.number 1) -and
+      $inc.number -eq $circuit.incident -and $inc.state -ceq 'OPEN' -and
+      $repair.id -ceq $circuit.repairNodeId -and (Test-WholeNumber $repair.number 1) -and
+      $repair.number -eq $circuit.repair -and $repair.state -ceq 'OPEN' -and
+      $issue.Count -eq 1 -and $repair.body -is [string] -and (Get-BodySha256 $repair.body) -ceq $circuit.repairBodySha256 -and
+      @($repair.body -split '\r?\n' | Where-Object { $_ -ceq $marker }).Count -eq 1 -and
+      @($pull.closingIssues | Where-Object { $_.number -eq $circuit.incident }).Count -eq 0
+    conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
+      $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and $collisions.Count -eq 0
+    configuration = (Test-FrontierConfiguration $data.configuration) -and $data.configuration.sha256 -ceq $circuit.configurationSha256
+    # A historical group, even a failed one, is not equivalent to a
+    # verified same-circuit failure. Only the zero-history case is wired.
+    noPriorAttemptProved = $audit -or (Test-RepairQueueHistorySource $data.history @() $Pr $pull.id $head)
+    queue = $false
+  }
+  $queuePredicates = [ordered]@{}
+  $observedEntry = $null
+  if ($audit) {
+    if ($data.queue.complete -eq $true -and $data.queue.totalCount -eq 1 -and @($data.queue.entries).Count -eq 1) {
+      $observedEntry = $data.queue.entries[0]
+    }
+    $firstEntry = if ($ImmediateQueue.complete -eq $true -and $ImmediateQueue.totalCount -eq 1 -and @($ImmediateQueue.entries).Count -eq 1) { $ImmediateQueue.entries[0] }
+    $queuePredicates = Get-StableEntryConjuncts $Mutation $observedEntry $candidate
+    $firstPredicates = Get-StableEntryConjuncts $Mutation $firstEntry $candidate
+    $conjuncts.queue = $Mutation.complete -eq $true -and $pull.mergeQueueEntryId -ceq $Mutation.entryId -and
+      $native.mergeQueueEntry.id -ceq $Mutation.entryId -and
+      $firstEntry.transient.position -eq 1 -and $observedEntry.transient.position -eq 1 -and
+      $firstEntry.transient.baseOid -ceq $base -and $observedEntry.transient.baseOid -ceq $base -and
+      @($queuePredicates.Values | Where-Object { $_ -ne $true }).Count -eq 0 -and
+      @($firstPredicates.Values | Where-Object { $_ -ne $true }).Count -eq 0
+  } else {
+    $conjuncts.queue = $data.queue.complete -eq $true -and $data.queue.totalCount -eq 0 -and
+      $data.queue.entries -is [Array] -and $data.queue.entries.Count -eq 0 -and $null -eq $native.mergeQueueEntry
+  }
+  $admitted = @($conjuncts.Values | Where-Object { $_ -ne $true }).Count -eq 0
+  [ordered]@{
+    admitted = $admitted; candidate = $candidate; breakerRow = $Observation.breaker.openRows[0]
+    projection = [ordered]@{
+      circuit = $circuit; breaker = $Observation.breaker.openRows[0]; candidate = $candidate
+      open = $data.open; deploy = $Observation.deploy; required = $pull.requiredCheckReductions; closing = $pull.closingIssues
+      receipt = $Review.latest.receiptIdentity
+    }
+    admission = [ordered]@{
+      schemaVersion = 'standing-circuit-repair-admission/v1'
+      decision = if ($admitted) { 'STANDING_CIRCUIT_REPAIR' } else { 'STANDING_CIRCUIT_REPAIR_REFUSED' }
+      circuit = [ordered]@{ key = $circuit.key; breakerRowSha256 = $circuit.breakerRowSha256; incident = $circuit.incident; repair = $circuit.repair }
+      conjuncts = $conjuncts; queuePredicates = $queuePredicates; collisions = $collisions
+    }
+  }
+}
 
 
 function Test-DirectLandingAuthorityComplete($Observation, $Review) {
@@ -3585,6 +3781,7 @@ mutation($id:ID!,$clientMutationId:String!){
 $script:currentAdmission = $null
 $script:frontierEvaluation = $null
 $script:decision7643Evaluation = $null
+$script:standingRepairEvaluation = $null
 $script:enqueueAttempts = 0
 $script:dequeueAttempts = 0
 $initial = Get-AuthorityObservation
@@ -3596,6 +3793,7 @@ $initialReview = if ($initial.pr -and [string]$initial.pr.head -cmatch "^[a-f0-9
 $initialDecision = Test-PreflightObservation $initial $initialReview
 $initialFrontier = $script:frontierEvaluation
 $initialDecision7643 = $script:decision7643Evaluation
+$initialStanding = $script:standingRepairEvaluation
 $initialDirectAuthority = Test-DirectLandingAuthorityComplete $initial $initialReview
 if ($initialDecision.status -ne "eligible") {
   if ($Action -ne 'Apply' -or -not $initialDirectAuthority -or $MutationDisabled) {
@@ -3658,9 +3856,21 @@ if ($null -eq $final.pr -or [string]$final.pr.head -cne [string]$initial.pr.head
 $finalReview = Get-ReviewReduction ([string]$final.pr.head)
 $script:frontierEvaluation = $null
 $script:decision7643Evaluation = $null
+$script:standingRepairEvaluation = $null
 $finalDecision = Test-PreflightObservation $final $finalReview
 $finalFrontier = $script:frontierEvaluation
 $finalDecision7643 = $script:decision7643Evaluation
+$finalStanding = $script:standingRepairEvaluation
+$standingAdmission = $initialDecision.standingRepair -eq $true -or $finalDecision.standingRepair -eq $true
+if ($standingAdmission) {
+  if (-not $initialStanding.admitted -or -not $finalStanding.admitted -or
+      (Get-CanonicalSha256 $initialStanding.projection) -cne (Get-CanonicalSha256 $finalStanding.projection)) {
+    $script:currentAdmission = if ($finalStanding) { $finalStanding.admission } else { $initialStanding.admission }
+    $script:currentAdmission.decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE'
+    New-PreflightResult 'refused' 'PIPELINE_BREAKER_OPEN' 0 $initial $final $finalReview | ConvertTo-Json -Depth 100
+    return
+  }
+}
 if ($finalDecision.status -ne "eligible") {
   $finalDirectAuthority = Test-DirectLandingAuthorityComplete $final $finalReview
   if ($initialDirectAuthority -and $finalDirectAuthority) {
@@ -3690,7 +3900,28 @@ if ($scopeAwareBreakerAdmission) {
 $repairAdmission = $initialDecision.repair -eq $true -or $finalDecision.repair -eq $true
 $decision7643Admission = $initialDecision.decision7643Adapter -eq $true -or $finalDecision.decision7643Adapter -eq $true
 if ($repairAdmission) {
-  if ($decision7643Admission) {
+  if ($standingAdmission) {
+    $target = @{
+      pr = $Pr; prNodeId = [string]$final.pr.id; headOid = [string]$final.pr.head
+      receiptIdentity = [string]$finalReview.latest.receiptIdentity
+    }
+    # Fixtures exercise the call ordering but can never append a real attempt.
+    $reservation = if ($fixtureScenario) {
+      [ordered]@{
+        reserved = $fixtureScenario.standingReservation.reserved -eq $true
+        reason = if ($fixtureScenario.standingReservation.reserved -eq $true) { 'STANDING_CIRCUIT_REPAIR' } else { 'REPAIR_RESERVATION_ALREADY_CONSUMED' }
+        fixture = $true
+      }
+    } else {
+      Invoke-StandingRepairReservation $MaxHistoryRows $MaxHistoryBytes $finalStanding.breakerRow $target
+    }
+    $script:currentAdmission.reservation = $reservation
+    if ($reservation.reserved -ne $true) {
+      $script:currentAdmission.decision = 'STANDING_REPAIR_RESERVATION_REFUSED'
+      New-PreflightResult 'refused' $reservation.reason 0 $initial $final $finalReview | ConvertTo-Json -Depth 100
+      return
+    }
+  } elseif ($decision7643Admission) {
     if ($initialDecision.repair -ne $true -or $finalDecision.repair -ne $true -or
         $initialDecision.decision7643Adapter -ne $true -or $finalDecision.decision7643Adapter -ne $true -or
         (Get-CanonicalSha256 (Get-Decision7643StableProjection $initialDecision7643.snapshot)) -cne
@@ -3730,7 +3961,7 @@ $mutationCount = 1
 $mutationResult = Invoke-EnqueueMutation ([string]$final.pr.id) ([string]$final.pr.head) $repairAdmission
 if ($repairAdmission) {
   $script:currentAdmission.mutation = [ordered]@{
-    schemaVersion = if ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-mutation/v1" } else { "breaker-repair-frontier-mutation/v1" }
+    schemaVersion = if ($standingAdmission) { 'standing-circuit-repair-mutation/v1' } elseif ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-mutation/v1" } else { "breaker-repair-frontier-mutation/v1" }
     reason = $mutationResult.reason
     entryId = $mutationResult.entryId
     clientMutationId = $mutationResult.clientMutationId
@@ -3748,12 +3979,13 @@ if ($repairAdmission) {
   # The complete paginated queue is deliberately the first provider
   # observation after the enqueue response. No admission branch precedes it.
   $immediateQueue = Get-ImmediateQueueObservation
+  $auditSchema = if ($standingAdmission) { 'standing-circuit-repair-audit/v1' } elseif ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-audit/v1" } else { "breaker-repair-frontier-audit/v1" }
   if ([string]::IsNullOrWhiteSpace([string]$mutationResult.entryId)) {
     $queueEntries = @($immediateQueue.entries)
-    $auditCandidate = if ($decision7643Admission) { $finalDecision7643.snapshot.candidate } else { $finalFrontier.snapshot.candidate }
+    $auditCandidate = if ($standingAdmission) { $finalStanding.candidate } elseif ($decision7643Admission) { $finalDecision7643.snapshot.candidate } else { $finalFrontier.snapshot.candidate }
     $queuePredicates = Get-StableEntryConjuncts $mutationResult $(if ($queueEntries.Count -eq 1) { $queueEntries[0] } else { $null }) $auditCandidate
     $audit = [ordered]@{
-      schemaVersion = if ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-audit/v1" } else { "breaker-repair-frontier-audit/v1" }
+      schemaVersion = $auditSchema
       decision = "unknown"
       entryShape = $null -ne $mutationResult.entry -and $mutationResult.entry.valid -eq $true
       stableAuthority = $false
@@ -3771,12 +4003,17 @@ if ($repairAdmission) {
     return
   }
   $auditObservation = Get-AuthorityObservation
-  $auditEvaluation = if ($decision7643Admission) {
+  $auditEvaluation = if ($standingAdmission) {
+    Test-StandingRepairAdmission $auditObservation (Get-ReviewReduction ([string]$final.pr.head)) $mutationResult $immediateQueue
+  } elseif ($decision7643Admission) {
     Test-Decision7643LandingAdapter $auditObservation $mutationResult $immediateQueue
   } else {
     Test-BreakerRepairFrontier $auditObservation $mutationResult $immediateQueue
   }
-  $stable = if ($decision7643Admission) {
+  $stable = if ($standingAdmission) {
+    $auditEvaluation.admitted -and
+      (Get-CanonicalSha256 $auditEvaluation.projection) -ceq (Get-CanonicalSha256 $finalStanding.projection)
+  } elseif ($decision7643Admission) {
     $auditEvaluation.admitted -and
       (Get-CanonicalSha256 (Get-Decision7643StableProjection $auditEvaluation.snapshot)) -ceq
         (Get-CanonicalSha256 (Get-Decision7643StableProjection $finalDecision7643.snapshot))
@@ -3786,10 +4023,12 @@ if ($repairAdmission) {
         (Get-CanonicalSha256 (Get-FrontierStableProjection $finalFrontier.snapshot))
   }
   $failedPredicates = [Collections.Generic.List[string]]::new()
-  foreach ($entry in $auditEvaluation.admission.conjuncts.GetEnumerator()) { if ($entry.Value -ne $true) { $failedPredicates.Add("authority.$($entry.Key)") } }
-  foreach ($entry in $auditEvaluation.admission.queuePredicates.GetEnumerator()) { if ($entry.Value -ne $true) { $failedPredicates.Add("entry.$($entry.Key)") } }
+  if ($auditEvaluation) {
+    foreach ($entry in $auditEvaluation.admission.conjuncts.GetEnumerator()) { if ($entry.Value -ne $true) { $failedPredicates.Add("authority.$($entry.Key)") } }
+    foreach ($entry in $auditEvaluation.admission.queuePredicates.GetEnumerator()) { if ($entry.Value -ne $true) { $failedPredicates.Add("entry.$($entry.Key)") } }
+  }
   $audit = [ordered]@{
-    schemaVersion = if ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-audit/v1" } else { "breaker-repair-frontier-audit/v1" }
+    schemaVersion = $auditSchema
     decision = if ($stable) { "confirmed" } else { "compromised" }
     entryShape = $null -ne $mutationResult.entry -and $mutationResult.entry.valid -eq $true
     stableAuthority = $stable
@@ -3801,6 +4040,14 @@ if ($repairAdmission) {
   }
   $script:currentAdmission.audit = $audit
   if (-not $stable) {
+    if ($standingAdmission -and ($auditObservation.pr.id -cne $final.pr.id -or
+        $auditObservation.pr.head -cne $final.pr.head -or
+        $auditObservation.pr.mergeQueueEntryId -cne $mutationResult.entryId)) {
+      $script:currentAdmission.decision = 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED'
+      $script:currentAdmission.nonPass = 'PARK'
+      New-PreflightResult 'unknown' 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED' $mutationCount $initial $final $finalReview | ConvertTo-Json -Depth 100
+      return
+    }
     $script:dequeueAttempts = 1
     $mutationCount = 2
     $dequeue = Invoke-DequeueMutation ([string]$final.pr.id) ([string]$mutationResult.entryId)

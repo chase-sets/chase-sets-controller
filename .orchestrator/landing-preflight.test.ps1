@@ -9,6 +9,7 @@ param(
     "SensitivityRequired",
     "BreakerRepairFrontierOnly",
     "RepairQueueTimelineOnly",
+    "StandingRepairOnly",
     "Decision7643AdapterOnly",
     "ScopeAwareBreakerOnly",
     "RequiredCheckReducerOnly",
@@ -1410,7 +1411,7 @@ foreach ($functionName in @(
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
-    "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation"
+    "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2139,6 +2140,14 @@ function Test-StandingRepairReservation {
     Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') "reservation replay did not fail closed: $($retry.reason)"
   }
   Assert-True ([IO.File]::ReadAllText($ledger) -ceq $before) 'replays may not append or rewrite the ledger'
+  $reviewLedger = New-History @($opening, (New-Pass $headA))
+  $expected = @{ pr = 6254; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = $headA; receiptIdentity = ('b' * 64) }
+  $reviewMoved = Invoke-TestStandingRepairReservation $reviewLedger 100 1048576 $observed $expected
+  Assert-True ($reviewMoved.reason -ceq 'REPAIR_RESERVATION_REVIEW_MOVED' -and
+    (Read-ExactHeadReviewHistory -Path $reviewLedger).rows.Count -eq 2) 'reservation must recheck exact review under lock'
+  $expected.receiptIdentity = (Reduce-ExactHeadReview -Pr 6254 -CurrentHead $headA -History (Read-ExactHeadReviewHistory -Path $reviewLedger)).latest.receiptIdentity
+  $confirmed = Invoke-TestStandingRepairReservation $reviewLedger 100 1048576 $observed $expected
+  Assert-True ($confirmed.reserved -and (Read-ExactHeadReviewHistory -Path $reviewLedger).rows.Count -eq 3) 'unchanged exact review consumes once'
   $reopened = New-BreakerEvent 'breaker-open' 900111 900112 ($instant.AddMinutes(1))
   $repeat = New-History @($opening, $after.rows[1].raw, $reopened)
   $replacement = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $repeat)).openRows[0]
@@ -2246,7 +2255,124 @@ function Test-RepairQueueWorkflowHistory {
   Write-Output 'PASS repair history confirms exact workflow attempts and rejects changed timeline or attempt evidence'
 }
 
+function Test-StandingRepairApply {
+  $runtime = Join-Path $testRoot 'standing-fixture-runtime'
+  [void][IO.Directory]::CreateDirectory($runtime)
+  foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $runtime
+  }
+  $path = Join-Path $runtime 'dispatch-log.jsonl'
+  $opening = New-BreakerEvent 'breaker-open' 900111 900112 ([datetimeoffset]::UtcNow.AddHours(-1))
+  Copy-Item -LiteralPath (New-History @($opening, (New-Pass $headA))) -Destination $path
+  $before = (Get-FileHash -LiteralPath $path).Hash
+  $observation = New-ScopeBreakerObservation $null
+  $observation.breaker = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $path)
+  $observation.pr.baseHead = $repairBase
+  $observation.pr.closingIssues[0].number = 900114
+  $observation.pr.checks = @((New-SyntheticRequiredCheckProjection 7000 '2026-12-02T15:00:00Z'))
+  $body = "Synthetic fix`nRepairs circuit: https://github.com/chase-sets/chase-sets/issues/900113"
+  $entry = [ordered]@{
+    id = 'MQE_SYNTHETIC_STANDING'; position = 1; state = 'AWAITING_CHECKS'; solo = $false; jump = $false
+    baseCommit = @{ oid = $repairBase }; headCommit = @{ oid = $repairHead }
+    pullRequest = @{ id = $observation.pr.id; number = 6254; headRefOid = $headA }
+  }
+  $observation.standingRepair = [ordered]@{
+    complete = $true
+    pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null }
+    defaultBranch = @{ name = 'main'; target = @{ oid = $repairBase } }
+    compare = @{ base_commit = @{sha = $repairBase}; merge_base_commit = @{sha = $repairBase}; status = 'ahead' }
+    incident = @{ id = 'I_SYNTHETIC_STANDING_INCIDENT'; number = 900113; state = 'OPEN' }
+    repair = @{ id = 'I_SYNTHETIC_STANDING_REPAIR'; number = 900114; state = 'OPEN'; body = $body }
+    open = @{ complete = $true; pullRequests = @(
+        @{ number = 6254; id = $observation.pr.id; headOid = $headA; isDraft = $false; autoMerge = $false; files = @('scripts/addons.mjs','scripts/addons.test.mjs') },
+        @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs') }
+      ) }
+    queue = @{ complete = $true; totalCount = 0; entries = @() }
+    configuration = New-FrontierConfiguration
+    history = @{ complete = $true; groups = @() }
+  }
+  $record = [ordered]@{
+    schemaVersion = 'standing-circuit-repair-authority/v1'
+    circuits = @([ordered]@{
+        key = $observation.breaker.openRows[0].key; breakerRowSha256 = $observation.breaker.openRows[0].rowSha256
+        incident = 900113; incidentNodeId = 'I_SYNTHETIC_STANDING_INCIDENT'
+        repair = 900114; repairNodeId = 'I_SYNTHETIC_STANDING_REPAIR'; repairBodySha256 = Get-TestSha256 $body
+        configurationSha256 = $observation.standingRepair.configuration.sha256
+      })
+  }
+  $audit = Copy-TestValue $observation
+  $audit.pr.mergeQueueEntryId = $entry.id
+  $audit.standingRepair.pull.mergeQueueEntry = @{ id = $entry.id }
+  $audit.standingRepair.queue = @{ complete = $true; totalCount = 1; entries = @((ConvertTo-QueueEntryObservation $entry)) }
+  $positive = @{
+    observations = @($observation, (Copy-TestValue $observation), $audit)
+    standingAuthorityJson = $record | ConvertTo-Json -Depth 8 -Compress
+    standingReservation = @{ reserved = $true }
+    mutation = @{ enqueue = @{ complete = $true; entry = $entry }; dequeue = @{ complete = $true; entryId = $entry.id } }
+  }
+  $collision = Copy-TestValue $positive
+  $collision.observations[0].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs','scripts/addons.test.mjs')
+  $nativeConflict = Copy-TestValue $positive
+  $nativeConflict.observations[0].standingRepair.pull.mergeable = 'CONFLICTING'
+  $prior = Copy-TestValue $positive
+  $prior.observations[0].standingRepair.history.groups = @(@{run = @{ conclusion = 'failure' }})
+  $wrongBinding = Copy-TestValue $positive
+  $badRecord = Copy-TestValue $record
+  $badRecord.circuits[0].breakerRowSha256 = 'f' * 64
+  $wrongBinding.standingAuthorityJson = $badRecord | ConvertTo-Json -Depth 8 -Compress
+  $moved = Copy-TestValue $positive
+  $moved.observations[1].standingRepair.repair.body += "`nchanged"
+  $closedIncident = Copy-TestValue $positive
+  $closedIncident.observations[0].standingRepair.incident.state = 'CLOSED'
+  $queueOccupied = Copy-TestValue $positive
+  $queueOccupied.observations[0].standingRepair.queue = Copy-TestValue $audit.standingRepair.queue
+  $replay = Copy-TestValue $positive
+  $replay.standingReservation.reserved = $false
+  $unknownEntry = Copy-TestValue $positive
+  $unknownEntry.mutation.enqueue.complete = $false
+  $auditCollision = Copy-TestValue $positive
+  $auditCollision.observations[2].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs')
+  $auditWrongEntry = Copy-TestValue $auditCollision
+  $auditWrongEntry.observations[2].pr.mergeQueueEntryId = 'MQE_OTHER'
+  $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior
+    wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
+    replay = $replay; unknownEntry = $unknownEntry; auditCollision = $auditCollision; auditWrongEntry = $auditWrongEntry }
+  $cases = @(
+    @{ name = 'positive'; action = 'Apply'; reason = 'ENQUEUE_CONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'positive'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
+    @{ name = 'positive'; action = 'Apply'; disabled = $true; reason = 'MUTATION_HARD_DISABLED'; mutations = 0 },
+    @{ name = 'collision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
+    @{ name = 'prior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved' },
+    @{ name = 'wrongBinding'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+    @{ name = 'moved'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+    @{ name = 'closedIncident'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'queueOccupied'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'queue' },
+    @{ name = 'replay'; action = 'Apply'; reason = 'REPAIR_RESERVATION_ALREADY_CONSUMED'; mutations = 0 },
+    @{ name = 'unknownEntry'; action = 'Apply'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; mutations = 1; audit = 'unknown' },
+    @{ name = 'auditCollision'; action = 'Apply'; reason = 'ADMISSION_COMPROMISE_RECOVERED'; mutations = 2; audit = 'compromised' },
+    @{ name = 'auditWrongEntry'; action = 'Apply'; reason = 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+  )
+  $fixturePath = Write-JsonFixture 'standing-repair-apply.json' @{ schema = 'landing-preflight-fixture/v1'; scenarios = $scenarios }
+  foreach ($case in $cases) {
+    $result = & (Join-Path $runtime 'landing-preflight.ps1') -Pr 6254 -Action $case.action -MutationDisabled:([bool]$case.disabled) -AuthorityFixture $fixturePath -AuthorityScenario $case.name -GhCommand (Join-Path $testRoot 'provider-sentinel-must-not-run.exe') |
+      ConvertFrom-Json -AsHashtable -DateKind String
+    Assert-True ($result.reason -ceq $case.reason -and $result.mutationCount -eq $case.mutations) "standing $($case.name)/$($case.action): $($result.reason); count=$($result.mutationCount); decision=$($result.admission.decision); gates=$($result.admission.conjuncts | ConvertTo-Json -Compress)"
+    Assert-True (-not $case.denied -or $result.admission.conjuncts[$case.denied] -eq $false) "standing negative $($case.name) refused at its own gate"
+    Assert-True (-not $case.audit -or $result.admission.audit.decision -ceq $case.audit) "standing audit $($case.name)"
+    Assert-True ((Get-FileHash -LiteralPath $path).Hash -ceq $before) 'fixture cannot write attempt to the ledger'
+  }
+  Write-Output "PASS standing circuit repair Apply/Report controls: $($cases.Count)"
+}
+
 try {
+  if ($RegressionOnly -in @('All', 'StandingRepairOnly')) {
+    Test-StandingRepairApply
+    if ($RegressionOnly -eq 'StandingRepairOnly') {
+      Test-StandingRepairReservation
+      return
+    }
+  }
   if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
     Test-RepairQueueSourceBinding
     Test-RepairQueueTimeline
