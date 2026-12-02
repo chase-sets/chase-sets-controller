@@ -2363,6 +2363,58 @@ function Test-StandingRepairApply {
     Assert-True ((Get-FileHash -LiteralPath $path).Hash -ceq $before) 'fixture cannot write attempt to the ledger'
   }
   Write-Output "PASS standing circuit repair Apply/Report controls: $($cases.Count)"
+
+  # Exercise the real reservation at its production call site while provider
+  # reads and mutations stay inert. Only the scratch copy omits the fixture
+  # reservation branch; the installed fixture route is still non-writing.
+  $scratchPreflight = Join-Path $runtime 'landing-preflight.ps1'
+  $scratchSource = [IO.File]::ReadAllText($scratchPreflight)
+  $reservationAssignments = @($productionAst.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$reservation' -and
+        $node.Right -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Right.ElseClause.Statements.Count -eq 1 -and
+        $node.Right.ElseClause.Statements[0].Extent.Text.StartsWith('Invoke-StandingRepairReservation ', [StringComparison]::Ordinal)
+    }, $true))
+  Assert-True ($reservationAssignments.Count -eq 1) 'exactly one standing reservation assignment wraps the production call'
+  $assignment = $reservationAssignments[0]
+  $sharedEnqueues = @($productionAst.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$mutationResult' -and
+        $node.Right.Extent.Text.StartsWith('Invoke-EnqueueMutation ', [StringComparison]::Ordinal)
+    }, $true))
+  Assert-True ($sharedEnqueues.Count -eq 1 -and $assignment.Extent.EndOffset -lt $sharedEnqueues[0].Extent.StartOffset) 'reserve durably before the shared enqueue'
+  Assert-True ($scratchSource.Substring($assignment.Extent.StartOffset, $assignment.Extent.Text.Length) -ceq $assignment.Extent.Text) 'scratch reservation call matches parsed production bytes'
+  $productionCall = '$reservation = ' + $assignment.Right.ElseClause.Statements[0].Extent.Text
+  $scratchSource = $scratchSource.Substring(0, $assignment.Extent.StartOffset) + $productionCall +
+    $scratchSource.Substring($assignment.Extent.EndOffset)
+  [IO.File]::WriteAllText($scratchPreflight, $scratchSource, [Text.UTF8Encoding]::new($false))
+  Copy-Item -LiteralPath $standingRepairLogLockPath -Destination $runtime
+
+  $invoke = @{
+    Pr = 6254; AuthorityFixture = $fixturePath; GhCommand = Join-Path $testRoot 'provider-sentinel-must-not-run.exe'
+  }
+  $report = & $scratchPreflight @invoke -AuthorityScenario positive -Action Report | ConvertFrom-Json -AsHashtable -DateKind String
+  $conflicting = & $scratchPreflight @invoke -AuthorityScenario collision -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+  Assert-True ($report.reason -ceq 'REPORT_ONLY_ELIGIBLE' -and $report.mutationCount -eq 0 -and
+    $conflicting.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $conflicting.mutationCount -eq 0 -and
+    (Get-FileHash -LiteralPath $path).Hash -ceq $before) 'report and conflicting Apply must not reach the real reservation'
+
+  $first = & $scratchPreflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+  $retained = Read-ExactHeadReviewHistory -Path $path
+  Assert-True ($first.reason -ceq 'ENQUEUE_CONFIRMED' -and $first.mutationCount -eq 1 -and
+    $first.admission.reservation.fixture -ne $true -and $first.admission.audit.decision -ceq 'confirmed' -and
+    $retained.complete -and $retained.rows.Count -eq 3 -and $retained.rows[-1].value.kind -ceq 'repair-attempt-consumed' -and
+    $retained.rows[0].value.kind -ceq 'breaker-open' -and $retained.rows[1].value.kind -ceq 'review-complete' -and
+    $retained.rows[-1].value.head -ceq $headA -and $retained.rows[-1].value.prNodeId -ceq $observation.pr.id -and
+    $retained.rows[-1].value.breakerRowSha256 -ceq $retained.rows[0].rawSha256) "real reservation must be durable before the one enqueue: $($first.reason)"
+  $after = (Get-FileHash -LiteralPath $path).Hash
+  $again = & $scratchPreflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+  Assert-True ($again.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED' -and $again.mutationCount -eq 0 -and
+    (Get-FileHash -LiteralPath $path).Hash -ceq $after) "second Apply must stop on the actual persisted attempt: $($again.reason)"
+  Write-Output 'PASS real standing reservation call site persists once and blocks repeat Apply on the same ledger'
 }
 
 try {
