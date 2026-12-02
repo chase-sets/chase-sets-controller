@@ -2115,6 +2115,17 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
   if (-not $after.complete -or $before.createdAt -cne $after.createdAt -or
       (ConvertTo-Json -InputObject $before.queueEvents -Depth 4 -Compress) -cne
         (ConvertTo-Json -InputObject $after.queueEvents -Depth 4 -Compress)) { return $unknown }
+  # Exact attempt URLs still return old data after a rerun starts. Recheck
+  # the current run after bracketing the timeline before using that attempt.
+  foreach ($group in $history.groups) {
+    $expected = $group.run
+    $latest = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($expected.id)")
+    if (-not $latest.complete -or $latest.value.repository.full_name -isnot [string] -or
+        $latest.value.repository.full_name -cne $Repository) { return $unknown }
+    $actual = ConvertTo-RepairMergeGroupRun $latest.value
+    if ($null -eq $actual -or
+        (ConvertTo-Json -InputObject $expected -Compress) -cne (ConvertTo-Json -InputObject $actual -Compress)) { return $unknown }
+  }
   $history
 }
 

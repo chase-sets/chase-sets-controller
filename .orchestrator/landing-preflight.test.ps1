@@ -2217,6 +2217,7 @@ function Test-RepairQueueWorkflowHistory {
   $run = @{ id = 900101; run_attempt = 1; check_suite_id = 900201; event = 'merge_group'; path = '.github/workflows/platform-pr.yml';
     head_sha = $group; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'; status = 'completed'; conclusion = 'success' }
   $attemptEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1'
+  $latestEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101'
   $cases = @(
     @{ name = 'stable exact pair'; nodes = $events; expected = 1; reads = 2 },
     @{ name = 'stable failed attempt'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2 },
@@ -2232,7 +2233,14 @@ function Test-RepairQueueWorkflowHistory {
     @{ name = 'attempt number differs'; nodes = $events; field = 'run_attempt'; value = 2; reads = 1 },
     @{ name = 'attempt group differs'; nodes = $events; field = 'head_sha'; value = ('f' * 40); reads = 1 },
     @{ name = 'attempt check suite differs'; nodes = $events; field = 'check_suite_id'; value = 900202; reads = 1 },
-    @{ name = 'attempt disagrees on conclusion'; nodes = $events; field = 'conclusion'; value = 'failure'; reads = 1 }
+    @{ name = 'attempt disagrees on conclusion'; nodes = $events; field = 'conclusion'; value = 'failure'; reads = 1 },
+    @{ name = 'latest run unavailable'; nodes = $events; missingLatest = $true; reads = 2 },
+    @{ name = 'rerun started after the listing'; nodes = $events; conclusion = 'failure';
+       latestOverrides = @{ run_attempt = 2; status = 'in_progress'; conclusion = $null }; reads = 2 },
+    @{ name = 'latest run from different repository'; nodes = $events;
+       latestOverrides = @{ repository = @{ full_name = 'other/repo' } }; reads = 2 },
+    @{ name = 'latest run changed otherwise at same attempt'; nodes = $events;
+       latestOverrides = @{ updated_at = '2026-12-02T14:36:30Z' }; reads = 2 }
   )
   foreach ($case in $cases) {
     $observed = @{ reads = 0 }
@@ -2259,6 +2267,13 @@ function Test-RepairQueueWorkflowHistory {
       $detail = $listedRun + @{ repository = @{ full_name = 'chase-sets/chase-sets' } }
       if ($case.field) { $detail[$case.field] = $case.value }
       $script:collectionRestResponses[$attemptEndpoint] = $detail | ConvertTo-Json -Compress
+    }
+    if (-not $case.missingLatest -and $case.nodes.Count -gt 0) {
+      $latest = $listedRun + @{ repository = @{ full_name = 'chase-sets/chase-sets' } }
+      if ($case.latestOverrides) {
+        foreach ($key in $case.latestOverrides.Keys) { $latest[$key] = $case.latestOverrides[$key] }
+      }
+      $script:collectionRestResponses[$latestEndpoint] = $latest | ConvertTo-Json -Compress
     }
     $result = Get-RepairQueueWorkflowHistory $number $id $head $through
     Assert-True ($observed.reads -eq $case.reads) "repair history graph reads: $($case.name)"
