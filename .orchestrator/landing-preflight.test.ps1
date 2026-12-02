@@ -1408,7 +1408,7 @@ foreach ($functionName in @(
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
-    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory"
+    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2025,6 +2025,57 @@ function Test-RepairQueueWorkflowJoin {
   Write-Output 'PASS repair queue workflow join refuses missing, ambiguous, rerun, and nonterminal group evidence'
 }
 
+function Test-RepairQueueHistoricalSourceCases {
+  $number = 900200
+  $node = 'PR_SYNTHETIC_REPAIR'
+  $source = 'a' * 40
+  $firstOid = 'e' * 40
+  $secondOid = 'f' * 40
+  $first = @{
+    pr = $number; prNodeId = $node; sourceOid = $source; queueEntryId = 'MQE_FIRST'; baseOid = ('b' * 40);
+    groupOid = $firstOid; enqueuedAt = '2026-12-02T14:08:50Z'
+  }
+  $second = $first + @{}
+  $second.queueEntryId = 'MQE_SECOND'
+  $second.baseOid = 'c' * 40
+  $second.groupOid = $secondOid
+  $second.enqueuedAt = '2026-12-02T14:38:00Z'
+  $group1 = @{ add = @{ createdAt = $first.enqueuedAt }; removal = @{ beforeCommitOid = $firstOid }; run = @{ groupOid = $firstOid } }
+  $group2 = @{ add = @{ createdAt = $second.enqueuedAt }; removal = @{ beforeCommitOid = $secondOid }; run = @{ groupOid = $secondOid } }
+  $complete = @{ complete = $true; groups = @($group1, $group2) }
+  $cases = @(
+    @{name='complete empty history'; history=@{complete=$true;groups=@()}; bindings=@(); accept=$true},
+    @{name='unavailable history'; history=@{complete=$false;groups=@()}; bindings=@()},
+    @{name='two proved groups, different bases or order permitted'; bindings=@($second, $first); accept=$true},
+    @{name='one historical group lacks live evidence'; bindings=@($first)},
+    @{name='duplicate group'; bindings=@($first,$first)},
+    @{name='duplicate queue entry'; field='queueEntryId'; value='MQE_FIRST'},
+    @{name='older source head'; field='sourceOid'; value=('d' * 40)},
+    @{name='different PR node'; field='prNodeId'; value='PR_WRONG'},
+    @{name='number is a string'; field='pr'; value='900200'},
+    @{name='different merge group'; field='groupOid'; value=('7' * 40)},
+    @{name='unmaterialized group'; field='groupOid'; value=$source},
+    @{name='enqueue timestamp differs'; field='enqueuedAt'; value='2026-12-02T14:38:01Z'},
+    @{name='equivalent UTC instant'; field='enqueuedAt'; value='2026-12-02T08:38:00-06:00'; accept=$true},
+    @{name='repeated group in apparent native history'; history=@{complete=$true;groups=@($group1,$group1)}; bindings=@($first,$second)},
+    @{name='unknown history shape'; history=@{complete=$true;groups=$group1}; bindings=@($first)},
+    @{name='extra unsupported field on observed binding'; field='proof'; value=$true}
+  )
+  foreach ($case in $cases) {
+    $history = if ($case.ContainsKey('history')) { $case.history } else { $complete }
+    $bindings = @()
+    if ($case.ContainsKey('bindings')) { $bindings = $case.bindings }
+    else {
+      $changed = $second + @{}
+      $changed[$case.field] = $case.value
+      $bindings = @($first, $changed)
+    }
+    $actual = Test-RepairQueueHistorySource $history $bindings $number $node $source
+    Assert-True ($actual -eq [bool]$case.accept) "repair historical source: $($case.name)"
+  }
+  Write-Output 'PASS historical repair groups require exact retained live source bindings'
+}
+
 function Test-RepairQueueWorkflowHistory {
   $head = 'c' * 40
   $group = 'e' * 40
@@ -2105,6 +2156,7 @@ try {
     Test-RepairMergeGroupRuns
     Test-RepairQueueWorkflowJoin
     Test-RepairQueueWorkflowHistory
+    Test-RepairQueueHistoricalSourceCases
     if ($RegressionOnly -eq 'RepairQueueTimelineOnly') { return }
   }
   $mockGh = New-MockGh

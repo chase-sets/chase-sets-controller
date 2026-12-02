@@ -1992,6 +1992,41 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
   $history
 }
 
+function Test-RepairQueueHistorySource($History, $Bindings, [int]$Number, [string]$NodeId, [string]$SourceOid) {
+  if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $SourceOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+      $History.complete -isnot [bool] -or -not $History.complete -or $History.groups -isnot [Array] -or
+      $Bindings -isnot [Array] -or $Bindings.Count -ne $History.groups.Count) { return $false }
+  # Bindings must be retained observations from the live queue. A native
+  # removal by itself does not identify the source revision that was queued.
+  $byGroup = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+  $entryIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($binding in $Bindings) {
+    if (-not (Test-ExactKeys $binding @('pr','prNodeId','sourceOid','queueEntryId','baseOid','groupOid','enqueuedAt')) -or
+        -not (Test-WholeNumber $binding.pr 1) -or $binding.pr -ne $Number -or
+        $binding.prNodeId -isnot [string] -or $binding.prNodeId -cne $NodeId -or
+        $binding.sourceOid -isnot [string] -or $binding.sourceOid -cne $SourceOid -or
+        $binding.queueEntryId -isnot [string] -or $binding.queueEntryId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
+        $binding.baseOid -isnot [string] -or $binding.baseOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        $binding.groupOid -isnot [string] -or $binding.groupOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        $binding.groupOid -cin @($binding.baseOid, $SourceOid) -or
+        -not (Test-RequiredCheckInstant $binding.enqueuedAt) -or
+        -not $entryIds.Add($binding.queueEntryId) -or -not $byGroup.TryAdd($binding.groupOid, $binding)) {
+      return $false
+    }
+  }
+  foreach ($group in $History.groups) {
+    $oid = $group.run.groupOid
+    if ($oid -isnot [string] -or $group.removal.beforeCommitOid -isnot [string] -or
+        $group.removal.beforeCommitOid -cne $oid -or -not (Test-RequiredCheckInstant $group.add.createdAt) -or
+        -not $byGroup.ContainsKey($oid)) { return $false }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    if ([datetimeoffset]::Parse($byGroup[$oid].enqueuedAt, $culture) -ne
+        [datetimeoffset]::Parse($group.add.createdAt, $culture)) { return $false }
+    [void]$byGroup.Remove($oid)
+  }
+  return $byGroup.Count -eq 0
+}
+
 function Get-FrontierQueue {
   $query = @'
 query($owner:String!,$name:String!,$cursor:String){
