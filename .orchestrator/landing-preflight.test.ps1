@@ -2113,8 +2113,9 @@ function Invoke-TestStandingRepairReservation([string]$Ledger, [int]$MaxRows, [l
 function Test-StandingRepairReservation {
   $instant = [DateTimeOffset]::Parse('2030-05-09T01:02:03Z')
   $opening = New-BreakerEvent 'breaker-open' 900111 900112 $instant
-  $target = @{ pr = 900200; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = 'a' * 40 }
-  $ledger = New-History @($opening)
+  $pass = New-Pass $headA
+  $target = @{ pr = $pass.pr; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = $headA }
+  $ledger = New-History @($opening, $pass)
   $observed = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $ledger)).openRows[0]
   $Action = 'Report'
   $MutationDisabled = $false
@@ -2124,20 +2125,39 @@ function Test-StandingRepairReservation {
   $disabledApply = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
   Assert-True (-not $report.reserved -and $report.reason -ceq 'REPAIR_RESERVATION_MUTATION_DISABLED' -and
     -not $disabledApply.reserved -and $disabledApply.reason -ceq 'REPAIR_RESERVATION_MUTATION_DISABLED' -and
-    (Read-ExactHeadReviewHistory -Path $ledger).rows.Count -eq 1) 'Report and mutation-disabled Apply must not consume'
+    (Read-ExactHeadReviewHistory -Path $ledger).rows.Count -eq 2) 'Report and mutation-disabled Apply must not consume'
   $MutationDisabled = $false
+  $unreserved = [IO.File]::ReadAllText($ledger)
+  foreach ($receipt in @($null, '', 'not-a-fingerprint')) {
+    $unbound = $target + @{}
+    if ($null -ne $receipt) { $unbound.receiptIdentity = $receipt }
+    $refused = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $unbound
+    Assert-True (-not $refused.reserved -and $refused.reason -ceq 'REPAIR_RESERVATION_INVALID_IDENTITY' -and
+      [IO.File]::ReadAllText($ledger) -ceq $unreserved) "reservation must require an exact review fingerprint: $($refused.reason)"
+  }
+  $target.receiptIdentity = (Reduce-ExactHeadReview -Pr $target.pr -CurrentHead $target.headOid -History (Read-ExactHeadReviewHistory -Path $ledger)).latest.receiptIdentity
   $first = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
   $after = Read-ExactHeadReviewHistory -Path $ledger
   Assert-True ($first.reserved -eq $true -and $first.reason -ceq 'STANDING_CIRCUIT_REPAIR' -and
-    $after.complete -and $after.rows.Count -eq 2 -and $after.rows[1].value.head -ceq $target.headOid -and
-    $after.rows[1].value.breakerRowSha256 -ceq $observed.rowSha256) "reservation did not persist one exact row: $($first.reason)"
+    $after.complete -and $after.rows.Count -eq 3 -and $after.rows[-1].value.head -ceq $target.headOid -and
+    $after.rows[-1].value.breakerRowSha256 -ceq $observed.rowSha256) "reservation did not persist one exact row: $($first.reason)"
 
   $before = [IO.File]::ReadAllText($ledger)
-  $differentHead = $target + @{}; $differentHead.headOid = 'b' * 40
+  $differentHead = $target + @{}; $differentHead.headOid = $headB
   $differentPr = $target + @{}; $differentPr.pr = 900201; $differentPr.prNodeId = 'PR_SYNTHETIC_OTHER'
-  foreach ($candidate in @($target, $differentHead, $differentPr)) {
-    $retry = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $candidate
-    Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') "reservation replay did not fail closed: $($retry.reason)"
+  $retry = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') "reservation replay did not fail closed: $($retry.reason)"
+  foreach ($candidate in @($differentHead, $differentPr)) {
+    $candidatePass = New-Pass $candidate.headOid
+    $candidatePass.pr = $candidate.pr
+    $candidatePass.reviewerAttempt = "review-replacement-$($candidate.pr)"
+    $candidatePass.authorAttempt = "author-replacement-$($candidate.pr)"
+    $replayLedger = New-History @($opening, $pass, $after.rows[-1].raw, $candidatePass)
+    $candidate.receiptIdentity = (Reduce-ExactHeadReview -Pr $candidate.pr -CurrentHead $candidate.headOid -History (Read-ExactHeadReviewHistory -Path $replayLedger)).latest.receiptIdentity
+    $replayBytes = [IO.File]::ReadAllText($replayLedger)
+    $retry = Invoke-TestStandingRepairReservation $replayLedger 100 1048576 $observed $candidate
+    Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED' -and
+      [IO.File]::ReadAllText($replayLedger) -ceq $replayBytes) "reviewed replacement cannot reset the circuit: $($retry.reason)"
   }
   Assert-True ([IO.File]::ReadAllText($ledger) -ceq $before) 'replays may not append or rewrite the ledger'
   $reviewLedger = New-History @($opening, (New-Pass $headA))
@@ -2149,18 +2169,18 @@ function Test-StandingRepairReservation {
   $confirmed = Invoke-TestStandingRepairReservation $reviewLedger 100 1048576 $observed $expected
   Assert-True ($confirmed.reserved -and (Read-ExactHeadReviewHistory -Path $reviewLedger).rows.Count -eq 3) 'unchanged exact review consumes once'
   $reopened = New-BreakerEvent 'breaker-open' 900111 900112 ($instant.AddMinutes(1))
-  $repeat = New-History @($opening, $after.rows[1].raw, $reopened)
+  $repeat = New-History @($opening, $pass, $after.rows[-1].raw, $reopened)
   $replacement = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $repeat)).openRows[0]
   $repeatResult = Invoke-TestStandingRepairReservation $repeat 100 1048576 $replacement $target
   Assert-True (-not $repeatResult.reserved -and $repeatResult.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') 'a repeated open cannot reset a circuit'
 
   $cleared = New-BreakerEvent 'breaker-clear' 900111 900112 ($instant.AddMinutes(1))
   $another = New-BreakerEvent 'breaker-open' 900113 900114 ($instant.AddMinutes(1))
-  $torn = New-History @($opening)
+  $torn = New-History @($opening, $pass)
   [IO.File]::WriteAllText($torn, [IO.File]::ReadAllText($torn).TrimEnd("`r", "`n"))
-  $blank = New-History @($opening, '')
-  $known = New-History @($opening)
-  $malformed = New-History @($opening, '{"kind":"repair-attempt-consumed"}')
+  $blank = New-History @($opening, $pass, '')
+  $known = New-History @($opening, $pass)
+  $malformed = New-History @($opening, $pass, '{"kind":"repair-attempt-consumed"}')
   $cases = @(
     @{ path = (New-History @($opening, $cleared)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
     @{ path = (New-History @($opening, $another)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
@@ -2169,7 +2189,7 @@ function Test-StandingRepairReservation {
     @{ path = $blank; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
     @{ path = $malformed; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
     @{ path = $known; maxBytes = (Get-Item -LiteralPath $known).Length; reason = 'HISTORY_TRUNCATED' },
-    @{ path = $known; maxRows = 1; reason = 'HISTORY_TRUNCATED' }
+    @{ path = $known; maxRows = 2; reason = 'HISTORY_TRUNCATED' }
   )
   foreach ($case in $cases) {
     $unchanged = [IO.File]::ReadAllText($case.path)

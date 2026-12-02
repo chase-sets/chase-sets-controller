@@ -1612,7 +1612,8 @@ function Invoke-StandingRepairReservation(
       -not (Test-WholeNumber $BreakerRow.line 1) -or
       -not (Test-WholeNumber $Candidate.pr 1) -or $Candidate.pr -gt [int]::MaxValue -or
       $Candidate.prNodeId -isnot [string] -or $Candidate.prNodeId -cnotmatch '\APR_[A-Za-z0-9_=-]+\z' -or
-      $Candidate.headOid -isnot [string] -or $Candidate.headOid -cnotmatch '\A[a-f0-9]{40}\z') { return $closed }
+      $Candidate.headOid -isnot [string] -or $Candidate.headOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+      $Candidate.receiptIdentity -isnot [string] -or $Candidate.receiptIdentity -cnotmatch '\A[a-f0-9]{64}\z') { return $closed }
   try {
     Import-Module $standingRepairLogLockPath -ErrorAction Stop
     $path = [IO.Path]::GetFullPath($standingRepairLedgerPath)
@@ -1626,12 +1627,10 @@ function Invoke-StandingRepairReservation(
           $breaker.openRows[0].rowSha256 -cne $BreakerRow.rowSha256) {
         return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_BREAKER_MOVED' }
       }
-      if ($Candidate.receiptIdentity) {
-        $review = Reduce-ExactHeadReview -Pr $Candidate.pr -CurrentHead $Candidate.headOid -History $history
-        if (-not (Test-StandingRepairReview $review $Candidate.headOid) -or
-            $review.latest.receiptIdentity -cne $Candidate.receiptIdentity) {
-          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_REVIEW_MOVED' }
-        }
+      $review = Reduce-ExactHeadReview -Pr $Candidate.pr -CurrentHead $Candidate.headOid -History $history
+      if (-not (Test-StandingRepairReview $review $Candidate.headOid) -or
+          $review.latest.receiptIdentity -cne $Candidate.receiptIdentity) {
+        return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_REVIEW_MOVED' }
       }
       foreach ($entry in $history.rows) {
         $row = $entry.value
