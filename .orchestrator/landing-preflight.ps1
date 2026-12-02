@@ -1745,6 +1745,56 @@ query($owner:String!,$name:String!,$cursor:String){
   [ordered]@{ complete = $true; pullRequests = @($rows | Sort-Object number) }
 }
 
+function Get-RepairQueueSourceBinding([int]$Number, [string]$NodeId, [string]$SourceOid, [string]$EntryId, [string]$BaseOid) {
+  if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $EntryId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
+      $SourceOid -cnotmatch '\A[a-f0-9]{40}\z' -or $BaseOid -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
+  $query = @'
+query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){
+  mergeQueue(branch:"main"){entries(first:2){totalCount pageInfo{hasNextPage} nodes{...BindingEntry}}}
+  pullRequest(number:$pr){id number headRefOid state baseRefName mergeQueueEntry{...BindingEntry}}
+}}
+fragment BindingEntry on MergeQueueEntry{
+  id enqueuedAt jump baseCommit{oid} headCommit{oid} pullRequest{id number headRefOid}
+}
+'@
+  $owner, $name = $Repository.Split("/")
+  $response = Invoke-GhGraphQl $query @{ owner = $owner; name = $name; pr = $Number }
+  if (-not $response.complete) { return $null }
+  $repo = $response.payload.data.repository
+  $pull = $repo.pullRequest
+  $queue = $repo.mergeQueue.entries
+  if (-not (Test-ExactKeys $pull @('id','number','headRefOid','state','baseRefName','mergeQueueEntry')) -or
+      $pull.id -isnot [string] -or $pull.id -cne $NodeId -or -not (Test-WholeNumber $pull.number 1) -or $pull.number -ne $Number -or
+      $pull.headRefOid -isnot [string] -or $pull.headRefOid -cne $SourceOid -or
+      $pull.state -isnot [string] -or $pull.state -cne 'OPEN' -or $pull.baseRefName -isnot [string] -or $pull.baseRefName -cne 'main' -or
+      -not (Test-ExactKeys $queue @('totalCount','pageInfo','nodes')) -or
+      -not (Test-ExactKeys $queue.pageInfo @('hasNextPage')) -or $queue.pageInfo.hasNextPage -isnot [bool] -or
+      $queue.pageInfo.hasNextPage -or -not (Test-WholeNumber $queue.totalCount 0) -or $queue.totalCount -ne 1 -or
+      $queue.nodes -isnot [Array] -or $queue.nodes.Count -ne 1) { return $null }
+  $groupOid = $null
+  $enqueuedAt = $null
+  foreach ($entry in @($queue.nodes[0], $pull.mergeQueueEntry)) {
+    if (-not (Test-ExactKeys $entry @('id','enqueuedAt','jump','baseCommit','headCommit','pullRequest')) -or
+        $entry.id -isnot [string] -or $entry.id -cne $EntryId -or $entry.jump -isnot [bool] -or $entry.jump -or
+        -not (Test-RequiredCheckInstant $entry.enqueuedAt) -or
+        -not (Test-ExactKeys $entry.baseCommit @('oid')) -or $entry.baseCommit.oid -isnot [string] -or $entry.baseCommit.oid -cne $BaseOid -or
+        -not (Test-ExactKeys $entry.headCommit @('oid')) -or $entry.headCommit.oid -isnot [string] -or
+        $entry.headCommit.oid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        $entry.headCommit.oid -cin @($SourceOid, $BaseOid) -or
+        -not (Test-ExactKeys $entry.pullRequest @('id','number','headRefOid')) -or
+        $entry.pullRequest.id -isnot [string] -or $entry.pullRequest.id -cne $NodeId -or -not (Test-WholeNumber $entry.pullRequest.number 1) -or
+        $entry.pullRequest.number -ne $Number -or $entry.pullRequest.headRefOid -isnot [string] -or $entry.pullRequest.headRefOid -cne $SourceOid -or
+        ($null -ne $groupOid -and ($entry.headCommit.oid -cne $groupOid -or $entry.enqueuedAt -cne $enqueuedAt))) {
+      return $null
+    }
+    $groupOid = $entry.headCommit.oid
+    $enqueuedAt = $entry.enqueuedAt
+  }
+  # This binds the live group, not a later regrouping or standing admission.
+  [ordered]@{ pr = $Number; prNodeId = $NodeId; sourceOid = $SourceOid; queueEntryId = $EntryId;
+    baseOid = $BaseOid; groupOid = $groupOid; enqueuedAt = $enqueuedAt }
+}
+
 function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid) {
   $unknown = [ordered]@{ complete = $false; createdAt = $null; queueEvents = @() }
   if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $HeadOid -cnotmatch '\A[a-f0-9]{40}\z') {

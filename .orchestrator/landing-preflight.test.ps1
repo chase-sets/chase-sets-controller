@@ -1407,7 +1407,8 @@ foreach ($functionName in @(
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
-    "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun", "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory"
+    "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
+    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1781,6 +1782,61 @@ function Test-FrontierCollectionBoundaries {
   Write-Output "PASS collaborators REST lifecycle reaches complete frontier configuration"
 }
 
+function Test-RepairQueueSourceBinding {
+  $number = 900200
+  $node = 'PR_SYNTHETIC_REPAIR'
+  $entryId = 'MQE_SYNTHETIC_REPAIR'
+  $source = 'a' * 40
+  $base = 'b' * 40
+  $group = 'c' * 40
+  $when = '2026-12-02T14:08:50Z'
+  $entry = @{
+    id = $entryId; enqueuedAt = $when; jump = $false
+    baseCommit = @{ oid = $base }; headCommit = @{ oid = $group }
+    pullRequest = @{ id = $node; number = $number; headRefOid = $source }
+  }
+  $fixture = @{
+    mergeQueue = @{ entries = @{ totalCount = 1; pageInfo = @{ hasNextPage = $false }; nodes = @($entry) } }
+    pullRequest = @{ id = $node; number = $number; headRefOid = $source; state = 'OPEN'; baseRefName = 'main'; mergeQueueEntry = $entry }
+  } | ConvertTo-Json -Compress -Depth 12
+  $cases = @(
+    @{ name = 'two exact views'; accepted = $true },
+    @{ name = 'provider incomplete'; incomplete = $true },
+    @{ name = 'omitted exact entry'; edit = { param($r) $r.pullRequest.mergeQueueEntry = $null } },
+    @{ name = 'partial queue page'; edit = { param($r) $r.mergeQueue.entries.pageInfo.hasNextPage = $true } },
+    @{ name = 'unknown queue count'; edit = { param($r) $r.mergeQueue.entries.totalCount = '1' } },
+    @{ name = 'other entry'; edit = { param($r) $r.mergeQueue.entries.totalCount = 2 } },
+    @{ name = 'head drift'; edit = { param($r) $r.pullRequest.headRefOid = 'd' * 40 } },
+    @{ name = 'closed PR'; edit = { param($r) $r.pullRequest.state = 'CLOSED' } },
+    @{ name = 'other base'; edit = { param($r) $r.pullRequest.mergeQueueEntry.baseCommit.oid = 'd' * 40 } },
+    @{ name = 'group not materialized'; edit = { param($r) $r.pullRequest.mergeQueueEntry.headCommit = $null } },
+    @{ name = 'regrouping'; edit = { param($r) $r.pullRequest.mergeQueueEntry.headCommit.oid = 'd' * 40 } },
+    @{ name = 'changed enqueue time'; edit = { param($r) $r.pullRequest.mergeQueueEntry.enqueuedAt = '2026-12-02T14:08:51Z' } },
+    @{ name = 'replacement queue entry'; edit = { param($r) $r.pullRequest.mergeQueueEntry.id = 'MQE_REPLACEMENT' } },
+    @{ name = 'malformed nested PR shape'; edit = { param($r) $r.pullRequest.mergeQueueEntry.pullRequest.headRefOid = @($r.pullRequest.headRefOid) } },
+    @{ name = 'queue jump'; edit = { param($r) $r.mergeQueue.entries.nodes[0].jump = $true } }
+  )
+  foreach ($case in $cases) {
+    $repo = $fixture | ConvertFrom-Json -DateKind String -AsHashtable
+    if ($case.edit) { & $case.edit $repo }
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Variables.pr -ne $number -or -not $Query.Contains('mergeQueue(branch:"main")') -or
+          -not $Query.Contains('pullRequest(number:$pr)')) { throw 'repair source proof must observe both native views' }
+      [ordered]@{ complete = -not $case.incomplete; payload = @{ data = @{ repository = $repo } } }
+    }.GetNewClosure()
+    $binding = Get-RepairQueueSourceBinding $number $node $source $entryId $base
+    if ($case.accepted) {
+      Assert-True ($binding.pr -eq $number -and $binding.prNodeId -ceq $node -and $binding.queueEntryId -ceq $entryId -and
+        $binding.sourceOid -ceq $source -and $binding.baseOid -ceq $base -and $binding.groupOid -ceq $group -and
+        $binding.enqueuedAt -ceq $when) "repair group preserves exact source, entry and base identity"
+    } else {
+      Assert-True ($null -eq $binding) "repair group source binding failed open: $($case.name)"
+    }
+  }
+  Write-Output 'PASS repair group source binding requires exact sole native queue entry and matching PR view'
+}
+
 function Test-RepairQueueTimeline {
   $number = 900200
   $id = 'PR_SYNTHETIC_REPAIR'
@@ -2044,6 +2100,7 @@ function Test-RepairQueueWorkflowHistory {
 
 try {
   if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
+    Test-RepairQueueSourceBinding
     Test-RepairQueueTimeline
     Test-RepairMergeGroupRuns
     Test-RepairQueueWorkflowJoin
