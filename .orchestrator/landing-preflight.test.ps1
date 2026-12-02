@@ -2402,19 +2402,36 @@ function Test-StandingRepairApply {
     $conflicting.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $conflicting.mutationCount -eq 0 -and
     (Get-FileHash -LiteralPath $path).Hash -ceq $before) 'report and conflicting Apply must not reach the real reservation'
 
-  $first = & $scratchPreflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
-  $retained = Read-ExactHeadReviewHistory -Path $path
-  Assert-True ($first.reason -ceq 'ENQUEUE_CONFIRMED' -and $first.mutationCount -eq 1 -and
-    $first.admission.reservation.fixture -ne $true -and $first.admission.audit.decision -ceq 'confirmed' -and
-    $retained.complete -and $retained.rows.Count -eq 3 -and $retained.rows[-1].value.kind -ceq 'repair-attempt-consumed' -and
-    $retained.rows[0].value.kind -ceq 'breaker-open' -and $retained.rows[1].value.kind -ceq 'review-complete' -and
-    $retained.rows[-1].value.head -ceq $headA -and $retained.rows[-1].value.prNodeId -ceq $observation.pr.id -and
-    $retained.rows[-1].value.breakerRowSha256 -ceq $retained.rows[0].rawSha256) "real reservation must be durable before the one enqueue: $($first.reason)"
-  $after = (Get-FileHash -LiteralPath $path).Hash
-  $again = & $scratchPreflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
-  Assert-True ($again.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED' -and $again.mutationCount -eq 0 -and
-    (Get-FileHash -LiteralPath $path).Hash -ceq $after) "second Apply must stop on the actual persisted attempt: $($again.reason)"
-  Write-Output 'PASS real standing reservation call site persists once and blocks repeat Apply on the same ledger'
+  $unknownRuntime = Join-Path $testRoot 'standing-unknown-runtime'
+  [void][IO.Directory]::CreateDirectory($unknownRuntime)
+  foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1','dispatch-log.jsonl',(Split-Path -Leaf $standingRepairLogLockPath))) {
+    Copy-Item -LiteralPath (Join-Path $runtime $name) -Destination $unknownRuntime
+  }
+  $durableCases = @(
+    @{ runtime = $runtime; scenario = 'positive'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
+    @{ runtime = $unknownRuntime; scenario = 'unknownEntry'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; audit = 'unknown' }
+  )
+  foreach ($case in $durableCases) {
+    $preflight = Join-Path $case.runtime 'landing-preflight.ps1'
+    $ledger = Join-Path $case.runtime 'dispatch-log.jsonl'
+    $first = & $preflight @invoke -AuthorityScenario $case.scenario -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    $retained = Read-ExactHeadReviewHistory -Path $ledger
+    Assert-True ($first.reason -ceq $case.reason -and $first.mutationCount -eq 1 -and
+      $first.dequeueAttempts -eq 0 -and $first.admission.reservation.fixture -ne $true -and
+      $first.admission.audit.decision -ceq $case.audit -and
+      $retained.complete -and $retained.rows.Count -eq 3 -and $retained.rows[-1].value.kind -ceq 'repair-attempt-consumed' -and
+      $retained.rows[0].value.kind -ceq 'breaker-open' -and $retained.rows[1].value.kind -ceq 'review-complete' -and
+      $retained.rows[-1].value.head -ceq $headA -and $retained.rows[-1].value.prNodeId -ceq $observation.pr.id -and
+      $retained.rows[-1].value.breakerRowSha256 -ceq $retained.rows[0].rawSha256) "real reservation $($case.scenario) must be durable before the one enqueue: $($first.reason)"
+    if ($case.audit -ceq 'unknown') {
+      Assert-True ($first.status -ceq 'unknown' -and $first.admission.nonPass -ceq 'PARK') 'unconfirmed submission must park'
+    }
+    $after = (Get-FileHash -LiteralPath $ledger).Hash
+    $again = & $preflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    Assert-True ($again.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED' -and $again.mutationCount -eq 0 -and
+      (Get-FileHash -LiteralPath $ledger).Hash -ceq $after) "second Apply after $($case.scenario) must stop on the actual persisted attempt: $($again.reason)"
+  }
+  Write-Output 'PASS real standing reservation call site blocks a repeat after confirmed and unconfirmed submissions'
 }
 
 try {
