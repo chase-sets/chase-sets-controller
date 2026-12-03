@@ -297,6 +297,19 @@ if (Test-Path -LiteralPath $failure) { throw (Get-Content -LiteralPath $failure 
   Assert-Log ($deferred -cmatch '^LANDED_ROW_RECORDED_CENSUS_DEFERRED:.*CENSUS_UNKNOWN_NATIVE_MERGEABILITY') 'unknown mergeability was not distinguished from append failure'
   Assert-Log ($failed -cmatch '^LANDED_ROW_RECORDED_CENSUS_FAILED:.*fixture TLS handshake failure') 'other follow-up failure was hidden or marked transient'
 
+  $openIdentityParams=$landingParams.Clone()
+  $openIdentityParams.OutFile=Join-Path $root 'landed-open-identity.jsonl'
+  Set-Content -LiteralPath $failure -Value 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY'
+  $openIdentityPattern='^LANDED_ROW_RECORDED_CENSUS_FAILED:.*CENSUS_UNKNOWN_OPEN_PR_IDENTITY'
+  Assert-Refused { & $logger @openIdentityParams | Out-Null } $openIdentityPattern
+  $identityRows=@(Get-Content -LiteralPath $openIdentityParams.OutFile)
+  $identityRow=$identityRows[0] | ConvertFrom-Json
+  Assert-Log ($identityRows.Count -eq 1 -and $identityRow.kind -ceq 'landed' -and $identityRow.pr -eq $openIdentityParams.Pr -and $identityRow.head -ceq $openIdentityParams.LandedHead) 'open identity failure must leave one exact landed row'
+  $identityHash=(Get-FileHash -LiteralPath $openIdentityParams.OutFile).Hash
+  Assert-Refused { & $logger @openIdentityParams | Out-Null } $openIdentityPattern
+  Assert-Log ((Get-FileHash -LiteralPath $openIdentityParams.OutFile).Hash -ceq $identityHash) 'open identity failure retry changed durable history'
+  Write-Output 'PASS unclassified open identity failure preserves one landed row across retry'
+
   Remove-Item -LiteralPath $failure
   $retry=@(& $logger @landingParams)
   Assert-Log ($retry.Count -eq 2 -and $retry[0] -ceq $first.TrimEnd("`r","`n") -and $retry[1] -ceq 'synthetic-census-complete') 'retry did not return the original row and complete the census'
