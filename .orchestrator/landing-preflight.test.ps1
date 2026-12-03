@@ -1411,7 +1411,7 @@ foreach ($functionName in @(
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
     "Save-ConfirmedQueueSource",
-    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedJobInventory",
+    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedStepWindow", "Get-RepairFailedJobInventory",
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview"
   )) {
@@ -2319,6 +2319,41 @@ function Test-StandingRepairReservation {
   Write-Output 'PASS standing circuit repair persists one exact reservation and refuses replay or moved/incomplete history'
 }
 
+function Test-RepairFailedStepWindow {
+  $step = @{
+    name = 'Exact failed step'; number = 3; status = 'completed'; conclusion = 'failure'
+    started_at = '2026-12-02T14:09:25Z'; completed_at = '2026-12-02T14:09:42Z'
+  }
+  $job = @{
+    id = 900301; name = 'Exact failed job'; started_at = '2026-12-02T14:09:18Z'
+    completed_at = '2026-12-02T14:10:00Z'; steps = @($step)
+  }
+  $cases = @(
+    @{name = 'exact step within native job time'; accept = $true},
+    @{name = 'failed step absent'; edit = {param($j) $j.steps[0].conclusion = 'success'}},
+    @{name = 'array coercion refused'; edit = {param($j) $j.steps[0].conclusion = @('failure')}},
+    @{name = 'two failed steps'; edit = {param($j) $j.steps += (Copy-TestValue $j.steps[0]); $j.steps[1].number = 4}},
+    @{name = 'duplicate native step number'; edit = {param($j) $j.steps += (Copy-TestValue $j.steps[0]); $j.steps[1].conclusion = 'success'}},
+    @{name = 'native step not completed'; edit = {param($j) $j.steps[0].status = 'in_progress'}},
+    @{name = 'failed step start missing'; edit = {param($j) $j.steps[0].started_at = $null}},
+    @{name = 'reversed window'; edit = {param($j) $j.steps[0].completed_at = '2026-12-02T14:09:24Z'}},
+    @{name = 'window begins outside job'; edit = {param($j) $j.steps[0].started_at = '2026-12-02T14:09:17Z'}},
+    @{name = 'window ends outside job'; edit = {param($j) $j.steps[0].completed_at = '2026-12-02T14:10:01Z'}}
+  )
+  foreach ($case in $cases) {
+    $candidate = Copy-TestValue $job
+    if ($case.edit) { & $case.edit $candidate }
+    $window = Get-RepairFailedStepWindow $candidate
+    if ($case.accept) {
+      Assert-True ($window.jobId -eq $job.id -and $window.jobName -ceq $job.name -and $window.stepNumber -eq $step.number -and
+        $window.stepName -ceq $step.name -and $window.startedAt -ceq $step.started_at -and $window.completedAt -ceq $step.completed_at) 'exact job/step window projected without widening timestamps'
+    } else {
+      Assert-True ($null -eq $window) "ambiguous step must not supply a classifier window: $($case.name)"
+    }
+  }
+  Write-Output 'PASS native failed-step window requires unique completed exact evidence'
+}
+
 function Test-RepairQueueWorkflowHistory {
   $head = 'c' * 40
   $group = 'e' * 40
@@ -2340,6 +2375,11 @@ function Test-RepairQueueWorkflowHistory {
   $jobsEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1/jobs?per_page=100&page=1'
   $failedJob = @{ id = 900301; run_id = 900101; run_attempt = 1; head_sha = $group; status = 'completed'; conclusion = 'failure' }
   $requiredJob = ($failedJob + @{}); $requiredJob.id = 900302
+  $jobWithWindow = $failedJob + @{
+    name = 'Synthetic Lint'; started_at = '2026-12-02T14:09:18Z'; completed_at = '2026-12-02T14:10:00Z'
+    steps = @(@{name='Synthetic failed step';number=3;status='completed';conclusion='failure';
+        started_at='2026-12-02T14:09:25Z';completed_at='2026-12-02T14:09:42Z'})
+  }
   $firstHundred = @($failedJob) + @(1..99 | ForEach-Object {
     $job = $failedJob + @{}
     $job.id = 901000 + $_
@@ -2350,6 +2390,10 @@ function Test-RepairQueueWorkflowHistory {
     @{ name = 'stable exact pair'; nodes = $events; expected = 1; reads = 2 },
     @{ name = 'stable failed attempt retains every failure'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
        jobs = @($failedJob, $requiredJob); expectedFailedJobs = @(900301, 900302) },
+    @{ name = 'attempt retains native job/step window'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = @($jobWithWindow); expectedFailedJobs = @(900301); windowExpected = $true },
+    @{ name = 'one unavailable step window bars all classifier inputs'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = @($jobWithWindow, $requiredJob); expectedFailedJobs = @(900301, 900302) },
     @{ name = 'complete failed jobs across two pages'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
        jobs = $firstHundred; nextPageJobs = @($requiredJob); totalJobs = 101; expectedFailedJobs = @(900301, 900302) },
     @{ name = 'missing job page after a full page'; nodes = $events; conclusion = 'failure'; reads = 1;
@@ -2433,9 +2477,9 @@ function Test-RepairQueueWorkflowHistory {
     }
     if ($case.ContainsKey('jobs')) {
       $totalJobs = if ($case.ContainsKey('totalJobs')) { $case.totalJobs } else { $case.jobs.Count }
-      $script:collectionRestResponses[$jobsEndpoint] = @{ total_count = $totalJobs; jobs = $case.jobs } | ConvertTo-Json -Compress
+      $script:collectionRestResponses[$jobsEndpoint] = @{ total_count = $totalJobs; jobs = $case.jobs } | ConvertTo-Json -Compress -Depth 6
       if ($case.ContainsKey('nextPageJobs')) {
-        $script:collectionRestResponses[($jobsEndpoint -replace 'page=1$', 'page=2')] = @{ total_count = $totalJobs; jobs = $case.nextPageJobs } | ConvertTo-Json -Compress
+        $script:collectionRestResponses[($jobsEndpoint -replace 'page=1$', 'page=2')] = @{ total_count = $totalJobs; jobs = $case.nextPageJobs } | ConvertTo-Json -Compress -Depth 6
       }
     }
     $result = Get-RepairQueueWorkflowHistory $number $id $head $through
@@ -2449,6 +2493,13 @@ function Test-RepairQueueWorkflowHistory {
         if ($case.ContainsKey('expectedFailedJobs')) {
           $preserved = ($result.groups[0].failedJobIds -join ',') -ceq ($case.expectedFailedJobs -join ',')
           Assert-True $preserved 'repair history retains all exact failed jobs instead of selecting a signature early'
+          $windows = $result.groups[0].failedStepWindows
+          if ($case.windowExpected) {
+            Assert-True ($windows -is [Array] -and $windows.Count -eq 1 -and $windows[0].jobId -eq 900301 -and
+              $windows[0].stepName -ceq 'Synthetic failed step') 'repair history binds the native failed-step window under the same attempt'
+          } else {
+            Assert-True ($null -eq $windows) 'missing window for a failed job does not supply a partial classifier roster'
+          }
         }
       }
     } else {
@@ -2664,6 +2715,7 @@ try {
     Test-RepairQueueTimeline
     Test-RepairMergeGroupRuns
     Test-RepairQueueWorkflowJoin
+    Test-RepairFailedStepWindow
     Test-RepairQueueWorkflowHistory
     Test-RepairQueueHistoricalSourceCases
     Test-StandingRepairReservation

@@ -2132,10 +2132,39 @@ function Join-RepairQueueWorkflowHistory($Timeline, $Workflow) {
   [ordered]@{ complete = $true; groups = @($groups) }
 }
 
+function Get-RepairFailedStepWindow($Job) {
+  if ($Job.name -isnot [string] -or [string]::IsNullOrWhiteSpace($Job.name) -or $Job.name.Length -gt 256 -or
+      -not (Test-RequiredCheckInstant $Job.started_at) -or -not (Test-RequiredCheckInstant $Job.completed_at) -or
+      $Job.steps -isnot [Array] -or $Job.steps.Count -lt 1) { return $null }
+  $numbers = [Collections.Generic.HashSet[long]]::new()
+  $failure = $null
+  foreach ($step in $Job.steps) {
+    if (-not (Test-WholeNumber $step.number 1) -or -not $numbers.Add([long]$step.number) -or
+        $step.status -isnot [string] -or $step.status -cne 'completed' -or
+        $step.conclusion -isnot [string] -or $step.conclusion -cnotin @('success','failure','neutral','skipped')) { return $null }
+    if ($step.conclusion -cne 'failure') { continue }
+    if ($null -ne $failure -or $step.name -isnot [string] -or [string]::IsNullOrWhiteSpace($step.name) -or $step.name.Length -gt 256 -or
+        -not (Test-RequiredCheckInstant $step.started_at) -or -not (Test-RequiredCheckInstant $step.completed_at)) { return $null }
+    $failure = $step
+  }
+  if ($null -eq $failure) { return $null }
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  $begin = [datetimeoffset]::Parse($failure.started_at, $culture)
+  $end = [datetimeoffset]::Parse($failure.completed_at, $culture)
+  if ($end -lt $begin -or $begin -lt [datetimeoffset]::Parse($Job.started_at, $culture) -or
+      $end -gt [datetimeoffset]::Parse($Job.completed_at, $culture)) { return $null }
+  [ordered]@{
+    jobId = [long]$Job.id; jobName = $Job.name
+    stepNumber = [long]$failure.number; stepName = $failure.name
+    startedAt = $failure.started_at; completedAt = $failure.completed_at
+  }
+}
+
 function Get-RepairFailedJobInventory($Run) {
-  $unknown = [ordered]@{ complete = $false; ids = @() }
+  $unknown = [ordered]@{ complete = $false; ids = @(); failedStepWindows = $null }
   $seen = [Collections.Generic.HashSet[long]]::new()
   $failed = [Collections.Generic.List[long]]::new()
+  $windows = [Collections.Generic.List[object]]::new()
   $total = $null
   $endpoint = "repos/$Repository/actions/runs/$($Run.id)/attempts/$($Run.attempt)/jobs"
   for ($page = 1; $page -le 10; $page++) {
@@ -2152,11 +2181,18 @@ function Get-RepairFailedJobInventory($Run) {
           $job.head_sha -isnot [string] -or $job.head_sha -cne $Run.groupOid -or
           $job.status -isnot [string] -or $job.status -cne 'completed' -or
           $job.conclusion -isnot [string] -or $job.conclusion -cnotin @('success','failure','neutral','skipped')) { return $unknown }
-      if ($job.conclusion -ceq 'failure') { $failed.Add([long]$job.id) }
+      if ($job.conclusion -ceq 'failure') {
+        $failed.Add([long]$job.id)
+        $window = Get-RepairFailedStepWindow $job
+        if ($null -ne $window) { $windows.Add($window) }
+      }
     }
     if ($seen.Count -eq $total) {
       if ($failed.Count -eq 0) { return $unknown }
-      return [ordered]@{ complete = $true; ids = [long[]]@($failed | Sort-Object) }
+      return [ordered]@{
+        complete = $true; ids = [long[]]@($failed | Sort-Object)
+        failedStepWindows = if ($windows.Count -eq $failed.Count) { ,@($windows | Sort-Object { $_.jobId }) } else { $null }
+      }
     }
   }
   return $unknown
@@ -2197,6 +2233,7 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
       $jobs = Get-RepairFailedJobInventory $expected
       if (-not $jobs.complete) { return $unknown }
       $group['failedJobIds'] = $jobs.ids
+      $group['failedStepWindows'] = $jobs.failedStepWindows
     }
   }
   $after = Get-RepairQueueTimeline $Number $NodeId $HeadOid
