@@ -2140,6 +2140,14 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
     $actual = ConvertTo-RepairMergeGroupRun $detail.value
     if ($null -eq $actual -or
         (ConvertTo-Json -InputObject $expected -Compress) -cne (ConvertTo-Json -InputObject $actual -Compress)) { return $unknown }
+    # The sole parent of the squash group corroborates its base, never its source.
+    $commit = Invoke-GhRestJson @("repos/$Repository/git/commits/$($expected.groupOid)")
+    $git = $commit.value
+    if (-not $commit.complete -or $git.sha -isnot [string] -or $git.sha -cne $expected.groupOid -or
+        $git.parents -isnot [Array] -or $git.parents.Count -ne 1 -or
+        $git.parents[0].sha -isnot [string] -or $git.parents[0].sha -cnotmatch '\A[a-f0-9]{40}\z' -or
+        $git.parents[0].sha -ceq $expected.groupOid) { return $unknown }
+    $group['baseOid'] = $git.parents[0].sha
     if ($expected.conclusion -ceq 'failure') {
       $jobs = Get-RepairFailedJobInventory $expected
       if (-not $jobs.complete) { return $unknown }
@@ -2190,7 +2198,8 @@ function Test-RepairQueueHistorySource($History, $Bindings, [int]$Number, [strin
     $oid = $group.run.groupOid
     if ($oid -isnot [string] -or $group.removal.beforeCommitOid -isnot [string] -or
         $group.removal.beforeCommitOid -cne $oid -or -not (Test-RequiredCheckInstant $group.add.createdAt) -or
-        -not $byGroup.ContainsKey($oid)) { return $false }
+        -not $byGroup.ContainsKey($oid) -or $group.baseOid -isnot [string] -or
+        $group.baseOid -cne $byGroup[$oid].baseOid) { return $false }
     $culture = [Globalization.CultureInfo]::InvariantCulture
     if ([datetimeoffset]::Parse($byGroup[$oid].enqueuedAt, $culture) -ne
         [datetimeoffset]::Parse($group.add.createdAt, $culture)) { return $false }

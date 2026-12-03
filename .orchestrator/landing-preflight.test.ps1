@@ -2070,8 +2070,10 @@ function Test-RepairQueueHistoricalSourceCases {
   $second.baseOid = 'c' * 40
   $second.groupOid = $secondOid
   $second.enqueuedAt = '2026-12-02T14:38:00Z'
-  $group1 = @{ add = @{ createdAt = $first.enqueuedAt }; removal = @{ beforeCommitOid = $firstOid }; run = @{ groupOid = $firstOid } }
-  $group2 = @{ add = @{ createdAt = $second.enqueuedAt }; removal = @{ beforeCommitOid = $secondOid }; run = @{ groupOid = $secondOid } }
+  $group1 = @{ add = @{ createdAt = $first.enqueuedAt }; removal = @{ beforeCommitOid = $firstOid }; run = @{ groupOid = $firstOid }; baseOid = $first.baseOid }
+  $group2 = @{ add = @{ createdAt = $second.enqueuedAt }; removal = @{ beforeCommitOid = $secondOid }; run = @{ groupOid = $secondOid }; baseOid = $second.baseOid }
+  $noBase = $group2 + @{}
+  $noBase.Remove('baseOid')
   $complete = @{ complete = $true; groups = @($group1, $group2) }
   $cases = @(
     @{name='complete empty history'; history=@{complete=$true;groups=@()}; bindings=@(); accept=$true},
@@ -2084,6 +2086,8 @@ function Test-RepairQueueHistoricalSourceCases {
     @{name='different PR node'; field='prNodeId'; value='PR_WRONG'},
     @{name='number is a string'; field='pr'; value='900200'},
     @{name='different merge group'; field='groupOid'; value=('7' * 40)},
+    @{name='retained base differs from exact group parent'; field='baseOid'; value=('7' * 40)},
+    @{name='no native base proof'; history=@{complete=$true;groups=@($group1,$noBase)}; bindings=@($first,$second)},
     @{name='unmaterialized group'; field='groupOid'; value=$source},
     @{name='enqueue timestamp differs'; field='enqueuedAt'; value='2026-12-02T14:38:01Z'},
     @{name='equivalent UTC instant'; field='enqueuedAt'; value='2026-12-02T08:38:00-06:00'; accept=$true},
@@ -2206,6 +2210,7 @@ function Test-StandingRepairReservation {
 function Test-RepairQueueWorkflowHistory {
   $head = 'c' * 40
   $group = 'e' * 40
+  $base = 'b' * 40
   $number = 900200
   $id = 'PR_SYNTHETIC_REPAIR'
   $createdAt = '2026-12-02T14:00:00Z'
@@ -2219,6 +2224,7 @@ function Test-RepairQueueWorkflowHistory {
     head_sha = $group; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'; status = 'completed'; conclusion = 'success' }
   $attemptEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1'
   $latestEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101'
+  $commitEndpoint = "repos/chase-sets/chase-sets/git/commits/$group"
   $jobsEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1/jobs?per_page=100&page=1'
   $failedJob = @{ id = 900301; run_id = 900101; run_attempt = 1; head_sha = $group; status = 'completed'; conclusion = 'failure' }
   $requiredJob = ($failedJob + @{}); $requiredJob.id = 900302
@@ -2257,6 +2263,10 @@ function Test-RepairQueueWorkflowHistory {
     @{ name = 'event before PR creation'; nodes = @(($add + @{} | ForEach-Object { $_.createdAt = '2026-12-02T13:59:00Z'; $_ }), $remove); reads = 1 },
     @{ name = 'workflow history unavailable'; nodes = $events; missingWorkflow = $true; reads = 1 },
     @{ name = 'attempt unavailable'; nodes = $events; missingAttempt = $true; reads = 1 },
+    @{ name = 'group commit unavailable'; nodes = $events; missingCommit = $true; reads = 1 },
+    @{ name = 'different group commit'; nodes = $events; otherCommit = $true; reads = 1 },
+    @{ name = 'non-squash group topology'; nodes = $events; otherParents = @(@{sha = $base}, @{sha = $head}); reads = 1 },
+    @{ name = 'self parent is invalid'; nodes = $events; otherParents = @(@{sha = $group}); reads = 1 },
     @{ name = 'attempt from different repository'; nodes = $events; field = 'repository'; value = @{ full_name = 'other/repo' }; reads = 1 },
     @{ name = 'attempt number differs'; nodes = $events; field = 'run_attempt'; value = 2; reads = 1 },
     @{ name = 'attempt group differs'; nodes = $events; field = 'head_sha'; value = ('f' * 40); reads = 1 },
@@ -2296,6 +2306,12 @@ function Test-RepairQueueWorkflowHistory {
       if ($case.field) { $detail[$case.field] = $case.value }
       $script:collectionRestResponses[$attemptEndpoint] = $detail | ConvertTo-Json -Compress
     }
+    if (-not $case.missingCommit -and $case.nodes.Count -gt 0) {
+      $commit = @{ sha = $group; parents = @(@{sha = $base}) }
+      if ($case.otherCommit) { $commit.sha = 'f' * 40 }
+      if ($case.ContainsKey('otherParents')) { $commit.parents = $case.otherParents }
+      $script:collectionRestResponses[$commitEndpoint] = $commit | ConvertTo-Json -Depth 5 -Compress
+    }
     if (-not $case.missingLatest -and $case.nodes.Count -gt 0) {
       $latest = $listedRun + @{ repository = @{ full_name = 'chase-sets/chase-sets' } }
       if ($case.latestOverrides) {
@@ -2316,7 +2332,8 @@ function Test-RepairQueueWorkflowHistory {
       Assert-True ($result.complete -eq $true -and $result.groups.Count -eq $case.expected) "repair history: $($case.name)"
       if ($case.expected -eq 1) {
         Assert-True ($result.groups[0].run.groupOid -ceq $group -and $result.groups[0].run.id -eq $run.id -and
-          $result.groups[0].run.conclusion -ceq $listedRun.conclusion) 'repair history retains exact group, run and conclusion'
+          $result.groups[0].run.conclusion -ceq $listedRun.conclusion -and
+          $result.groups[0].baseOid -ceq $base) 'repair history retains exact group, native base, run and conclusion'
         if ($case.ContainsKey('expectedFailedJobs')) {
           $preserved = ($result.groups[0].failedJobIds -join ',') -ceq ($case.expectedFailedJobs -join ',')
           Assert-True $preserved 'repair history retains all exact failed jobs instead of selecting a signature early'
