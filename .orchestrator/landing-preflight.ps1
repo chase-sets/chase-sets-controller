@@ -1921,6 +1921,46 @@ fragment BindingEntry on MergeQueueEntry{
   $second
 }
 
+function Save-ConfirmedQueueSource($Pull, $MutationResult) {
+  if ($fixtureScenario -or $Action -cne 'Apply' -or $MutationDisabled -or $ControllerCandidate -or
+      $GhCommand -cne 'gh' -or $Repository -cne 'chase-sets/chase-sets' -or
+      $MutationResult.complete -isnot [bool] -or -not $MutationResult.complete) { return 'NOT_APPLICABLE' }
+  try {
+    $path = [IO.Path]::GetFullPath($standingRepairLedgerPath)
+    if ([IO.Path]::GetFullPath($HistoryPath) -cne $path) { return 'NOT_APPLICABLE' }
+    # Provider reads must finish before acquiring the writer lock.
+    $binding = Get-RepairQueueSourceBinding $Pr $Pull.id $Pull.head $MutationResult.entryId $Pull.baseHead
+    if ($null -eq $binding) { return 'UNAVAILABLE' }
+    $record = [ordered]@{
+      ts = [DateTimeOffset]::UtcNow.ToString('o'); kind = 'queue-source-observed'
+      schemaVersion = 'queue-source-observed/v1'; repository = $Repository; binding = $binding
+    }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Compress -Depth 5) + "`n")
+    Import-Module $standingRepairLogLockPath -ErrorAction Stop
+    Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $path) -Body {
+      # Never create a replacement ledger, join an unterminated row, or
+      # release exclusivity between checking the boundary and writing.
+      $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+      try {
+        $length = $stream.Length
+        if ($length -le 0 -or $stream.Seek(-1, [IO.SeekOrigin]::End) -ne ($length - 1) -or
+            $stream.ReadByte() -ne 10) { return 'UNAVAILABLE' }
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+        $stream.Position = $length
+        $actual = [byte[]]::new($bytes.Length)
+        $stream.ReadExactly($actual)
+        if ([Convert]::ToHexString($actual) -cne [Convert]::ToHexString($bytes)) { return 'UNAVAILABLE' }
+        return 'RECORDED'
+      } finally { $stream.Dispose() }
+    }
+  } catch {
+    # A confirmed enqueue is not retriable. Do not retry even the write,
+    # which may already have reached the ledger.
+    return 'UNAVAILABLE'
+  }
+}
+
 function Get-RepairQueueTimeline([int]$Number, [string]$NodeId, [string]$HeadOid) {
   $unknown = [ordered]@{ complete = $false; createdAt = $null; queueEvents = @() }
   if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $HeadOid -cnotmatch '\A[a-f0-9]{40}\z') {
@@ -4116,4 +4156,8 @@ if ($repairAdmission) {
 }
 $result = New-PreflightResult "enqueued" "ENQUEUE_CONFIRMED" $mutationCount $initial $final $finalReview
 $result | Add-Member -NotePropertyName mergeQueueEntryId -NotePropertyValue $mutationResult.entryId
+$queueSourceEvidence = Save-ConfirmedQueueSource $final.pr $mutationResult
+if ($queueSourceEvidence -cne 'NOT_APPLICABLE') {
+  $result | Add-Member -NotePropertyName queueSourceEvidence -NotePropertyValue $queueSourceEvidence
+}
 $result | ConvertTo-Json -Depth 100

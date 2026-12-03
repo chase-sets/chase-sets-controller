@@ -1410,6 +1410,7 @@ foreach ($functionName in @(
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
+    "Save-ConfirmedQueueSource",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedJobInventory",
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview"
@@ -1865,6 +1866,72 @@ function Test-RepairQueueSourceBinding {
     }
   }
   Write-Output 'PASS repair group source binding requires two stable complete native reads'
+}
+
+function Test-SaveConfirmedQueueSource {
+  $Pr = 900200
+  $pull = @{ id = 'PR_SYNTHETIC_REPAIR'; head = 'a' * 40; baseHead = 'b' * 40 }
+  $mutation = @{ complete = $true; entryId = 'MQE_SYNTHETIC_REPAIR' }
+  $when = '2026-12-02T14:08:50Z'
+  $entry = @{
+    id = $mutation.entryId; enqueuedAt = $when; jump = $false
+    baseCommit = @{ oid = $pull.baseHead }; headCommit = @{ oid = 'c' * 40 }
+    pullRequest = @{ id = $pull.id; number = $Pr; headRefOid = $pull.head }
+  }
+  $repo = @{
+    mergeQueue = @{ entries = @{ totalCount = 1; pageInfo = @{ hasNextPage = $false }; nodes = @($entry) } }
+    pullRequest = @{ id = $pull.id; number = $Pr; headRefOid = $pull.head; state = 'OPEN'; baseRefName = 'main'; mergeQueueEntry = $entry }
+  }
+  $original = '{"kind":"test-sentinel"}' + "`n"
+  $standingRepairLedgerPath = Join-Path $testRoot 'queue-source-evidence.jsonl'
+  $standingRepairLogLockPath = Join-Path $PSScriptRoot 'orchestration-log-lock.psm1'
+  $HistoryPath = $standingRepairLedgerPath
+  $GhCommand = 'gh'
+  $Action = 'Apply'
+  $fixtureScenario = $null
+  $ControllerCandidate = $false
+  $MutationDisabled = $false
+  $observed = @{ reads = 0; complete = $true }
+  $script:collectionGraphResponder = {
+    param($Query, $Variables)
+    $observed.reads += 1
+    [ordered]@{ complete = $observed.complete; payload = @{ data = @{ repository = $repo } } }
+  }.GetNewClosure()
+  [IO.File]::WriteAllText($HistoryPath, $original)
+  $Action = 'Report'
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'Report cannot retain enqueue evidence'
+  $Action = 'Apply'
+  $MutationDisabled = $true
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'disabled Apply cannot retain enqueue evidence'
+  $MutationDisabled = $false
+  $GhCommand = 'synthetic-gh-must-not-execute'
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'override provider cannot retain canonical enqueue evidence'
+  $GhCommand = 'gh'
+  $HistoryPath = Join-Path $testRoot 'noncanonical-evidence.jsonl'
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'alternate history cannot retain canonical enqueue evidence'
+  $HistoryPath = $standingRepairLedgerPath
+  Assert-True ((Save-ConfirmedQueueSource $pull @{complete=$false}) -ceq 'NOT_APPLICABLE' -and
+    $observed.reads -eq 0 -and [IO.File]::ReadAllText($HistoryPath) -ceq $original) 'unconfirmed mutation and excluded modes read no provider or ledger evidence'
+  $observed.complete = $false
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'UNAVAILABLE' -and
+    $observed.reads -eq 1 -and [IO.File]::ReadAllText($HistoryPath) -ceq $original) 'confirmed enqueue without source evidence does not write'
+  $observed.complete = $true
+  [IO.File]::WriteAllText($HistoryPath, $original.TrimEnd("`n"))
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'UNAVAILABLE' -and
+    [IO.File]::ReadAllText($HistoryPath) -ceq $original.TrimEnd("`n")) 'unterminated ledger is not extended'
+  [IO.File]::WriteAllText($HistoryPath, $original)
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'RECORDED' -and $observed.reads -eq 5) 'confirmed queue source was read twice and retained'
+  $rows = @(Get-Content -LiteralPath $HistoryPath)
+  $row = $rows[-1] | ConvertFrom-Json -AsHashtable -DateKind String
+  Assert-True ($rows.Count -eq 2 -and ($rows[0] + "`n") -ceq $original -and
+    $row.kind -ceq 'queue-source-observed' -and $row.schemaVersion -ceq 'queue-source-observed/v1' -and
+    $row.repository -ceq 'chase-sets/chase-sets' -and
+    $row.binding.pr -eq $Pr -and $row.binding.prNodeId -ceq $pull.id -and
+    $row.binding.sourceOid -ceq $pull.head -and $row.binding.baseOid -ceq $pull.baseHead -and
+    $row.binding.groupOid -ceq ('c' * 40) -and $row.binding.enqueuedAt -ceq $when -and
+    $row.binding.queueEntryId -ceq $mutation.entryId) 'receipt keeps exact observed identity without changing the prior row'
+  $script:collectionGraphResponder = $null
+  Write-Output 'PASS confirmed queue source evidence append and unavailable-evidence controls'
 }
 
 function Test-RepairQueueTimeline {
@@ -2535,6 +2602,7 @@ try {
   }
   if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
     Test-RepairQueueSourceBinding
+    Test-SaveConfirmedQueueSource
     Test-RepairQueueTimeline
     Test-RepairMergeGroupRuns
     Test-RepairQueueWorkflowJoin
