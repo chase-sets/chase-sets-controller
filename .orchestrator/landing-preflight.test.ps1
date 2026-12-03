@@ -1410,7 +1410,8 @@ foreach ($functionName in @(
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
-    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
+    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedJobInventory",
+    "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview"
   )) {
   $definitions = @($productionAst.FindAll({
@@ -2218,9 +2219,36 @@ function Test-RepairQueueWorkflowHistory {
     head_sha = $group; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'; status = 'completed'; conclusion = 'success' }
   $attemptEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1'
   $latestEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101'
+  $jobsEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1/jobs?per_page=100&page=1'
+  $failedJob = @{ id = 900301; run_id = 900101; run_attempt = 1; head_sha = $group; status = 'completed'; conclusion = 'failure' }
+  $requiredJob = ($failedJob + @{}); $requiredJob.id = 900302
+  $firstHundred = @($failedJob) + @(1..99 | ForEach-Object {
+    $job = $failedJob + @{}
+    $job.id = 901000 + $_
+    $job.conclusion = 'success'
+    $job
+  })
   $cases = @(
     @{ name = 'stable exact pair'; nodes = $events; expected = 1; reads = 2 },
-    @{ name = 'stable failed attempt'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2 },
+    @{ name = 'stable failed attempt retains every failure'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = @($failedJob, $requiredJob); expectedFailedJobs = @(900301, 900302) },
+    @{ name = 'complete failed jobs across two pages'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = $firstHundred; nextPageJobs = @($requiredJob); totalJobs = 101; expectedFailedJobs = @(900301, 900302) },
+    @{ name = 'missing job page after a full page'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = $firstHundred; totalJobs = 101 },
+    @{ name = 'missing failed attempt jobs'; nodes = $events; conclusion = 'failure'; reads = 1 },
+    @{ name = 'incomplete failed attempt jobs'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @($failedJob); totalJobs = 2 },
+    @{ name = 'duplicate failed attempt job'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @($failedJob, $failedJob) },
+    @{ name = 'job from rerun'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @(($failedJob + @{}) | ForEach-Object { $_.run_attempt = 2; $_ }) },
+    @{ name = 'job from different merge group'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @(($failedJob + @{}) | ForEach-Object { $_.head_sha = ('f' * 40); $_ }) },
+    @{ name = 'no exact failed job'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @(($failedJob + @{}) | ForEach-Object { $_.conclusion = 'success'; $_ }) },
+    @{ name = 'another job has indeterminate failure class'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @($failedJob, (($requiredJob + @{}) | ForEach-Object { $_.conclusion = 'timed_out'; $_ })) },
     @{ name = 'stable empty history'; nodes = @(); expected = 0; reads = 2 },
     @{ name = 'head changed after workflow read'; nodes = $events; afterHead = ('d' * 40); reads = 2 },
     @{ name = 'timeline changed at same count'; nodes = $events; afterNodes = @($add, ($remove + @{} | ForEach-Object {
@@ -2236,7 +2264,7 @@ function Test-RepairQueueWorkflowHistory {
     @{ name = 'attempt disagrees on conclusion'; nodes = $events; field = 'conclusion'; value = 'failure'; reads = 1 },
     @{ name = 'latest run unavailable'; nodes = $events; missingLatest = $true; reads = 2 },
     @{ name = 'rerun started after the listing'; nodes = $events; conclusion = 'failure';
-       latestOverrides = @{ run_attempt = 2; status = 'in_progress'; conclusion = $null }; reads = 2 },
+       jobs = @($failedJob); latestOverrides = @{ run_attempt = 2; status = 'in_progress'; conclusion = $null }; reads = 2 },
     @{ name = 'latest run from different repository'; nodes = $events;
        latestOverrides = @{ repository = @{ full_name = 'other/repo' } }; reads = 2 },
     @{ name = 'latest run changed otherwise at same attempt'; nodes = $events;
@@ -2275,6 +2303,13 @@ function Test-RepairQueueWorkflowHistory {
       }
       $script:collectionRestResponses[$latestEndpoint] = $latest | ConvertTo-Json -Compress
     }
+    if ($case.ContainsKey('jobs')) {
+      $totalJobs = if ($case.ContainsKey('totalJobs')) { $case.totalJobs } else { $case.jobs.Count }
+      $script:collectionRestResponses[$jobsEndpoint] = @{ total_count = $totalJobs; jobs = $case.jobs } | ConvertTo-Json -Compress
+      if ($case.ContainsKey('nextPageJobs')) {
+        $script:collectionRestResponses[($jobsEndpoint -replace 'page=1$', 'page=2')] = @{ total_count = $totalJobs; jobs = $case.nextPageJobs } | ConvertTo-Json -Compress
+      }
+    }
     $result = Get-RepairQueueWorkflowHistory $number $id $head $through
     Assert-True ($observed.reads -eq $case.reads) "repair history graph reads: $($case.name)"
     if ($case.ContainsKey('expected')) {
@@ -2282,6 +2317,10 @@ function Test-RepairQueueWorkflowHistory {
       if ($case.expected -eq 1) {
         Assert-True ($result.groups[0].run.groupOid -ceq $group -and $result.groups[0].run.id -eq $run.id -and
           $result.groups[0].run.conclusion -ceq $listedRun.conclusion) 'repair history retains exact group, run and conclusion'
+        if ($case.ContainsKey('expectedFailedJobs')) {
+          $preserved = ($result.groups[0].failedJobIds -join ',') -ceq ($case.expectedFailedJobs -join ',')
+          Assert-True $preserved 'repair history retains all exact failed jobs instead of selecting a signature early'
+        }
       }
     } else {
       Assert-True ($result.complete -eq $false -and $result.groups.Count -eq 0) "repair history failed open: $($case.name)"

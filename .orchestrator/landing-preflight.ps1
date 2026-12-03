@@ -2087,6 +2087,36 @@ function Join-RepairQueueWorkflowHistory($Timeline, $Workflow) {
   [ordered]@{ complete = $true; groups = @($groups) }
 }
 
+function Get-RepairFailedJobInventory($Run) {
+  $unknown = [ordered]@{ complete = $false; ids = @() }
+  $seen = [Collections.Generic.HashSet[long]]::new()
+  $failed = [Collections.Generic.List[long]]::new()
+  $total = $null
+  $endpoint = "repos/$Repository/actions/runs/$($Run.id)/attempts/$($Run.attempt)/jobs"
+  for ($page = 1; $page -le 10; $page++) {
+    $response = Invoke-GhRestJson @("${endpoint}?per_page=100&page=$page")
+    $value = $response.value
+    if (-not $response.complete -or -not (Test-WholeNumber $value.total_count 1) -or
+        $value.total_count -ge 1000 -or $value.jobs -isnot [Array]) { return $unknown }
+    if ($null -eq $total) { $total = [long]$value.total_count }
+    if ($value.total_count -ne $total -or $value.jobs.Count -ne [Math]::Min(100, $total - $seen.Count)) { return $unknown }
+    foreach ($job in $value.jobs) {
+      if (-not (Test-WholeNumber $job.id 1) -or -not $seen.Add([long]$job.id) -or
+          -not (Test-WholeNumber $job.run_id 1) -or $job.run_id -ne $Run.id -or
+          -not (Test-WholeNumber $job.run_attempt 1) -or $job.run_attempt -ne $Run.attempt -or
+          $job.head_sha -isnot [string] -or $job.head_sha -cne $Run.groupOid -or
+          $job.status -isnot [string] -or $job.status -cne 'completed' -or
+          $job.conclusion -isnot [string] -or $job.conclusion -cnotin @('success','failure','neutral','skipped')) { return $unknown }
+      if ($job.conclusion -ceq 'failure') { $failed.Add([long]$job.id) }
+    }
+    if ($seen.Count -eq $total) {
+      if ($failed.Count -eq 0) { return $unknown }
+      return [ordered]@{ complete = $true; ids = [long[]]@($failed | Sort-Object) }
+    }
+  }
+  return $unknown
+}
+
 function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$HeadOid, [datetimeoffset]$Through) {
   $unknown = [ordered]@{ complete = $false; groups = @() }
   $before = Get-RepairQueueTimeline $Number $NodeId $HeadOid
@@ -2110,6 +2140,11 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
     $actual = ConvertTo-RepairMergeGroupRun $detail.value
     if ($null -eq $actual -or
         (ConvertTo-Json -InputObject $expected -Compress) -cne (ConvertTo-Json -InputObject $actual -Compress)) { return $unknown }
+    if ($expected.conclusion -ceq 'failure') {
+      $jobs = Get-RepairFailedJobInventory $expected
+      if (-not $jobs.complete) { return $unknown }
+      $group['failedJobIds'] = $jobs.ids
+    }
   }
   $after = Get-RepairQueueTimeline $Number $NodeId $HeadOid
   if (-not $after.complete -or $before.createdAt -cne $after.createdAt -or
