@@ -2480,18 +2480,27 @@ function Get-RetryProviderAuthority {
   }
 }
 
+function Get-StandingNativeField($Object, [string]$Name) {
+  if ($Object -is [Collections.IDictionary]) { return ,($Object[$Name]) }
+  if ($Object -is [pscustomobject]) {
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return ,($property.Value) }
+  }
+}
+
 function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests, [switch]$StandingRepair) {
   $unknown = [ordered]@{ complete = $false; value = $null; sha256 = $null }
   if ($StandingRepair) {
     foreach ($key in @('autoMergeAllowed','mergeCommitAllowed','rebaseMergeAllowed','squashMergeAllowed')) {
-      if ((Get-ObjectValue $RepositoryCore $key) -isnot [bool]) { return $unknown }
+      if ((Get-StandingNativeField $RepositoryCore $key) -isnot [bool]) { return $unknown }
     }
     if ($RepositoryCore.viewerPermission -isnot [string] -or
         $RepositoryCore.viewerPermission -cnotin @('ADMIN','MAINTAIN','WRITE','TRIAGE','READ') -or
+        $RepositoryCore.mergeQueue -is [Array] -or
         $RepositoryCore.mergeQueue.mergeMethod -isnot [string] -or $RepositoryCore.mergeQueue.mergingStrategy -isnot [string] -or
         $OpenPullRequests.complete -isnot [bool] -or -not $OpenPullRequests.complete) { return $unknown }
     foreach ($key in @('maximumEntriesToBuild','maximumEntriesToMerge','minimumEntriesToMerge','minimumEntriesToMergeWaitTime','checkResponseTimeout')) {
-      $value = Get-ObjectValue $RepositoryCore.mergeQueue $key
+      $value = Get-StandingNativeField $RepositoryCore.mergeQueue $key
       if (-not (Test-WholeNumber $value 0) -or $value -gt [int]::MaxValue) { return $unknown }
     }
   }
@@ -2512,7 +2521,8 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests, [switch]$
       if (-not (Test-WholeNumber $detail.id 1) -or $detail.id -ne $summary.id -or
           $detail.target -isnot [string] -or $detail.target -cnotin @('branch','tag','push')) { return $unknown }
       if ($detail.target -ceq 'branch' -and
-          ($detail.conditions.ref_name.include -isnot [Array] -or $detail.conditions.ref_name.exclude -isnot [Array] -or
+          ($detail.conditions -is [Array] -or $detail.conditions.ref_name -is [Array] -or
+           $detail.conditions.ref_name.include -isnot [Array] -or $detail.conditions.ref_name.exclude -isnot [Array] -or
            @(($detail.conditions.ref_name.include + $detail.conditions.ref_name.exclude) |
              Where-Object { $_ -isnot [string] }).Count)) { return $unknown }
     }
@@ -2543,7 +2553,7 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests, [switch]$
         }
         "required_status_checks" {
           $p = $rule.parameters
-          if ($StandingRepair -and ($p.strict_required_status_checks_policy -isnot [bool] -or
+          if ($StandingRepair -and ($p -is [Array] -or $p.strict_required_status_checks_policy -isnot [bool] -or
               $p.do_not_enforce_on_create -isnot [bool] -or $p.required_status_checks -isnot [Array] -or
               @($p.required_status_checks | Where-Object { $_.context -isnot [string] -or
                 -not (Test-WholeNumber $_.integration_id 1) }).Count)) { return $unknown }
@@ -2564,9 +2574,9 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests, [switch]$
         "merge_queue" {
           $p = $rule.parameters
           if ($StandingRepair) {
-            if ($p.merge_method -isnot [string] -or $p.grouping_strategy -isnot [string]) { return $unknown }
+            if ($p -is [Array] -or $p.merge_method -isnot [string] -or $p.grouping_strategy -isnot [string]) { return $unknown }
             foreach ($key in @('max_entries_to_build','max_entries_to_merge','min_entries_to_merge','min_entries_to_merge_wait_minutes')) {
-              $value = Get-ObjectValue $p $key
+              $value = Get-StandingNativeField $p $key
               if (-not (Test-WholeNumber $value 0) -or $value -gt [int]::MaxValue) { return $unknown }
             }
           }
@@ -2595,17 +2605,17 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests, [switch]$
   if ($StandingRepair) {
     foreach ($key in @('enforce_admins','required_signatures','required_linear_history','required_conversation_resolution',
         'allow_force_pushes','allow_deletions','block_creations','lock_branch','allow_fork_syncing')) {
-      if ((Get-ObjectValue $p $key).enabled -isnot [bool]) { return $unknown }
+      if ((Get-StandingNativeField (Get-StandingNativeField $p $key) 'enabled') -isnot [bool]) { return $unknown }
     }
     $status = $p.required_status_checks
-    if ($status.strict -isnot [bool] -or $status.contexts -isnot [Array] -or $status.checks -isnot [Array] -or
+    if ($status -is [Array] -or $status.strict -isnot [bool] -or $status.contexts -isnot [Array] -or $status.checks -isnot [Array] -or
         @($status.contexts | Where-Object { $_ -isnot [string] }).Count -or
         @($status.checks | Where-Object { $_.context -isnot [string] -or -not (Test-WholeNumber $_.app_id 1) }).Count) { return $unknown }
     foreach ($collaborator in $collaboratorList.values) {
       if ($collaborator.login -isnot [string] -or $collaborator.node_id -isnot [string] -or $collaborator.role_name -isnot [string] -or
           -not (Test-WholeNumber $collaborator.id 1)) { return $unknown }
       foreach ($key in @('admin','maintain','push','triage','pull')) {
-        if ((Get-ObjectValue $collaborator.permissions $key) -isnot [bool]) { return $unknown }
+        if ((Get-StandingNativeField $collaborator.permissions $key) -isnot [bool]) { return $unknown }
       }
     }
   }
@@ -3918,11 +3928,12 @@ function Get-StandingRunbookOverlapEvidence($Policy, $Data, [string]$Base) {
   $peer = $Data.overlapPull
   $openPeer = @($Data.open.pullRequests | Where-Object { $_.number -eq $Policy.number })
   if ($Base -cne $Policy.base -or
-      -not (Test-ExactKeys $peer @('id','number','state','isDraft','headRefOid','baseRefName','isCrossRepository','mergeable')) -or
+      -not (Test-ExactKeys $peer @('id','number','state','isDraft','headRefOid','baseRefName','baseRefOid','isCrossRepository','mergeable')) -or
       -not (Test-WholeNumber $peer.number 1) -or $peer.number -ne $Policy.number -or $peer.id -cne $Policy.id -or
       $peer.headRefOid -cne $Policy.head -or $peer.state -cne 'OPEN' -or $peer.baseRefName -cne 'main' -or
       $peer.isDraft -isnot [bool] -or -not $peer.isDraft -or $peer.isCrossRepository -isnot [bool] -or
       $peer.isCrossRepository -or $peer.mergeable -cne 'MERGEABLE' -or $openPeer.Count -ne 1 -or
+      -not (Test-StandingRosterBase $openPeer[0] $peer) -or
       $openPeer[0].id -cne $Policy.id -or $openPeer[0].headOid -cne $Policy.head -or
       $openPeer[0].isDraft -ne $true -or $openPeer[0].autoMerge -ne $false) { return }
   $repair = Get-StandingComparePathEvidence $Data.compare $Policy.path
@@ -3943,6 +3954,13 @@ function Get-StandingRunbookOverlapEvidence($Policy, $Data, [string]$Base) {
   if ($intersection.Count -eq 1 -and $intersection[0] -ceq $Policy.path) { return $repair }
 }
 
+function Test-StandingRosterBase($Roster, $Native) {
+  $Native.baseRefName -is [string] -and $Native.baseRefName -ceq 'main' -and
+    $Native.baseRefOid -is [string] -and $Native.baseRefOid -cmatch '\A[a-f0-9]{40}\z' -and
+    $Roster.baseRefName -is [string] -and $Roster.baseRefName -ceq $Native.baseRefName -and
+    $Roster.baseOid -is [string] -and $Roster.baseOid -ceq $Native.baseRefOid
+}
+
 function Get-StandingRepairCollisions($Open, $Target, [int]$Number, $RunbookPolicy, $RunbookEvidence) {
   foreach ($other in @($Open.pullRequests | Where-Object { $_.number -ne $Number })) {
     # The peer's SHA-bound compares prove exactly one disjoint runbook
@@ -3960,8 +3978,8 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePe
   autoMergeAllowed mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed viewerPermission
   defaultBranchRef{name target{... on Commit{oid}}}
   mergeQueue(branch:"main"){configuration{mergeMethod maximumEntriesToBuild maximumEntriesToMerge minimumEntriesToMerge minimumEntriesToMergeWaitTime checkResponseTimeout mergingStrategy}}
-  pullRequest(number:$pr){id number state isDraft headRefOid baseRefName isCrossRepository mergeable mergeQueueEntry{id} body}
-  overlapPull:pullRequest(number:$peer) @include(if:$observePeer){id number state isDraft headRefOid baseRefName isCrossRepository mergeable}
+  pullRequest(number:$pr){id number state isDraft headRefOid baseRefName baseRefOid isCrossRepository mergeable mergeQueueEntry{id} body}
+  overlapPull:pullRequest(number:$peer) @include(if:$observePeer){id number state isDraft headRefOid baseRefName baseRefOid isCrossRepository mergeable}
   incident:issue(number:$incident){id number state body}
 }}
 '@
@@ -4036,7 +4054,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     exactReviewAndBase = $exact
     canonicalHistory = $canonicalInput
     nativeCandidate = $data.complete -eq $true -and
-      (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','isCrossRepository','mergeable','mergeQueueEntry','body')) -and
+      (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','baseRefOid','isCrossRepository','mergeable','mergeQueueEntry','body')) -and
       $native.id -ceq $pull.id -and (Test-WholeNumber $native.number 1) -and $native.number -eq $Pr -and
       $native.state -ceq 'OPEN' -and $native.isDraft -is [bool] -and -not $native.isDraft -and
       $native.isCrossRepository -is [bool] -and -not $native.isCrossRepository -and
@@ -4049,6 +4067,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       (Test-StandingRepairOrigin $circuit $data.origin $Observation.breaker.openRows[0]) -and
       (Test-StandingRepairReference $circuit $inc $native $pull.closingIssues)
     conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
+      (Test-StandingRosterBase $target $native) -and
       $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and
       ($null -eq $runbookPolicy -or $null -ne $runbookEvidence) -and $collisions.Count -eq 0
     configuration = (Test-FrontierConfiguration $data.configuration -StandingRepair) -and $data.configuration.sha256 -ceq $circuit.configurationSha256

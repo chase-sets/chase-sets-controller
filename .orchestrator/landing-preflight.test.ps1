@@ -1409,14 +1409,14 @@ foreach ($functionName in @(
     "Invoke-RetryConsumptionProtocol", "Get-ConfigurationSha256",
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
-    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
+    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-StandingNativeField", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
     "Save-ConfirmedQueueSource", "Test-ExactHistoryTail",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedStepWindow", "Get-RepairFailedJobInventory",
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
     "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference",
-    "Get-StandingRunbookOverlapPolicy", "Get-StandingComparePathEvidence", "Get-StandingRunbookRanges", "Get-StandingRunbookOverlapEvidence", "Get-StandingRepairCollisions"
+    "Get-StandingRunbookOverlapPolicy", "Get-StandingComparePathEvidence", "Get-StandingRunbookRanges", "Get-StandingRunbookOverlapEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1831,6 +1831,7 @@ function Test-FrontierCollectionBoundaries {
   $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', '"check_response_timeout_minutes":120')
   $current = Get-FrontierConfiguration $repositoryCore $open -StandingRepair
   Assert-True ($current.complete -and $current.value.mergeQueue.checkResponseTimeout -eq 7200 -and
+    $current.sha256 -ceq (Get-FrontierConfiguration $repositoryCore $open).sha256 -and
     ($current.value.applicableRulesets[0].rules | Where-Object type -eq 'merge_queue').checkResponseTimeoutMinutes -eq 120) `
     'the native collector did not preserve the independent timeout observations'
   foreach ($token in @('"120"', '119.5', '2147483648', 'null')) {
@@ -1845,7 +1846,9 @@ function Test-FrontierCollectionBoundaries {
   foreach ($case in @(
       @{ path = $endpoint; content = $typedRuleset.Replace('"min_entries_to_merge_wait_minutes":0','"min_entries_to_merge_wait_minutes":null') },
       @{ path = $protectionEndpoint; content = $protection.Replace('"allow_force_pushes":{"enabled":false}', '"allow_force_pushes":{}') },
-      @{ path = $collaboratorEndpoint; content = $typedCollaborators.Replace('"push":true','"push":null') }
+      @{ path = $collaboratorEndpoint; content = $typedCollaborators.Replace('"push":true','"push":null') },
+      @{ path = $collaboratorEndpoint; content = $typedCollaborators.Replace('"push":true','"push":[true]') },
+      @{ path = $protectionEndpoint; content = $protection.Replace('"allow_force_pushes":{"enabled":false}', '"allow_force_pushes":[{"enabled":false}]') }
     )) {
     $script:collectionRestResponses[$endpoint] = $typedRuleset
     $script:collectionRestResponses[$protectionEndpoint] = $protection
@@ -2612,7 +2615,7 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
   }
   function Invoke-GhGraphQl([string]$Query, [hashtable]$Variables) {
     $calls.graph++
-    Assert-True ($Query -cmatch 'pullRequest\(number:\$pr\)\{[^}]*headRefOid[^}]*' -and
+    Assert-True ($Query -cmatch 'pullRequest\(number:\$pr\)\{[^}]*headRefOid baseRefName baseRefOid' -and
       $Query -cmatch 'incident:issue\(number:\$incident\)\{id number state body\}' -and
       $Query -cnotmatch '\brepair:issue\b' -and
       $Variables.owner -ceq 'chase-sets' -and $Variables.name -ceq 'chase-sets' -and
@@ -2622,7 +2625,8 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     if ($calls.graph -eq 2 -and $case.changed -eq 'incident') { $snapshot.incident.state = 'CLOSED' }
     Assert-True ($Variables.observePeer -eq [bool]$case.peer) 'collector only requests the peer on the exact overlap route'
     if ($case.peer) {
-      Assert-True ($Variables.peer -eq $preview.number -and $Query.Contains('overlapPull:pullRequest(number:$peer)')) 'collector selects exact peer'
+      Assert-True ($Variables.peer -eq $preview.number -and
+        $Query -cmatch 'overlapPull:pullRequest\(number:\$peer\)[^{]*\{[^}]*headRefOid baseRefName baseRefOid') 'collector selects exact peer and base'
       $snapshot.overlapPull = Copy-TestValue $preview
       if ($calls.graph -eq 2 -and $case.changed -eq 'peer') { $snapshot.overlapPull.headRefOid = $headB }
     }
@@ -2712,9 +2716,9 @@ function Test-StandingRunbookOverlap {
     compare = $repairCompare; overlapCompare = $previewCompare
     pull = @{ headRefOid = $repairHead }
     overlapPull = @{ id = $policy.id; number = $policy.number; state = 'OPEN'; isDraft = $true; headRefOid = $previewHead
-      baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE' }
+      baseRefName = 'main'; baseRefOid = $base; isCrossRepository = $false; mergeable = 'MERGEABLE' }
     open = @{ pullRequests = @($repair, @{ number = $policy.number; id = $policy.id; headOid = $previewHead
-          isDraft = $true; autoMerge = $false; files = @($path,'scripts/preview.ps1') }) }
+          baseRefName = 'main'; baseOid = $base; isDraft = $true; autoMerge = $false; files = @($path,'scripts/preview.ps1') }) }
   }
   foreach ($case in @('different base blob','tree mode','overlapping ranges','truncated patch')) {
     $pins = Copy-TestValue $policy
@@ -2744,6 +2748,8 @@ function Test-StandingRunbookOverlap {
       @{ name = 'mode change'; edit = { param($v) $v.overlapCompare.files[0].mode = '100755' } },
       @{ name = 'moved compare base'; edit = { param($v) $v.overlapCompare.base_commit.sha = 'f' * 40 } },
       @{ name = 'moved peer head'; edit = { param($v) $v.overlapPull.headRefOid = 'f' * 40 } },
+      @{ name = 'peer roster base name disagrees'; edit = { param($v) $v.open.pullRequests[1].baseRefName = 'different' } },
+      @{ name = 'peer roster base OID disagrees'; edit = { param($v) $v.open.pullRequests[1].baseOid = 'f' * 40 } },
       @{ name = 'unresolved mergeability'; edit = { param($v) $v.overlapPull.mergeable = 'UNKNOWN' } },
       @{ name = 'vanished peer'; edit = { param($v) $v.open.pullRequests = @($v.open.pullRequests[0]) } }
     )) {
@@ -2788,13 +2794,13 @@ function Test-StandingRepairApply {
   }
   $observation.standingRepair = [ordered]@{
     complete = $true
-    pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null; body = $body }
+    pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; baseRefOid = $headB; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null; body = $body }
     defaultBranch = @{ name = 'main'; target = @{ oid = $repairBase } }
     compare = @{ base_commit = @{sha = $repairBase}; merge_base_commit = @{sha = $repairBase}; status = 'ahead' }
     incident = @{ id = 'I_SYNTHETIC_STANDING_INCIDENT'; number = 900113; state = 'OPEN'; body = 'Origin: https://github.com/chase-sets/chase-sets/actions/runs/900116' }
     origin = @{ run = $originRun; job = $originJob }
     open = @{ complete = $true; pullRequests = @(
-        @{ number = 6254; id = $observation.pr.id; headOid = $headA; isDraft = $false; autoMerge = $false; files = @('scripts/addons.mjs','scripts/addons.test.mjs') },
+        @{ number = 6254; id = $observation.pr.id; headOid = $headA; baseRefName = 'main'; baseOid = $headB; isDraft = $false; autoMerge = $false; files = @('scripts/addons.mjs','scripts/addons.test.mjs') },
         @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs') }
       ) }
     queue = @{ complete = $true; totalCount = 0; entries = @() }
@@ -2837,6 +2843,14 @@ function Test-StandingRepairApply {
   $collision.observations[0].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs','scripts/addons.test.mjs')
   $nativeConflict = Copy-TestValue $positive
   $nativeConflict.observations[0].standingRepair.pull.mergeable = 'CONFLICTING'
+  $listedBaseMismatch = Copy-TestValue $positive
+  foreach ($snapshot in $listedBaseMismatch.observations) {
+    $snapshot.standingRepair.open.pullRequests[0].baseOid = $repairBase
+  }
+  $listedBaseNameMismatch = Copy-TestValue $positive
+  foreach ($snapshot in $listedBaseNameMismatch.observations) {
+    $snapshot.standingRepair.open.pullRequests[0].baseRefName = 'different'
+  }
   $prior = Copy-TestValue $positive
   $prior.observations[0].standingRepair.history.groups = @(@{run = @{ conclusion = 'failure' }})
   $boundPrior = Copy-TestValue $positive
@@ -2895,6 +2909,7 @@ function Test-StandingRepairApply {
   $auditReadFailed = Copy-TestValue $positive
   $auditReadFailed.standingAuditThrows = $true
   $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
+    listedBaseMismatch = $listedBaseMismatch; listedBaseNameMismatch = $listedBaseNameMismatch
     wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
     wrongRef = $wrongRef; closingRef = $closingRef; duplicateRef = $duplicateRef
     wrongAttempt = $wrongAttempt; lateOrigin = $lateOrigin; malformedOrigin = $malformedOrigin; wrongHead = $wrongHead
@@ -2907,6 +2922,8 @@ function Test-StandingRepairApply {
     @{ name = 'positive'; action = 'Apply'; disabled = $true; reason = 'MUTATION_HARD_DISABLED'; mutations = 0 },
     @{ name = 'collision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
+    @{ name = 'listedBaseMismatch'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'listedBaseNameMismatch'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'prior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved' },
     @{ name = 'boundPrior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved'; bound = $true },
     @{ name = 'wrongBinding'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
