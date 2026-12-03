@@ -1413,7 +1413,8 @@ foreach ($functionName in @(
     "Save-ConfirmedQueueSource",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedStepWindow", "Get-RepairFailedJobInventory",
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
-    "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview"
+    "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
+    "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2509,6 +2510,82 @@ function Test-RepairQueueWorkflowHistory {
   Write-Output 'PASS repair history confirms exact workflow attempts and rejects changed timeline or attempt evidence'
 }
 
+function Test-StandingRepairNativeCollector($Observation, $Circuit) {
+  $Pr = $Circuit.repairPr
+  $data = $Observation.standingRepair
+  $compareEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($Circuit.repairHead)"
+  $runEndpoint = "repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)"
+  $jobEndpoint = "repos/$Repository/actions/jobs/$($Circuit.originJob)"
+  $repo = [ordered]@{
+    autoMergeAllowed = $false; mergeCommitAllowed = $true; rebaseMergeAllowed = $true
+    squashMergeAllowed = $true; viewerPermission = 'ADMIN'
+    defaultBranchRef = $data.defaultBranch; pullRequest = $data.pull; incident = $data.incident
+    mergeQueue = @{ configuration = $data.configuration.value.mergeQueue }
+  }
+  $cases = @(
+    @{ name = 'exact'; graphReads = 2; historyReads = 1; accepted = $true },
+    @{ name = 'audit omits prior history only'; graphReads = 2; historyReads = 0; audit = $true; accepted = $true },
+    @{ name = 'attempt transport failure'; omit = $runEndpoint; graphReads = 1; historyReads = 0 },
+    @{ name = 'job transport failure'; omit = $jobEndpoint; graphReads = 1; historyReads = 0 },
+    @{ name = 'paired head changed'; changed = 'head'; graphReads = 2; historyReads = 1 },
+    @{ name = 'open incident changed'; changed = 'incident'; graphReads = 2; historyReads = 1 },
+    @{ name = 'different attempt'; wrongAttempt = $true; graphReads = 2; historyReads = 1; originMismatch = $true }
+  )
+  function Invoke-GhGraphQl([string]$Query, [hashtable]$Variables) {
+    $calls.graph++
+    Assert-True ($Query -cmatch 'pullRequest\(number:\$pr\)\{[^}]*headRefOid[^}]*' -and
+      $Query -cmatch 'incident:issue\(number:\$incident\)\{id number state body\}' -and
+      $Query -cnotmatch '\brepair:issue\b' -and
+      $Variables.owner -ceq 'chase-sets' -and $Variables.name -ceq 'chase-sets' -and
+      $Variables.pr -eq $Circuit.repairPr -and $Variables.incident -eq $Circuit.incident) 'native collector queries exact PR and incident, not a closing ticket'
+    $snapshot = Copy-TestValue $repo
+    if ($calls.graph -eq 2 -and $case.changed -eq 'head') { $snapshot.pullRequest.headRefOid = $headB }
+    if ($calls.graph -eq 2 -and $case.changed -eq 'incident') { $snapshot.incident.state = 'CLOSED' }
+    @{ complete = $true; payload = @{ data = @{ repository = $snapshot } } }
+  }
+  function Invoke-ExternalProcess([string]$Command, [string[]]$Arguments) {
+    Assert-True ($Command -ceq $GhCommand -and $Arguments.Count -eq 2 -and $Arguments[0] -ceq 'api') 'collector uses read-only exact REST endpoints only'
+    $endpoint = $Arguments[1]
+    $calls.rest.Add($endpoint)
+    if ($endpoint -ceq $case.omit) { return @{ exitCode = 2; stdout = '' } }
+    $value = switch -CaseSensitive ($endpoint) {
+      $compareEndpoint { $data.compare }
+      $runEndpoint { $data.origin.run }
+      $jobEndpoint {
+        $job = Copy-TestValue $data.origin.job
+        if ($case.wrongAttempt) { $job.run_attempt = 2 }
+        $job
+      }
+      default { throw "unexpected native collector endpoint: $endpoint" }
+    }
+    @{ exitCode = 0; stdout = ($value | ConvertTo-Json -Depth 8 -Compress) }
+  }
+  function Get-FrontierOpenPullRequests { $data.open }
+  function Get-FrontierQueue { $data.queue }
+  function Get-FrontierConfiguration($RepoFields, $Open) { $data.configuration }
+  function Get-RepairQueueWorkflowHistory($Number, $NodeId, $Head, $Through) {
+    $calls.history++
+    Assert-True ($Number -eq $Circuit.repairPr -and $NodeId -ceq $Circuit.repairPrNodeId -and
+      $Head -ceq $Circuit.repairHead -and $Through -is [datetimeoffset]) 'collection binds prior-history lookup to exact repair identity'
+    $data.history
+  }
+  foreach ($case in $cases) {
+    $calls = @{ graph = 0; rest = [Collections.Generic.List[string]]::new(); history = 0 }
+    $result = Get-StandingRepairProviderObservation $Circuit $Circuit.repairHead ([bool]$case.audit)
+    Assert-True ($calls.graph -eq $case.graphReads -and $calls.history -eq $case.historyReads -and
+      ($calls.rest -join '|') -ceq (@($compareEndpoint, $runEndpoint, $jobEndpoint) -join '|')) "standing native collection inputs: $($case.name)"
+    if ($case.accepted -or $case.originMismatch) {
+      $bound = Test-StandingRepairOrigin $Circuit $result.origin $Observation.breaker.openRows[0]
+      Assert-True ($result.complete -eq $true -and $bound -eq [bool]$case.accepted -and
+        (Test-StandingRepairReference $Circuit $result.incident $result.pull @()) -and
+        ($null -eq $result.history) -eq [bool]$case.audit) "standing native collection bound evidence: $($case.name)"
+    } else {
+      Assert-True ($null -eq $result) "standing native collector failed open: $($case.name)"
+    }
+  }
+  Write-Output "PASS standing repair native origin collection and stability controls: $($cases.Count)"
+}
+
 function Test-StandingRepairApply {
   $runtime = Join-Path $testRoot 'standing-fixture-runtime'
   [void][IO.Directory]::CreateDirectory($runtime)
@@ -2565,6 +2642,7 @@ function Test-StandingRepairApply {
         configurationSha256 = $observation.standingRepair.configuration.sha256
       })
   }
+  Test-StandingRepairNativeCollector $observation $record.circuits[0]
   $audit = Copy-TestValue $observation
   $audit.pr.mergeQueueEntryId = $entry.id
   $audit.standingRepair.pull.mergeQueueEntry = @{ id = $entry.id }
