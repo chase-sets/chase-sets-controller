@@ -1416,7 +1416,7 @@ foreach ($functionName in @(
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
     "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference",
-    "Get-StandingRunbookOverlapPolicy", "Get-StandingComparePathEvidence", "Get-StandingRunbookRanges", "Get-StandingRunbookOverlapEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
+    "Get-StandingRepairCompareEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2585,9 +2585,6 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
   $Pr = $Circuit.repairPr
   $data = $Observation.standingRepair
   $compareEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($Circuit.repairHead)"
-  $preview = @{ id = 'PR_SYNTHETIC_PREVIEW'; number = 900114; state = 'OPEN'; isDraft = $true; headRefOid = 'f' * 40
-    baseRefName = 'main'; baseRefOid = '1' * 40; isCrossRepository = $false; mergeable = 'MERGEABLE' }
-  $previewEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($preview.headRefOid)"
   $runEndpoint = "repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)"
   $jobEndpoint = "repos/$Repository/actions/jobs/$($Circuit.originJob)"
   $repo = [ordered]@{
@@ -2599,23 +2596,16 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
   $cases = @(
     @{ name = 'exact'; graphReads = 2; historyReads = 1; accepted = $true },
     @{ name = 'audit omits prior history only'; graphReads = 2; historyReads = 0; audit = $true; accepted = $true },
+    @{ name = 'candidate compare transport failure'; omit = $compareEndpoint; graphReads = 1; historyReads = 0 },
     @{ name = 'attempt transport failure'; omit = $runEndpoint; graphReads = 1; historyReads = 0 },
     @{ name = 'job transport failure'; omit = $jobEndpoint; graphReads = 1; historyReads = 0 },
     @{ name = 'paired head changed'; changed = 'head'; graphReads = 2; historyReads = 1 },
     @{ name = 'open incident changed'; changed = 'incident'; graphReads = 2; historyReads = 1 },
     @{ name = 'different attempt'; wrongAttempt = $true; graphReads = 2; historyReads = 1; originMismatch = $true },
-    @{ name = 'exact peer compare'; peer = $true; graphReads = 2; historyReads = 1; accepted = $true },
-    @{ name = 'peer compare transport failure'; peer = $true; omit = $previewEndpoint; graphReads = 2; historyReads = 1; accepted = $true },
-    @{ name = 'peer head changed'; peer = $true; changed = 'peer'; graphReads = 2; historyReads = 1 },
     @{ name = 'closingBooleanArray'; closingEdit = 'boolean'; graphReads = 2; historyReads = 1 },
     @{ name = 'closingBaseOidArray'; closingEdit = 'base'; graphReads = 2; historyReads = 1 },
     @{ name = 'closingRosterBaseOidArray'; closingEdit = 'roster'; graphReads = 1; historyReads = 0 }
   )
-  function Get-StandingRunbookOverlapPolicy($Subject) {
-    if ($case.peer -and $Subject.repairHead -ceq $Circuit.repairHead) {
-      @{ base = $Observation.pr.baseHead; number = $preview.number; head = $preview.headRefOid }
-    }
-  }
   function Invoke-GhGraphQl([string]$Query, [hashtable]$Variables) {
     if ($Query -cmatch 'pullRequests\(first:100') {
       $calls.roster++
@@ -2643,7 +2633,7 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
     $calls.graph++
     Assert-True ($Query -cmatch 'pullRequest\(number:\$pr\)\{[^}]*headRefOid baseRefName baseRefOid' -and
       $Query -cmatch 'incident:issue\(number:\$incident\)\{id number state body\}' -and
-      $Query -cnotmatch '\brepair:issue\b' -and
+      $Query -cnotmatch '\brepair:issue\b|overlapPull|observePeer' -and
       $Variables.owner -ceq 'chase-sets' -and $Variables.name -ceq 'chase-sets' -and
       $Variables.pr -eq $Circuit.repairPr -and $Variables.incident -eq $Circuit.incident) 'native collector queries exact PR and incident, not a closing ticket'
     $snapshot = Copy-TestValue $repo
@@ -2651,13 +2641,6 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
     if ($calls.graph -eq 2 -and $case.changed -eq 'incident') { $snapshot.incident.state = 'CLOSED' }
     if ($calls.graph -eq 2 -and $case.closingEdit -ceq 'boolean') { $snapshot.autoMergeAllowed = @($snapshot.autoMergeAllowed) }
     if ($calls.graph -eq 2 -and $case.closingEdit -ceq 'base') { $snapshot.pullRequest.baseRefOid = @($snapshot.pullRequest.baseRefOid) }
-    Assert-True ($Variables.observePeer -eq [bool]$case.peer) 'collector only requests the peer on the exact overlap route'
-    if ($case.peer) {
-      Assert-True ($Variables.peer -eq $preview.number -and
-        $Query -cmatch 'overlapPull:pullRequest\(number:\$peer\)[^{]*\{[^}]*headRefOid baseRefName baseRefOid') 'collector selects exact peer and base'
-      $snapshot.overlapPull = Copy-TestValue $preview
-      if ($calls.graph -eq 2 -and $case.changed -eq 'peer') { $snapshot.overlapPull.headRefOid = $headB }
-    }
     $payload = @{ data = @{ repository = $snapshot } } | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
     @{ complete = $true; payload = $payload }
   }
@@ -2668,7 +2651,6 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
     if ($endpoint -ceq $case.omit) { return @{ exitCode = 2; stdout = '' } }
     $value = switch -CaseSensitive ($endpoint) {
       $compareEndpoint { $data.compare }
-      $previewEndpoint { @{ status = 'diverged'; merge_base_commit = @{ sha = '2' * 40 } } }
       $runEndpoint { $data.origin.run }
       $jobEndpoint {
         $job = Copy-TestValue $data.origin.job
@@ -2692,9 +2674,8 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
     $result = Get-StandingRepairProviderObservation $Circuit $Circuit.repairHead ([bool]$case.audit)
     if ($case.closingEdit) { $ClosingReads[$case.name] = $result }
     $expectedEndpoints = @($compareEndpoint)
-    if ($case.peer) { $expectedEndpoints += $previewEndpoint }
-    $expectedEndpoints += @($runEndpoint, $jobEndpoint)
-    $expectedRoster = if ($case.omit -cin @($runEndpoint,$jobEndpoint)) { 0 } else { 2 }
+    if ($case.omit -cne $compareEndpoint) { $expectedEndpoints += @($runEndpoint, $jobEndpoint) }
+    $expectedRoster = if ($case.omit) { 0 } else { 2 }
     Assert-True ($calls.graph -eq $case.graphReads -and $calls.history -eq $case.historyReads -and
       $calls.roster -eq $expectedRoster -and $calls.files -eq ($expectedRoster / 2 * $data.open.pullRequests.Count) -and
       ($calls.rest -join '|') -ceq ($expectedEndpoints -join '|')) "standing native collection inputs: $($case.name)"
@@ -2703,10 +2684,7 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
       Assert-True ($result.complete -eq $true -and $bound -eq [bool]$case.accepted -and
         (Test-StandingRepairReference $Circuit $result.incident $result.pull @()) -and
         ($null -eq $result.history) -eq [bool]$case.audit -and
-        ($null -ne $result.overlapCompare) -eq [bool]($case.peer -and -not $case.omit) -and
-        (-not $case.peer -or ($result.overlapPull.baseRefOid -ceq $preview.baseRefOid -and
-          $result.overlapPull.baseRefOid -cne $Observation.pr.baseHead -and
-          $result.overlapPull.baseRefOid -cne $result.overlapCompare.merge_base_commit.sha))) "standing native collection bound evidence: $($case.name)"
+        $null -ne (Get-StandingRepairCompareEvidence $result.compare $Observation.pr.baseHead $Circuit.repairHead)) "standing native collection bound evidence: $($case.name)"
     } else {
       Assert-True ($null -eq $result) "standing native collector failed open: $($case.name)"
     }
@@ -2714,86 +2692,6 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
   Write-Output "PASS standing repair native origin collection and stability controls: $($cases.Count)"
 }
 
-function Test-StandingRunbookOverlap {
-  $base = 'a' * 40
-  $repairHead = 'b' * 40
-  $previewHead = 'c' * 40
-  $path = 'docs/runbooks/maintenance.md'
-  function New-CompareFile([string]$Name, [string]$Patch) {
-    @{ sha = 'd' * 40; filename = $Name; status = 'modified'; additions = 1; deletions = 1; changes = 2
-      blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture'; patch = $Patch }
-  }
-  $source = New-CompareFile 'scripts/repair.ps1' 'fixture'
-  $repairCompare = @{
-    base_commit = @{ sha = $base }; merge_base_commit = @{ sha = $base }
-    status = 'ahead'; ahead_by = 1; behind_by = 0; total_commits = 1; commits = @(@{ sha = $repairHead })
-    files = @((New-CompareFile $path "@@ -50 +50 @@`n-old`n+repair"), $source)
-  }
-  $previewCompare = Copy-TestValue $repairCompare
-  $previewCompare.commits = @(@{ sha = $previewHead })
-  $previewCompare.merge_base_commit.sha = 'e' * 40
-  $previewCompare.behind_by = 1
-  $previewCompare.status = 'diverged'
-  $previewCompare.files = @((New-CompareFile $path "@@ -10 +10 @@`n-old`n+preview"), (New-CompareFile 'scripts/preview.ps1' 'fixture'))
-  $policy = @{
-    base = $base; number = 900114; id = 'PR_SYNTHETIC_PREVIEW'; head = $previewHead; path = $path
-    repairCompare = (Get-StandingComparePathEvidence $repairCompare $path).sha256
-    previewCompare = (Get-StandingComparePathEvidence $previewCompare $path).sha256
-    repairBefore = @{ commit = $base; mode = '100644'; blob = '1' * 40 }
-    repairAfter = @{ commit = $repairHead; mode = '100644'; blob = 'd' * 40 }
-    previewBefore = @{ commit = 'e' * 40; mode = '100644'; blob = '1' * 40 }
-    previewAfter = @{ commit = $previewHead; mode = '100644'; blob = 'd' * 40 }
-  }
-  Assert-True ($policy.repairCompare -cmatch '^[a-f0-9]{64}$' -and $policy.previewCompare -cmatch '^[a-f0-9]{64}$') 'fixtures have complete comparable path evidence'
-  $repair = @{ number = 6254; files = @($path,'scripts/preview.ps1') }
-  $data = @{
-    compare = $repairCompare; overlapCompare = $previewCompare
-    pull = @{ headRefOid = $repairHead }
-    overlapPull = @{ id = $policy.id; number = $policy.number; state = 'OPEN'; isDraft = $true; headRefOid = $previewHead
-      baseRefName = 'main'; baseRefOid = $base; isCrossRepository = $false; mergeable = 'MERGEABLE' }
-    open = @{ pullRequests = @($repair, @{ number = $policy.number; id = $policy.id; headOid = $previewHead
-          baseRefName = 'main'; baseOid = $base; isDraft = $true; autoMerge = $false; files = @($path,'scripts/preview.ps1') }) }
-  }
-  foreach ($case in @('different base blob','tree mode','overlapping ranges','truncated patch')) {
-    $pins = Copy-TestValue $policy
-    $witness = Copy-TestValue $data
-    switch ($case) {
-      'different base blob' { $pins.previewBefore.blob = 'f' * 40 }
-      'tree mode' { $pins.previewAfter.mode = '100755' }
-      'overlapping ranges' { $witness.overlapCompare.files[0].patch = "@@ -50 +50 @@`n-old`n+preview" }
-      'truncated patch' { $witness.overlapCompare.files[0].patch = "@@ -10 +10 @@`n-old" }
-    }
-    $pins.previewCompare = (Get-StandingComparePathEvidence $witness.overlapCompare $path).sha256
-    Assert-True ($null -eq (Get-StandingRunbookOverlapEvidence $pins $witness $base)) "matching compare digest cannot qualify $case"
-  }
-  $proof = Get-StandingRunbookOverlapEvidence $policy $data $base
-  Assert-True ($null -ne $proof -and @(Get-StandingRepairCollisions $data.open $repair $repair.number $policy $proof).Count -eq 0) 'exact compared peer qualifies despite stale cached path'
-  Assert-True (@(Get-StandingRepairCollisions $data.open $repair $repair.number $policy $null).Count -eq 2) 'unproven pair keeps cached overlaps'
-  $data.open.pullRequests += @{ number = 900115; files = @($source.filename) }
-  $other = @(Get-StandingRepairCollisions $data.open $repair $repair.number $policy $proof)
-  Assert-True ($other.Count -eq 1 -and $other[0].pr -eq 900115 -and $other[0].path -ceq $source.filename) 'exact repair paths still guard every other open PR'
-  foreach ($case in @(
-      @{ name = 'missing compare'; edit = { param($v) $v.overlapCompare = $null } },
-      @{ name = 'truncated commits'; edit = { param($v) $v.overlapCompare.total_commits = 2 } },
-      @{ name = 'missing path'; edit = { param($v) $v.overlapCompare.files = @($v.overlapCompare.files[0]) } },
-      @{ name = 'second intersection'; edit = { param($v) $v.overlapCompare.files[1].filename = 'scripts/repair.ps1' } },
-      @{ name = 'changed patch'; edit = { param($v) $v.overlapCompare.files[0].patch += 'drift' } },
-      @{ name = 'rename'; edit = { param($v) $v.overlapCompare.files[0].previous_filename = 'docs/other.md' } },
-      @{ name = 'mode change'; edit = { param($v) $v.overlapCompare.files[0].mode = '100755' } },
-      @{ name = 'moved compare base'; edit = { param($v) $v.overlapCompare.base_commit.sha = 'f' * 40 } },
-      @{ name = 'moved peer head'; edit = { param($v) $v.overlapPull.headRefOid = 'f' * 40 } },
-      @{ name = 'peer roster base name disagrees'; edit = { param($v) $v.open.pullRequests[1].baseRefName = 'different' } },
-      @{ name = 'peer roster base OID disagrees'; edit = { param($v) $v.open.pullRequests[1].baseOid = 'f' * 40 } },
-      @{ name = 'unresolved mergeability'; edit = { param($v) $v.overlapPull.mergeable = 'UNKNOWN' } },
-      @{ name = 'vanished peer'; edit = { param($v) $v.open.pullRequests = @($v.open.pullRequests[0]) } }
-    )) {
-    $witness = Copy-TestValue $data
-    & $case.edit $witness
-    Assert-True ($null -eq (Get-StandingRunbookOverlapEvidence $policy $witness $base)) "standing overlap refuses $($case.name)"
-  }
-  Assert-True ($null -eq (Get-StandingRunbookOverlapEvidence $policy $data ('f' * 40))) 'standing overlap refuses a moved main'
-  Write-Output 'PASS exact runbook overlap: complete compares only, held peers and other collisions preserved'
-}
 
 function Test-StandingRepairApply {
   $runtime = Join-Path $testRoot 'standing-fixture-runtime'
@@ -2830,7 +2728,12 @@ function Test-StandingRepairApply {
     complete = $true
     pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; baseRefOid = $headB; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null; body = $body }
     defaultBranch = @{ name = 'main'; target = @{ oid = $repairBase } }
-    compare = @{ base_commit = @{sha = $repairBase}; merge_base_commit = @{sha = $repairBase}; status = 'ahead' }
+    compare = @{
+      base_commit = @{ sha = $repairBase }; merge_base_commit = @{ sha = $repairBase }
+      status = 'ahead'; ahead_by = 1; behind_by = 0; total_commits = 1; commits = @(@{ sha = $headA })
+      files = @(@{ sha = 'd' * 40; filename = 'docs/runbooks/maintenance.md'; status = 'modified'
+                   additions = 1; deletions = 1; changes = 2; blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture' })
+    }
     incident = @{ id = 'I_SYNTHETIC_STANDING_INCIDENT'; number = 900113; state = 'OPEN'; body = 'Origin: https://github.com/chase-sets/chase-sets/actions/runs/900116' }
     origin = @{ run = $originRun; job = $originJob }
     open = @{ complete = $true; pullRequests = @(
@@ -2876,6 +2779,12 @@ function Test-StandingRepairApply {
   }
   $collision = Copy-TestValue $positive
   $collision.observations[0].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs','scripts/addons.test.mjs')
+  $exactCompareCollision = Copy-TestValue $positive
+  $exactCompareCollision.observations[0].standingRepair.open.pullRequests[1].files = @('docs/runbooks/maintenance.md')
+  $incompleteRoster = Copy-TestValue $positive
+  $incompleteRoster.observations[0].standingRepair.open.complete = $false
+  $changedCompare = Copy-TestValue $positive
+  $changedCompare.observations[1].standingRepair.compare.files[0].sha = 'f' * 40
   $nativeConflict = Copy-TestValue $positive
   $nativeConflict.observations[0].standingRepair.pull.mergeable = 'CONFLICTING'
   $listedBaseMismatch = Copy-TestValue $positive
@@ -2943,7 +2852,9 @@ function Test-StandingRepairApply {
   $wrongAcknowledgement.standingQueueSource.groupOid = 'f' * 40
   $auditReadFailed = Copy-TestValue $positive
   $auditReadFailed.standingAuditThrows = $true
-  $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
+  $scenarios = @{ positive = $positive; collision = $collision; exactCompareCollision = $exactCompareCollision
+    incompleteRoster = $incompleteRoster; changedCompare = $changedCompare
+    nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
     listedBaseMismatch = $listedBaseMismatch; listedBaseNameMismatch = $listedBaseNameMismatch
     wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
     wrongRef = $wrongRef; closingRef = $closingRef; duplicateRef = $duplicateRef
@@ -2956,6 +2867,9 @@ function Test-StandingRepairApply {
     @{ name = 'positive'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
     @{ name = 'positive'; action = 'Apply'; disabled = $true; reason = 'MUTATION_HARD_DISABLED'; mutations = 0 },
     @{ name = 'collision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'exactCompareCollision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'incompleteRoster'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'changedCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
     @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
     @{ name = 'listedBaseMismatch'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'listedBaseNameMismatch'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
@@ -3000,6 +2914,21 @@ function Test-StandingRepairApply {
     $scenarios[$configurationCase.name] = $scenario
     $cases += @{ name = $configurationCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'configuration' }
   }
+  foreach ($compareCase in @(
+      @{ name = 'movedCompareBase'; edit = { param($v) $v.base_commit.sha = 'f' * 40 } },
+      @{ name = 'compareStatusArray'; edit = { param($v) $v.status = @($v.status) } },
+      @{ name = 'divergedCompare'; edit = { param($v) $v.status = 'diverged'; $v.behind_by = 1; $v.merge_base_commit.sha = 'f' * 40 } },
+      @{ name = 'wrongCompareHead'; edit = { param($v) $v.commits[-1].sha = 'f' * 40 } },
+      @{ name = 'truncatedCompare'; edit = { param($v) $v.ahead_by = $v.total_commits = 2 } },
+      @{ name = 'missingCompareFiles'; edit = { param($v) $v.files = @() } },
+      @{ name = 'compareRename'; edit = { param($v) $v.files[0].status = 'renamed'; $v.files[0].previous_filename = 'docs/old.md' } },
+      @{ name = 'unknownCompareFileShape'; edit = { param($v) $v.files[0].mode = '100755' } }
+    )) {
+    $scenario = Copy-TestValue $positive
+    & $compareCase.edit $scenario.observations[0].standingRepair.compare
+    $scenarios[$compareCase.name] = $scenario
+    $cases += @{ name = $compareCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' }
+  }
   foreach ($name in $closingReads.Keys) {
     $scenario = Copy-TestValue $positive
     $scenario.observations[0].standingRepair = $closingReads[$name]
@@ -3012,6 +2941,7 @@ function Test-StandingRepairApply {
       ConvertFrom-Json -AsHashtable -DateKind String
     Assert-True ($result.reason -ceq $case.reason -and $result.mutationCount -eq $case.mutations) "standing $($case.name)/$($case.action): $($result.reason); count=$($result.mutationCount); decision=$($result.admission.decision); gates=$($result.admission.conjuncts | ConvertTo-Json -Compress)"
     Assert-True (-not $case.denied -or $result.admission.conjuncts[$case.denied] -eq $false) "standing negative $($case.name) refused at its own gate"
+    Assert-True (-not $case.decision -or $result.admission.decision -ceq $case.decision) "standing negative $($case.name) reports its exact refusal"
     Assert-True (-not $case.bound -or $result.admission.priorQueueSourceProved -eq $true) 'exact prior source is shown without permitting enqueue'
     Assert-True (-not $case.audit -or $result.admission.audit.decision -ceq $case.audit) "standing audit $($case.name)"
     if ($case.mutations -eq 1 -and $case.reason -cne 'ENQUEUE_CONFIRMED') {
@@ -3110,7 +3040,6 @@ function Test-StandingRepairApply {
 
 try {
   if ($RegressionOnly -in @('All', 'StandingRepairOnly')) {
-    Test-StandingRunbookOverlap
     Test-StandingRepairApply
     if ($RegressionOnly -eq 'StandingRepairOnly') {
       Test-StandingRepairReservation

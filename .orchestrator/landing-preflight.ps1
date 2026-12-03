@@ -44,7 +44,7 @@ $standingRepairAuthorityJson = @'
   "incidentNodeId":"I_kwDORKgVcc8AAAABkF9fQQ",
   "repairPr":12259,
   "repairPrNodeId":"PR_kwDORKgVcc8AAAABTifmlg",
-  "repairHead":"387ecc0642ae2ddd35ca14a3ab3f91da28dd56c9",
+  "repairHead":"d0bc6f9e5aee95f28f18eebaefb05c9c85fcdb3e",
   "originRun":46614316540,
   "originAttempt":1,
   "originJob":142538761144,
@@ -3841,120 +3841,32 @@ function Test-StandingRepairReference($Circuit, $Incident, $Pull, $ClosingIssues
     @($Pull.body -split '\r?\n' | Where-Object { $_ -cmatch ('\ARefs \[[^\r\n]+\]\(' + $issueUrl + '\)\.?\z') }).Count -eq 1
 }
 
-function Get-StandingRunbookOverlapPolicy($Circuit) {
-  if ($Circuit.key -cne '8316/12233' -or $Circuit.repairPr -ne 12259 -or
-      $Circuit.repairPrNodeId -cne 'PR_kwDORKgVcc8AAAABTifmlg' -or
-      $Circuit.repairHead -cne '387ecc0642ae2ddd35ca14a3ab3f91da28dd56c9') { return }
-  # Exact immutable compare digests and Git tree leaves for this one path.
-  @{
-    base = 'daa3d7332f7f21feea05fcc532c8bbba06010e8f'
-    number = 12262; id = 'PR_kwDORKgVcc8AAAABTngl-Q'
-    head = '0f7b684189b0baa5a5715acc943c3b0ea3dd581a'
-    path = 'docs/runbooks/doks-platform-operations.md'
-    repairCompare = 'c05ead25bfac760b0b49160eb4983e63ac49f7a175b18acfc6b284ecbf31874b'
-    previewCompare = 'c50ceae48b17873d6627e011c7f149fa0a1ed8f6eeb19d2739df6f7707f8997f'
-    repairBefore = @{ commit = 'daa3d7332f7f21feea05fcc532c8bbba06010e8f'; mode = '100644'; blob = 'cb33df2d57e22d8fa04f4320151d63085c16e261' }
-    repairAfter = @{ commit = $Circuit.repairHead; mode = '100644'; blob = '8aebbecbb644e7e5d43ff2d9a3f1f6091d25e22b' }
-    previewBefore = @{ commit = 'eb6eded271977ec4fc54e1ac05b562cf5f32dfd6'; mode = '100644'; blob = 'cb33df2d57e22d8fa04f4320151d63085c16e261' }
-    previewAfter = @{ commit = '0f7b684189b0baa5a5715acc943c3b0ea3dd581a'; mode = '100644'; blob = '070ee8192dbe2bfc9436f3b339a67f173ed56063' }
-  }
-}
-
-function Get-StandingRunbookRanges($Compare, [string]$Path, $Before, $After) {
-  $files = @($Compare.files | Where-Object { $_.filename -ceq $Path })
-  if ($files.Count -ne 1) { return }
-  $file = $files[0]
-  if ($Before.mode -cne '100644' -or $After.mode -cne '100644' -or
-      $Before.blob -cnotmatch '\A[a-f0-9]{40}\z' -or $After.blob -cnotmatch '\A[a-f0-9]{40}\z' -or
-      $Before.commit -cne $Compare.merge_base_commit.sha -or $After.commit -cne $Compare.commits[-1].sha -or
-      $file.sha -cne $After.blob -or -not (Test-WholeNumber $file.additions 0) -or
-      -not (Test-WholeNumber $file.deletions 0) -or -not (Test-WholeNumber $file.changes 1) -or
-      $file.changes -ne ($file.additions + $file.deletions)) { return }
-  $ranges = [Collections.Generic.List[object]]::new()
-  $oldRemaining = $newRemaining = $adds = $deletes = 0
-  foreach ($line in ($file.patch -split '\r?\n')) {
-    if ($line -cmatch '^@@ -([1-9][0-9]{0,8})(?:,([0-9]{1,9}))? \+([1-9][0-9]{0,8})(?:,([0-9]{1,9}))? @@(?: |$)') {
-      if ($oldRemaining -ne 0 -or $newRemaining -ne 0) { return }
-      $start = [int]$Matches[1]
-      $oldRemaining = if ($Matches.ContainsKey(2)) { [int]$Matches[2] } else { 1 }
-      $newRemaining = if ($Matches.ContainsKey(4)) { [int]$Matches[4] } else { 1 }
-      # Include context and the end boundary, conservatively covering inserts.
-      $ranges.Add(@{ start = $start; end = $start + $oldRemaining })
-    } elseif ($ranges.Count -eq 0) { return }
-    elseif ($line.StartsWith('+', [StringComparison]::Ordinal)) { $adds++; $newRemaining-- }
-    elseif ($line.StartsWith('-', [StringComparison]::Ordinal)) { $deletes++; $oldRemaining-- }
-    elseif ($line.StartsWith(' ', [StringComparison]::Ordinal)) { $oldRemaining--; $newRemaining-- }
-    else { return }
-    if ($oldRemaining -lt 0 -or $newRemaining -lt 0) { return }
-  }
-  if ($ranges.Count -lt 1 -or $oldRemaining -ne 0 -or $newRemaining -ne 0 -or
-      $adds -ne $file.additions -or $deletes -ne $file.deletions) { return }
-  Write-Output -NoEnumerate $ranges.ToArray()
-}
-
-function Get-StandingComparePathEvidence($Compare, [string]$Runbook) {
-  if (-not (Test-WholeNumber $Compare.total_commits 1) -or
+function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Head) {
+  if ($Compare.status -isnot [string] -or $Compare.status -cne 'ahead' -or
+      -not (Test-WholeNumber $Compare.total_commits 1) -or
       -not (Test-WholeNumber $Compare.ahead_by 1) -or $Compare.ahead_by -ne $Compare.total_commits -or
-      -not (Test-WholeNumber $Compare.behind_by 0) -or $Compare.status -cnotin @('ahead','diverged') -or
-      $Compare.base_commit.sha -isnot [string] -or $Compare.base_commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
-      $Compare.merge_base_commit.sha -isnot [string] -or $Compare.merge_base_commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
+      -not (Test-WholeNumber $Compare.behind_by 0) -or $Compare.behind_by -ne 0 -or
+      $Compare.base_commit.sha -isnot [string] -or $Compare.base_commit.sha -cne $Base -or
+      $Compare.merge_base_commit.sha -isnot [string] -or $Compare.merge_base_commit.sha -cne $Base -or
       $Compare.commits -isnot [Array] -or $Compare.commits.Count -ne $Compare.total_commits -or
+      $Compare.commits[-1].sha -cne $Head -or
       $Compare.files -isnot [Array] -or $Compare.files.Count -lt 1 -or $Compare.files.Count -ge 300) { return }
+  $commits = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($commit in $Compare.commits) {
-    if ($commit.sha -isnot [string] -or $commit.sha -cnotmatch '\A[a-f0-9]{40}\z') { return }
+    if ($commit.sha -isnot [string] -or $commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or -not $commits.Add($commit.sha)) { return }
   }
   $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $files = foreach ($file in $Compare.files) {
     $keys = @('sha','filename','status','additions','deletions','changes','blob_url','raw_url','contents_url')
     if (Test-ObjectProperty $file 'patch') { $keys += 'patch' }
     if (-not (Test-ExactKeys $file $keys) -or $file.filename -isnot [string] -or [string]::IsNullOrWhiteSpace($file.filename) -or
+        $file.filename.Contains('\', [StringComparison]::Ordinal) -or
+        @($file.filename.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0 -or
         -not $paths.Add($file.filename) -or $file.status -cnotin @('added','modified','removed') -or
         $file.sha -isnot [string] -or $file.sha -cnotmatch '\A[a-f0-9]{40}\z') { return }
-    if ($file.filename -ceq $Runbook -and
-        ($file.status -cne 'modified' -or $file.patch -isnot [string] -or -not $file.patch)) { return }
-    [ordered]@{
-      path = $file.filename; status = $file.status; blob = $file.sha
-      runbookPatch = if ($file.filename -ceq $Runbook) { $file.patch }
-    }
+    [ordered]@{ path = $file.filename; status = $file.status; blob = $file.sha }
   }
-  [ordered]@{
-    paths = [string[]]@($files.path)
-    sha256 = Get-CanonicalSha256 ([ordered]@{
-        base = $Compare.base_commit.sha; mergeBase = $Compare.merge_base_commit.sha
-        status = $Compare.status; ahead = $Compare.ahead_by; behind = $Compare.behind_by
-        commits = @($Compare.commits.sha); files = @($files)
-      })
-  }
-}
-
-function Get-StandingRunbookOverlapEvidence($Policy, $Data, [string]$Base) {
-  $peer = $Data.overlapPull
-  $openPeer = @($Data.open.pullRequests | Where-Object { $_.number -eq $Policy.number })
-  if ($Base -cne $Policy.base -or
-      -not (Test-ExactKeys $peer @('id','number','state','isDraft','headRefOid','baseRefName','baseRefOid','isCrossRepository','mergeable')) -or
-      -not (Test-WholeNumber $peer.number 1) -or $peer.number -ne $Policy.number -or $peer.id -cne $Policy.id -or
-      $peer.headRefOid -cne $Policy.head -or $peer.state -cne 'OPEN' -or $peer.baseRefName -cne 'main' -or
-      $peer.isDraft -isnot [bool] -or -not $peer.isDraft -or $peer.isCrossRepository -isnot [bool] -or
-      $peer.isCrossRepository -or $peer.mergeable -cne 'MERGEABLE' -or $openPeer.Count -ne 1 -or
-      -not (Test-StandingRosterBase $openPeer[0] $peer) -or
-      $openPeer[0].id -cne $Policy.id -or $openPeer[0].headOid -cne $Policy.head -or
-      $openPeer[0].isDraft -ne $true -or $openPeer[0].autoMerge -ne $false) { return }
-  $repair = Get-StandingComparePathEvidence $Data.compare $Policy.path
-  $preview = Get-StandingComparePathEvidence $Data.overlapCompare $Policy.path
-  if ($null -eq $repair -or $null -eq $preview -or
-      $repair.sha256 -cne $Policy.repairCompare -or $preview.sha256 -cne $Policy.previewCompare) { return }
-  if ($Policy.repairBefore.blob -cne $Policy.previewBefore.blob -or
-      $Policy.repairAfter.commit -cne $Data.pull.headRefOid -or $Policy.previewAfter.commit -cne $Policy.head) { return }
-  $repairRanges = Get-StandingRunbookRanges $Data.compare $Policy.path $Policy.repairBefore $Policy.repairAfter
-  $previewRanges = Get-StandingRunbookRanges $Data.overlapCompare $Policy.path $Policy.previewBefore $Policy.previewAfter
-  if ($null -eq $repairRanges -or $null -eq $previewRanges) { return }
-  foreach ($a in $repairRanges) {
-    foreach ($b in $previewRanges) {
-      if ($a.start -le $b.end -and $b.start -le $a.end) { return }
-    }
-  }
-  $intersection = @($repair.paths | Where-Object { $_ -in $preview.paths })
-  if ($intersection.Count -eq 1 -and $intersection[0] -ceq $Policy.path) { return $repair }
+  [ordered]@{ paths = [string[]]@($files.path); files = @($files); commits = @($Compare.commits.sha) }
 }
 
 function Test-StandingRosterBase($Roster, $Native) {
@@ -3964,32 +3876,26 @@ function Test-StandingRosterBase($Roster, $Native) {
     $Roster.baseOid -is [string] -and $Roster.baseOid -ceq $Native.baseRefOid
 }
 
-function Get-StandingRepairCollisions($Open, $Target, [int]$Number, $RunbookPolicy, $RunbookEvidence) {
+function Get-StandingRepairCollisions($Open, $Target, [int]$Number, $CompareEvidence) {
   foreach ($other in @($Open.pullRequests | Where-Object { $_.number -ne $Number })) {
-    # The peer's SHA-bound compares prove exactly one disjoint runbook
-    # edit. Everyone else still sees the cached and exact candidate paths.
-    if ($RunbookEvidence -and $other.number -eq $RunbookPolicy.number) { continue }
     foreach ($path in $other.files) {
-      if ($path -cin $Target.files -or $path -in $RunbookEvidence.paths) { [ordered]@{ pr = $other.number; path = $path } }
+      if ($path -in $Target.files -or $path -in $CompareEvidence.paths) { [ordered]@{ pr = $other.number; path = $path } }
     }
   }
 }
 
 function Get-StandingRepairProviderObservation($Circuit, [string]$Head, [bool]$Audit) {
   $query = @'
-query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePeer:Boolean!){repository(owner:$owner,name:$name){
+query($owner:String!,$name:String!,$pr:Int!,$incident:Int!){repository(owner:$owner,name:$name){
   autoMergeAllowed mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed viewerPermission
   defaultBranchRef{name target{... on Commit{oid}}}
   mergeQueue(branch:"main"){configuration{mergeMethod maximumEntriesToBuild maximumEntriesToMerge minimumEntriesToMerge minimumEntriesToMergeWaitTime checkResponseTimeout mergingStrategy}}
   pullRequest(number:$pr){id number state isDraft headRefOid baseRefName baseRefOid isCrossRepository mergeable mergeQueueEntry{id} body}
-  overlapPull:pullRequest(number:$peer) @include(if:$observePeer){id number state isDraft headRefOid baseRefName baseRefOid isCrossRepository mergeable}
   incident:issue(number:$incident){id number state body}
 }}
 '@
   $owner, $name = $Repository.Split('/')
-  $overlap = Get-StandingRunbookOverlapPolicy $Circuit
-  $variables = @{ owner = $owner; name = $name; pr = $Pr; incident = $Circuit.incident
-    peer = if ($overlap) { $overlap.number } else { $Pr }; observePeer = $null -ne $overlap }
+  $variables = @{ owner = $owner; name = $name; pr = $Pr; incident = $Circuit.incident }
   $before = Invoke-GhGraphQl $query $variables
   $repo = $before.payload.data.repository
   if (-not $before.complete -or $null -eq $repo -or $null -eq $repo.mergeQueue.configuration -or
@@ -3998,10 +3904,6 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePe
   if ($base -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
   $compare = Invoke-GhRestJson @("repos/$Repository/compare/$base...${Head}")
   if (-not $compare.complete) { return $null }
-  $overlapCompare = if ($overlap -and $base -ceq $overlap.base -and $repo.overlapPull.headRefOid -ceq $overlap.head) {
-    $result = Invoke-GhRestJson @("repos/$Repository/compare/$base...$($overlap.head)")
-    if ($result.complete) { $result.value }
-  }
   $originRun = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)")
   $originJob = Invoke-GhRestJson @("repos/$Repository/actions/jobs/$($Circuit.originJob)")
   if (-not $originRun.complete -or -not $originJob.complete) { return $null }
@@ -4021,7 +3923,6 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePe
   [ordered]@{
     complete = $true; pull = $repo.pullRequest; defaultBranch = $repo.defaultBranchRef
     compare = $compare.value
-    overlapPull = $repo.overlapPull; overlapCompare = $overlapCompare
     incident = $repo.incident; origin = @{ run = $originRun.value; job = $originJob.value }; open = $open; queue = $queue
     configuration = $configuration; history = $history
   }
@@ -4049,9 +3950,8 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $candidate = [ordered]@{ id = $pull.id; number = $Pr; headOid = $head; baseOid = $base }
   $matches = @($data.open.pullRequests | Where-Object { $_.number -eq $Pr })
   $target = if ($matches.Count -eq 1) { $matches[0] }
-  $runbookPolicy = Get-StandingRunbookOverlapPolicy $circuit
-  $runbookEvidence = if ($runbookPolicy) { Get-StandingRunbookOverlapEvidence $runbookPolicy $data $base }
-  $collisions = @(Get-StandingRepairCollisions $data.open $target $Pr $runbookPolicy $runbookEvidence)
+  $compareEvidence = Get-StandingRepairCompareEvidence $data.compare $base $head
+  $collisions = @(Get-StandingRepairCollisions $data.open $target $Pr $compareEvidence)
   $native = $data.pull
   $inc = $data.incident
   $conjuncts = [ordered]@{
@@ -4064,8 +3964,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       $native.isCrossRepository -is [bool] -and -not $native.isCrossRepository -and
       $native.headRefOid -ceq $head -and $native.baseRefName -ceq 'main' -and $native.mergeable -ceq 'MERGEABLE' -and
       $data.defaultBranch.name -ceq 'main' -and $data.defaultBranch.target.oid -ceq $base -and
-      $data.compare.base_commit.sha -ceq $base -and $data.compare.merge_base_commit.sha -ceq $base -and
-      $data.compare.status -ceq 'ahead'
+      $null -ne $compareEvidence
     incidentAndRepair = $Pr -eq $circuit.repairPr -and $pull.id -ceq $circuit.repairPrNodeId -and
       $head -ceq $circuit.repairHead -and
       (Test-StandingRepairOrigin $circuit $data.origin $Observation.breaker.openRows[0]) -and
@@ -4073,7 +3972,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
       (Test-StandingRosterBase $target $native) -and
       $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and
-      ($null -eq $runbookPolicy -or $null -ne $runbookEvidence) -and $collisions.Count -eq 0
+      $null -ne $compareEvidence -and $collisions.Count -eq 0
     configuration = (Test-FrontierConfiguration $data.configuration -StandingRepair) -and $data.configuration.sha256 -ceq $circuit.configurationSha256
     # A historical group, even a failed one, is not equivalent to a
     # verified same-circuit failure. Only the zero-history case is wired.
@@ -4109,7 +4008,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     groupOid = if ($audit -and $admitted) { $group }
     projection = [ordered]@{
       circuit = $circuit; breaker = $Observation.breaker.openRows[0]; candidate = $candidate
-      open = $data.open; runbookEvidence = $runbookEvidence; deploy = $Observation.deploy
+      open = $data.open; compareEvidence = $compareEvidence; deploy = $Observation.deploy
       required = $pull.requiredCheckReductions; closing = $pull.closingIssues
       receipt = $Review.latest.receiptIdentity
     }
