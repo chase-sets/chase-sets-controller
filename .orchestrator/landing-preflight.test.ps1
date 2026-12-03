@@ -3051,6 +3051,88 @@ function Test-StandingRepairApply {
     $scenarios[$compareCase.name] = $scenario
     $cases += @{ name = $compareCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' }
   }
+  $continuous = Copy-TestValue $positive
+  $oldBase = '1' * 40
+  $intermediate = '2' * 40
+  $testPaths = @('scripts/a.test.mjs', 'scripts/b.test.mjs', 'scripts/c.test.mjs')
+  $pin = @{
+    previewBase = $oldBase; currentBase = $repairBase
+    previewCommit = '3' * 40; previewTree = '4' * 40; combinedTree = '5' * 40
+    previewRun = 900120; previewJob = 900121
+    landedCommits = @($intermediate, $repairBase); testPaths = $testPaths
+    repairCommitCount = 1; repairPathCount = 1
+  }
+  $continuousRecord = Copy-TestValue $record
+  $continuousRecord.circuits[0].previewContinuity = $pin
+  $continuous.standingAuthorityJson = $continuousRecord | ConvertTo-Json -Depth 10 -Compress
+  $baseFiles = @($testPaths | ForEach-Object {
+      @{ sha = '6' * 40; filename = $_; status = 'modified'; additions = 1; deletions = 1; changes = 2
+        blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture' }
+    })
+  $delta = -join @($testPaths | ForEach-Object { ":100644 100644 $('7' * 40) $('6' * 40) M`0$_`0" })
+  foreach ($snapshot in $continuous.observations) {
+    $s = $snapshot.standingRepair
+    $s.pull.baseRefOid = $oldBase
+    $s.open.pullRequests[0].baseOid = $oldBase
+    $s.compare.status = 'diverged'
+    $s.compare.merge_base_commit.sha = $oldBase
+    $s.compare.behind_by = 2
+    $s.continuity = @{
+      compare = @{
+        base_commit = @{ sha = $oldBase }; merge_base_commit = @{ sha = $oldBase }
+        status = 'ahead'; ahead_by = 2; behind_by = 0; total_commits = 2
+        commits = @(@{ sha = $intermediate; parents = @(@{ sha = $oldBase }) },
+                    @{ sha = $repairBase; parents = @(@{ sha = $intermediate }) })
+        files = $baseFiles
+      }
+      run = @{ id = $pin.previewRun; run_attempt = 1; path = '.github/workflows/platform-pr.yml'
+        event = 'pull_request'; status = 'completed'; conclusion = 'success'; head_sha = $headA
+        repository = @{ full_name = 'chase-sets/chase-sets' }
+        pull_requests = @(@{ number = 6254; head = @{ sha = $headA }; base = @{ sha = $oldBase } }) }
+      job = @{ id = $pin.previewJob; run_id = $pin.previewRun; run_attempt = 1; head_sha = $headA
+        name = 'Deploy Preview and Smoke'; status = 'completed'; conclusion = 'success' }
+      commit = @{ sha = $pin.previewCommit; tree = @{ sha = $pin.previewTree }
+        parents = @(@{ sha = $oldBase }, @{ sha = $headA }) }
+      baseDelta = $delta; previewDelta = $delta; repairTree = $pin.previewTree
+      repairPaths = @($s.compare.files[0].filename)
+    }
+  }
+  $scenarios.continuous = $continuous
+  $cases += @(
+    @{ name = 'continuous'; action = 'Apply'; reason = 'ENQUEUE_CONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'continuous'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 }
+  )
+  $continuousAuditDrift = Copy-TestValue $continuous
+  $continuousAuditDrift.observations[2].standingRepair.continuity.run.run_attempt = 2
+  $scenarios.continuousAuditDrift = $continuousAuditDrift
+  $cases += @{ name = 'continuousAuditDrift'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+  foreach ($continuityCase in @(
+      @{ name = 'unboundDivergence'; edit = { param($v) $v.standingAuthorityJson = $positive.standingAuthorityJson } },
+      @{ name = 'rerunMoved'; edit = { param($v) $v.observations[1].standingRepair.continuity.run.run_attempt = 2 } },
+      @{ name = 'previewDidNotPass'; edit = { param($v) $v.observations[0].standingRepair.continuity.job.conclusion = 'skipped' } },
+      @{ name = 'wrongPreviewParents'; edit = { param($v) $v.observations[0].standingRepair.continuity.commit.parents[0].sha = $repairBase } },
+      @{ name = 'untypedPreviewBase'; edit = {
+          param($v)
+          $row = $v.observations[0].standingRepair.continuity.run.pull_requests[0]
+          $row.base = @($row.base)
+        } },
+      @{ name = 'currentBaseMoved'; edit = { param($v) $v.observations[0].standingRepair.defaultBranch.target.oid = 'f' * 40 } },
+      @{ name = 'landedChainInexact'; edit = { param($v) $v.observations[0].standingRepair.continuity.compare.commits[1].parents[0].sha = $oldBase } },
+      @{ name = 'landedFilesIncomplete'; edit = { param($v) $v.observations[0].standingRepair.continuity.compare.files = @($baseFiles[0]) } },
+      @{ name = 'treeDiffInexact'; edit = { param($v) $v.observations[0].standingRepair.continuity.previewDelta = $delta.Replace('100644', '100755') } },
+      @{ name = 'repairOverlap'; edit = {
+          param($v)
+          $s = $v.observations[0].standingRepair
+          $s.compare.files[0].filename = $testPaths[0]
+          $s.continuity.repairPaths = @($testPaths[0])
+        } },
+      @{ name = 'missingLocalTree'; edit = { param($v) $v.observations[0].standingRepair.continuity.repairTree = $null } }
+    )) {
+    $scenario = Copy-TestValue $continuous
+    & $continuityCase.edit $scenario
+    $scenarios[$continuityCase.name] = $scenario
+    $cases += @{ name = $continuityCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 }
+  }
   foreach ($name in $closingReads.Keys) {
     $scenario = Copy-TestValue $positive
     $scenario.observations[0].standingRepair = $closingReads[$name]
@@ -3117,6 +3199,8 @@ function Test-StandingRepairApply {
 
   $durableCases = @(
     @{ name = 'confirmed'; scenario = 'positive'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
+    @{ name = 'continuity confirmed'; scenario = 'continuous'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
+    @{ name = 'continuity drift'; scenario = 'continuousAuditDrift'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; audit = 'compromised' },
     @{ name = 'unconfirmed'; scenario = 'unknownEntry'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; audit = 'unknown' },
     @{ name = 'unavailable binding'; scenario = 'missingAcknowledgement'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed' },
     @{ name = 'row budget'; scenario = 'positive'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed'; rows = 3 },

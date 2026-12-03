@@ -49,7 +49,20 @@ $standingRepairAuthorityJson = @'
   "originAttempt":1,
   "originJob":142538761144,
   "originHead":"29aa5201557a700675b348373527f86dbc3bbbed",
-  "configurationSha256":"abe87e980b32917bfa1e874e909f07fad0a4aa78aab335849621b913372ac8a8"
+  "configurationSha256":"abe87e980b32917bfa1e874e909f07fad0a4aa78aab335849621b913372ac8a8",
+  "previewContinuity":{
+    "previewBase":"1120a930f22786dbfa274c32a5a8db0b0359779c",
+    "currentBase":"5dd7573350929ca10f372dec8784019992437da3",
+    "previewCommit":"dc469f43132a3589dcd650d37a229b0a19ec3cad",
+    "previewTree":"7363d5c8f3b26790c65bb106ae32a1233142b255",
+    "combinedTree":"32769e641fcd4bff6ace56a83fd235b2b06d2dc5",
+    "previewRun":47111407007,
+    "previewJob":144287450812,
+    "landedCommits":["7f91b7482447273f952d24531d2b0acc7de1cd6e","5dd7573350929ca10f372dec8784019992437da3"],
+    "testPaths":["deployables/admin-web/e2e/catalog-staging-provider-sync.uat.spec.ts","scripts/catalog-whole-game-rehearsal.test.mjs","scripts/release-qualification-scope-applicability.test.mjs"],
+    "repairCommitCount":12,
+    "repairPathCount":16
+  }
 }]}
 '@
 $frontierAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-authority.json"
@@ -3820,8 +3833,13 @@ function Get-StandingRepairCircuit($Breaker) {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $match = $null
     foreach ($circuit in $doc.circuits) {
-      if (-not (Test-ExactKeys $circuit @('key','breakerRowSha256','incident','incidentNodeId','repairPr','repairPrNodeId','repairHead',
-            'originRun','originAttempt','originJob','originHead','configurationSha256')) -or
+      $keys = @('key','breakerRowSha256','incident','incidentNodeId','repairPr','repairPrNodeId','repairHead',
+        'originRun','originAttempt','originJob','originHead','configurationSha256')
+      if (Test-ObjectProperty $circuit 'previewContinuity') {
+        $keys += 'previewContinuity'
+        if (-not (Test-StandingPreviewPin $circuit.previewContinuity)) { return $null }
+      }
+      if (-not (Test-ExactKeys $circuit $keys) -or
           $circuit.key -isnot [string] -or $circuit.key -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -or -not $seen.Add($circuit.key) -or
           -not (Test-WholeNumber $circuit.incident 1) -or $circuit.incident -gt [int]::MaxValue -or
           -not (Test-WholeNumber $circuit.repairPr 1) -or $circuit.repairPr -gt [int]::MaxValue -or $circuit.repairPr -eq $circuit.incident -or
@@ -3949,8 +3967,11 @@ function Get-StandingRepairLocalPaths([string]$Root, [string]$Base, [string]$Hea
   [ordered]@{ base = $Base; head = $Head; mergeBase = $MergeBase; paths = $paths }
 }
 
-function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Head, [switch]$Peer, [switch]$CappedPeer) {
-  if ($Compare.status -isnot [string] -or
+function Get-StandingRepairCompareEvidence(
+  $Compare, [string]$Base, [string]$Head, [switch]$Peer, [switch]$CappedPeer, $PreviewPin
+) {
+  if ($Compare -is [Array] -or $Compare.base_commit -is [Array] -or $Compare.merge_base_commit -is [Array] -or
+      $Compare.status -isnot [string] -or
       -not (Test-WholeNumber $Compare.total_commits 1) -or
       -not (Test-WholeNumber $Compare.ahead_by 1) -or $Compare.ahead_by -ne $Compare.total_commits -or
       -not (Test-WholeNumber $Compare.behind_by 0) -or
@@ -3962,12 +3983,18 @@ function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Hea
       ($CappedPeer -and (-not $Peer -or $Compare.files.Count -ne 300)) -or
       (-not $CappedPeer -and $Compare.files.Count -ge 300)) { return }
   if ($Compare.status -ceq 'ahead') {
-    if ($Compare.behind_by -ne 0 -or $Compare.merge_base_commit.sha -cne $Base) { return }
+    if ($PreviewPin -or $Compare.behind_by -ne 0 -or $Compare.merge_base_commit.sha -cne $Base) { return }
+  } elseif ($PreviewPin) {
+    if ($Peer -or $Compare.status -cne 'diverged' -or $Base -cne $PreviewPin.currentBase -or
+        $Compare.merge_base_commit.sha -cne $PreviewPin.previewBase -or
+        $Compare.total_commits -ne $PreviewPin.repairCommitCount -or
+        $Compare.behind_by -ne $PreviewPin.landedCommits.Count -or $Compare.files.Count -ne $PreviewPin.repairPathCount) { return }
   } elseif (-not $Peer -or $Compare.status -cne 'diverged' -or $Compare.behind_by -le 0 -or
             $Compare.merge_base_commit.sha -cin @($Base, $Head)) { return }
   $commits = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($commit in $Compare.commits) {
-    if ($commit.sha -isnot [string] -or $commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or -not $commits.Add($commit.sha)) { return }
+    if ($commit -is [Array] -or $commit.sha -isnot [string] -or $commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
+        -not $commits.Add($commit.sha)) { return }
   }
   $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -3991,6 +4018,125 @@ function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Hea
   $destinations.UnionWith($sources)
   [ordered]@{ paths = [string[]]@($destinations | Sort-Object -CaseSensitive); files = @($files)
     commits = @($Compare.commits.sha); mergeBase = $Compare.merge_base_commit.sha }
+}
+
+function Test-StandingPreviewPin($Pin) {
+  if (-not (Test-ExactKeys $Pin @('previewBase','currentBase','previewCommit','previewTree','combinedTree',
+        'previewRun','previewJob','landedCommits','testPaths','repairCommitCount','repairPathCount')) -or
+      -not (Test-WholeNumber $Pin.previewRun 1) -or -not (Test-WholeNumber $Pin.previewJob 1) -or
+      -not (Test-WholeNumber $Pin.repairCommitCount 1) -or -not (Test-WholeNumber $Pin.repairPathCount 1) -or
+      $Pin.repairCommitCount -gt 100 -or $Pin.repairPathCount -ge 300 -or
+      $Pin.landedCommits -isnot [Array] -or $Pin.landedCommits.Count -ne 2 -or
+      $Pin.testPaths -isnot [Array] -or $Pin.testPaths.Count -ne 3 -or
+      $Pin.currentBase -cne $Pin.landedCommits[-1] -or
+      $Pin.previewBase -cin $Pin.landedCommits -or $Pin.landedCommits[0] -ceq $Pin.landedCommits[1] -or
+      $Pin.previewTree -ceq $Pin.combinedTree) { return $false }
+  foreach ($oid in (@($Pin.previewBase,$Pin.currentBase,$Pin.previewCommit,$Pin.previewTree,$Pin.combinedTree) + $Pin.landedCommits)) {
+    if ($oid -isnot [string] -or $oid -cnotmatch '\A[a-f0-9]{40}\z') { return $false }
+  }
+  $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($path in $Pin.testPaths) {
+    if (-not (Test-StandingComparePath $path) -or $path -cnotmatch '\.(?:test|spec)\.(?:mjs|ts)\z' -or
+        -not $paths.Add($path)) { return $false }
+  }
+  return $true
+}
+
+function Get-StandingPreviewContinuation($Circuit, $Proof, $Repair) {
+  $pin = $Circuit.previewContinuity
+  if (-not $Proof -or -not $Repair) { return }
+  $landed = Get-StandingRepairCompareEvidence $Proof.compare $pin.previewBase $pin.currentBase
+  if (-not $landed -or $landed.commits.Count -ne $pin.landedCommits.Count -or $landed.files.Count -ne $pin.testPaths.Count) { return }
+  $parent = $pin.previewBase
+  for ($i = 0; $i -lt $pin.landedCommits.Count; $i++) {
+    $commit = $Proof.compare.commits[$i]
+    if ($commit.sha -cne $pin.landedCommits[$i] -or $commit.parents -isnot [Array] -or $commit.parents.Count -ne 1 -or
+        $commit.parents[0] -is [Array] -or
+        $commit.parents[0].sha -isnot [string] -or $commit.parents[0].sha -cne $parent) { return }
+    $parent = $commit.sha
+  }
+  $run = $Proof.run
+  $job = $Proof.job
+  $commit = $Proof.commit
+  if ($run -is [Array] -or $job -is [Array] -or $commit -is [Array] -or $run.repository -is [Array] -or
+      -not (Test-WholeNumber $run.id 1) -or $run.id -ne $pin.previewRun -or
+      -not (Test-WholeNumber $run.run_attempt 1) -or $run.run_attempt -ne 1 -or
+      $run.pull_requests -isnot [Array] -or $run.pull_requests.Count -ne 1 -or
+      $run.pull_requests[0] -is [Array] -or $run.pull_requests[0].base -is [Array] -or $run.pull_requests[0].head -is [Array] -or
+      -not (Test-WholeNumber $run.pull_requests[0].number 1) -or $run.pull_requests[0].number -ne $Circuit.repairPr -or
+      -not (Test-WholeNumber $job.id 1) -or $job.id -ne $pin.previewJob -or
+      -not (Test-WholeNumber $job.run_id 1) -or $job.run_id -ne $pin.previewRun -or
+      -not (Test-WholeNumber $job.run_attempt 1) -or $job.run_attempt -ne 1 -or
+      $commit.tree -is [Array] -or $commit.parents -isnot [Array] -or $commit.parents.Count -ne 2 -or
+      $commit.parents[0] -is [Array] -or $commit.parents[1] -is [Array]) { return }
+  $fields = @(
+    @{ actual = $run.path; expected = '.github/workflows/platform-pr.yml' },
+    @{ actual = $run.repository.full_name; expected = $Repository },
+    @{ actual = $run.event; expected = 'pull_request' },
+    @{ actual = $run.status; expected = 'completed' }, @{ actual = $run.conclusion; expected = 'success' },
+    @{ actual = $run.head_sha; expected = $Circuit.repairHead },
+    @{ actual = $run.pull_requests[0].head.sha; expected = $Circuit.repairHead },
+    @{ actual = $run.pull_requests[0].base.sha; expected = $pin.previewBase },
+    @{ actual = $job.head_sha; expected = $Circuit.repairHead },
+    @{ actual = $job.name; expected = 'Deploy Preview and Smoke' },
+    @{ actual = $job.status; expected = 'completed' }, @{ actual = $job.conclusion; expected = 'success' },
+    @{ actual = $commit.sha; expected = $pin.previewCommit }, @{ actual = $commit.tree.sha; expected = $pin.previewTree },
+    @{ actual = $commit.parents[0].sha; expected = $pin.previewBase },
+    @{ actual = $commit.parents[1].sha; expected = $Circuit.repairHead },
+    @{ actual = $Proof.repairTree; expected = $pin.previewTree }
+  )
+  foreach ($field in $fields) {
+    if ($field.actual -isnot [string] -or $field.actual -cne $field.expected) { return }
+  }
+  if ($Proof.repairPaths -isnot [Array] -or $Proof.repairPaths.Count -ne $Repair.paths.Count -or
+      $Proof.baseDelta -isnot [string] -or $Proof.previewDelta -isnot [string] -or $Proof.baseDelta -cne $Proof.previewDelta) { return }
+  $repairPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($path in $Proof.repairPaths) {
+    if (-not (Test-StandingComparePath $path) -or -not $repairPaths.Add($path) -or $path -cnotin $Repair.paths) { return }
+  }
+  # Equal raw tree deltas bind both blob IDs and modes, not patch text or only names.
+  $raw = $Proof.baseDelta.Split([char]0)
+  if ($raw.Count -ne (2 * $pin.testPaths.Count + 1) -or $raw[-1] -cne '') { return }
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  for ($i = 0; $i -lt $raw.Count - 1; $i += 2) {
+    if ($raw[$i] -cnotmatch '\A:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M\z') { return }
+    $oldBlob = $Matches[1]
+    $newBlob = $Matches[2]
+    $path = $raw[$i + 1]
+    if ($oldBlob -ceq $newBlob -or $path -cnotin $pin.testPaths -or -not $seen.Add($path) -or
+        @($landed.files | Where-Object { $_.path -ceq $path -and $_.status -ceq 'modified' -and $_.blob -ceq $newBlob }).Count -ne 1) { return }
+    foreach ($repairPath in $Repair.paths) {
+      if ([string]::Equals($repairPath, $path, [StringComparison]::OrdinalIgnoreCase) -or
+          $repairPath.StartsWith("$path/", [StringComparison]::OrdinalIgnoreCase) -or
+          $path.StartsWith("$repairPath/", [StringComparison]::OrdinalIgnoreCase)) { return }
+    }
+  }
+  [ordered]@{ landed = $landed; treeDeltaSha256 = Get-Sha256 ([Text.Encoding]::UTF8.GetBytes($Proof.baseDelta)) }
+}
+
+function Read-StandingPreviewContinuation($Circuit, [string]$ObjectRoot) {
+  $pin = $Circuit.previewContinuity
+  $read = [ordered]@{}
+  foreach ($source in ([ordered]@{
+        compare = "compare/$($pin.previewBase)...$($pin.currentBase)"
+        run = "actions/runs/$($pin.previewRun)"
+        job = "actions/jobs/$($pin.previewJob)"
+        commit = "git/commits/$($pin.previewCommit)"
+      }).GetEnumerator()) {
+    $response = Invoke-GhRestJson @("repos/$Repository/$($source.Value)")
+    if (-not $response.complete) { return }
+    $read[$source.Key] = $response.value
+  }
+  $gitDir = Join-Path $ObjectRoot '.git'
+  $paths = Get-StandingRepairLocalPaths $ObjectRoot $pin.currentBase $Circuit.repairHead $pin.previewBase
+  if (-not $paths) { return }
+  $tree = Invoke-StandingRepairGitRead $gitDir @('rev-parse','--verify',"$($Circuit.repairHead)^{tree}")
+  $read.repairTree = if ($tree) { $tree.TrimEnd("`r", "`n") }
+  $read.repairPaths = $paths.paths
+  $diff = @('diff','--raw','--no-abbrev','-z','--no-ext-diff','--no-textconv','--no-renames','--no-relative','--ignore-submodules=none')
+  $read.baseDelta = Invoke-StandingRepairGitRead $gitDir ($diff + @($pin.previewBase,$pin.currentBase,'--'))
+  $read.previewDelta = Invoke-StandingRepairGitRead $gitDir ($diff + @($pin.previewTree,$pin.combinedTree,'--'))
+  $read
 }
 
 function Get-StandingRepairPeerEvidence($Open, [int]$Number) {
@@ -4089,6 +4235,12 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!){repository(owner:$ow
   if ($base -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
   $compare = Invoke-GhRestJson @("repos/$Repository/compare/$base...${Head}")
   if (-not $compare.complete) { return $null }
+  $continuity = if ($Circuit.previewContinuity) {
+    if ($base -cne $Circuit.previewContinuity.currentBase -or $Head -cne $Circuit.repairHead) { return $null }
+    $objectRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'main'
+    Read-StandingPreviewContinuation $Circuit $objectRoot
+  }
+  if ($Circuit.previewContinuity -and -not $continuity) { return $null }
   $originRun = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)")
   $originJob = Invoke-GhRestJson @("repos/$Repository/actions/jobs/$($Circuit.originJob)")
   if (-not $originRun.complete -or -not $originJob.complete) { return $null }
@@ -4107,7 +4259,7 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!){repository(owner:$ow
       (Get-CanonicalSha256 $after.payload.data.repository -PreserveShape)) { return $null }
   [ordered]@{
     complete = $true; pull = $repo.pullRequest; defaultBranch = $repo.defaultBranchRef
-    compare = $compare.value
+    compare = $compare.value; continuity = $continuity
     incident = $repo.incident; origin = @{ run = $originRun.value; job = $originJob.value }; open = $open; queue = $queue
     configuration = $configuration; history = $history
   }
@@ -4135,7 +4287,9 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $candidate = [ordered]@{ id = $pull.id; number = $Pr; headOid = $head; baseOid = $base }
   $matches = @($data.open.pullRequests | Where-Object { $_.number -eq $Pr })
   $target = if ($matches.Count -eq 1) { $matches[0] }
-  $compareEvidence = Get-StandingRepairCompareEvidence $data.compare $base $head
+  $previewPin = $circuit.previewContinuity
+  $compareEvidence = Get-StandingRepairCompareEvidence $data.compare $base $head -PreviewPin $previewPin
+  $previewEvidence = if ($previewPin) { Get-StandingPreviewContinuation $circuit $data.continuity $compareEvidence }
   $peerEvidence = Get-StandingRepairPeerEvidence $data.open $Pr
   $collisions = @(Get-StandingRepairCollisions $data.open $target $Pr $compareEvidence $peerEvidence)
   $native = $data.pull
@@ -4143,6 +4297,8 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $conjuncts = [ordered]@{
     exactReviewAndBase = $exact
     canonicalHistory = $canonicalInput
+    previewContinuity = -not $previewPin -or ($null -ne $previewEvidence -and
+      $data.pull.baseRefOid -is [string] -and $data.pull.baseRefOid -cin @($previewPin.previewBase, $previewPin.currentBase))
     nativeCandidate = $data.complete -eq $true -and
       (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','baseRefOid','isCrossRepository','mergeable','mergeQueueEntry','body')) -and
       $native.id -ceq $pull.id -and (Test-WholeNumber $native.number 1) -and $native.number -eq $Pr -and
@@ -4194,7 +4350,8 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     groupOid = if ($audit -and $admitted) { $group }
     projection = [ordered]@{
       circuit = $circuit; breaker = $Observation.breaker.openRows[0]; candidate = $candidate
-      open = $data.open.pullRequests; compareEvidence = $compareEvidence; peerEvidence = $peerEvidence; deploy = $Observation.deploy
+      open = $data.open.pullRequests; compareEvidence = $compareEvidence; peerEvidence = $peerEvidence
+      previewContinuity = $previewEvidence; deploy = $Observation.deploy
       required = $pull.requiredCheckReductions; closing = $pull.closingIssues
       receipt = $Review.latest.receiptIdentity
     }
