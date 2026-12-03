@@ -1411,12 +1411,12 @@ foreach ($functionName in @(
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
-    "Save-ConfirmedQueueSource",
+    "Save-ConfirmedQueueSource", "Test-ExactHistoryTail",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedStepWindow", "Get-RepairFailedJobInventory",
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
     "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference",
-    "Get-StandingRunbookOverlapPolicy", "Get-StandingComparePathEvidence", "Get-StandingRunbookOverlapEvidence", "Get-StandingRepairCollisions"
+    "Get-StandingRunbookOverlapPolicy", "Get-StandingComparePathEvidence", "Get-StandingRunbookRanges", "Get-StandingRunbookOverlapEvidence", "Get-StandingRepairCollisions"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1749,6 +1749,42 @@ function Test-FrontierCollectionBoundaries {
     }
   }
   Write-Output "PASS complete open PR frontier requires unique typed identities before file requests"
+  foreach ($mode in @('stable','changed head on second page','changed base on second page','changed closing roster')) {
+    $revisions = @($lead, $other | ForEach-Object {
+        $revision = Copy-TestValue $_
+        $revision.baseRefName = 'main'
+        $revision.baseRefOid = 'e' * 40
+        $revision
+      })
+    $reads = @{ roster = 0 }
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Query -cmatch 'pullRequests\(first:100') {
+        $reads.roster++
+        $rows = Copy-TestValue $revisions
+        if ($reads.roster -eq 2 -and $mode -ceq 'changed closing roster') { $rows[1].headRefOid = 'f' * 40 }
+        return @{ complete = $true; payload = @{ data = @{ repository = @{ pullRequests = New-SyntheticConnection $rows } } } }
+      }
+      Assert-True ($Query -cmatch 'headRefOid baseRefName baseRefOid files') 'standing file page requests revision identity'
+      $second = $Variables.cursor -ceq 'second'
+      $row = $revisions | Where-Object { $_.number -eq $Variables.pr }
+      $head = if ($second -and $mode -ceq 'changed head on second page') { 'f' * 40 } else { $row.headRefOid }
+      $base = if ($second -and $mode -ceq 'changed base on second page') { 'f' * 40 } else { $row.baseRefOid }
+      $files = @{ totalCount = 2; pageInfo = @{ hasNextPage = -not $second; endCursor = if (-not $second) { 'second' } }
+        nodes = @(@{ path = if ($second) { 'synthetic/final' } else { 'synthetic/first' } }) }
+      @{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = @{
+          id = $row.id; number = $row.number; state = 'OPEN'; headRefOid = $head; baseRefName = 'main'
+          baseRefOid = $base; files = $files
+        } } } } }
+    }.GetNewClosure()
+    $exact = Get-FrontierOpenPullRequests -ExactRevision
+    Assert-True ($exact.complete -eq ($mode -ceq 'stable')) "standing file frontier $mode"
+    if ($mode -ceq 'stable') {
+      Assert-True ($reads.roster -eq 2 -and $exact.pullRequests.Count -eq 2 -and
+        $exact.pullRequests[1].files.Count -eq 2 -and $exact.pullRequests[1].baseOid -ceq ('e' * 40)) 'typed pages are joined to the stable open roster'
+    }
+  }
+  Write-Output 'PASS standing revision-bound file pages reject head/base movement and changing roster'
 
   # Drive the real configuration builder through the synthetic collaborators
   # REST lifecycle so 1-element token preservation is proven at its consumer.
@@ -1793,14 +1829,29 @@ function Test-FrontierCollectionBoundaries {
   $open = [ordered]@{ complete = $true; pullRequests = @() }
   $repositoryCore.mergeQueue.checkResponseTimeout = 7200
   $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', '"check_response_timeout_minutes":120')
-  $current = Get-FrontierConfiguration $repositoryCore $open
+  $current = Get-FrontierConfiguration $repositoryCore $open -StandingRepair
   Assert-True ($current.complete -and $current.value.mergeQueue.checkResponseTimeout -eq 7200 -and
     ($current.value.applicableRulesets[0].rules | Where-Object type -eq 'merge_queue').checkResponseTimeoutMinutes -eq 120) `
     'the native collector did not preserve the independent timeout observations'
   foreach ($token in @('"120"', '119.5', '2147483648', 'null')) {
     $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', ('"check_response_timeout_minutes":' + $token))
-    $invalid = Get-FrontierConfiguration $repositoryCore $open
+    $invalid = Get-FrontierConfiguration $repositoryCore $open -StandingRepair
     Assert-True (-not $invalid.complete -and $null -eq $invalid.sha256) "collector coerced native timeout token $token"
+  }
+  $typedRuleset = $rulesetDetail.Replace('"check_response_timeout_minutes":60', '"check_response_timeout_minutes":120')
+  $protectionEndpoint = 'repos/chase-sets/chase-sets/branches/main/protection'
+  $collaboratorEndpoint = 'repos/chase-sets/chase-sets/collaborators?affiliation=all&per_page=100&page=1'
+  $typedCollaborators = $script:collectionRestResponses[$collaboratorEndpoint]
+  foreach ($case in @(
+      @{ path = $endpoint; content = $typedRuleset.Replace('"min_entries_to_merge_wait_minutes":0','"min_entries_to_merge_wait_minutes":null') },
+      @{ path = $protectionEndpoint; content = $protection.Replace('"allow_force_pushes":{"enabled":false}', '"allow_force_pushes":{}') },
+      @{ path = $collaboratorEndpoint; content = $typedCollaborators.Replace('"push":true','"push":null') }
+    )) {
+    $script:collectionRestResponses[$endpoint] = $typedRuleset
+    $script:collectionRestResponses[$protectionEndpoint] = $protection
+    $script:collectionRestResponses[$collaboratorEndpoint] = $typedCollaborators
+    $script:collectionRestResponses[$case.path] = $case.content
+    Assert-True (-not (Get-FrontierConfiguration $repositoryCore $open -StandingRepair).complete) "standing configuration refuses missing native input at $($case.path)"
   }
   Write-Output 'PASS native configuration preserves 7200 seconds / 120 minutes and refuses malformed ruleset timeouts'
 }
@@ -2650,15 +2701,32 @@ function Test-StandingRunbookOverlap {
     base = $base; number = 900114; id = 'PR_SYNTHETIC_PREVIEW'; head = $previewHead; path = $path
     repairCompare = (Get-StandingComparePathEvidence $repairCompare $path).sha256
     previewCompare = (Get-StandingComparePathEvidence $previewCompare $path).sha256
+    repairBefore = @{ commit = $base; mode = '100644'; blob = '1' * 40 }
+    repairAfter = @{ commit = $repairHead; mode = '100644'; blob = 'd' * 40 }
+    previewBefore = @{ commit = 'e' * 40; mode = '100644'; blob = '1' * 40 }
+    previewAfter = @{ commit = $previewHead; mode = '100644'; blob = 'd' * 40 }
   }
   Assert-True ($policy.repairCompare -cmatch '^[a-f0-9]{64}$' -and $policy.previewCompare -cmatch '^[a-f0-9]{64}$') 'fixtures have complete comparable path evidence'
   $repair = @{ number = 6254; files = @($path,'scripts/preview.ps1') }
   $data = @{
     compare = $repairCompare; overlapCompare = $previewCompare
+    pull = @{ headRefOid = $repairHead }
     overlapPull = @{ id = $policy.id; number = $policy.number; state = 'OPEN'; isDraft = $true; headRefOid = $previewHead
       baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE' }
     open = @{ pullRequests = @($repair, @{ number = $policy.number; id = $policy.id; headOid = $previewHead
           isDraft = $true; autoMerge = $false; files = @($path,'scripts/preview.ps1') }) }
+  }
+  foreach ($case in @('different base blob','tree mode','overlapping ranges','truncated patch')) {
+    $pins = Copy-TestValue $policy
+    $witness = Copy-TestValue $data
+    switch ($case) {
+      'different base blob' { $pins.previewBefore.blob = 'f' * 40 }
+      'tree mode' { $pins.previewAfter.mode = '100755' }
+      'overlapping ranges' { $witness.overlapCompare.files[0].patch = "@@ -50 +50 @@`n-old`n+preview" }
+      'truncated patch' { $witness.overlapCompare.files[0].patch = "@@ -10 +10 @@`n-old" }
+    }
+    $pins.previewCompare = (Get-StandingComparePathEvidence $witness.overlapCompare $path).sha256
+    Assert-True ($null -eq (Get-StandingRunbookOverlapEvidence $pins $witness $base)) "matching compare digest cannot qualify $case"
   }
   $proof = Get-StandingRunbookOverlapEvidence $policy $data $base
   Assert-True ($null -ne $proof -and @(Get-StandingRepairCollisions $data.open $repair $repair.number $policy $proof).Count -eq 0) 'exact compared peer qualifies despite stale cached path'
@@ -2760,6 +2828,9 @@ function Test-StandingRepairApply {
     observations = @($observation, (Copy-TestValue $observation), $audit)
     standingAuthorityJson = $record | ConvertTo-Json -Depth 8 -Compress
     standingReservation = @{ reserved = $true }
+    standingQueueSource = @{ pr = $entry.pullRequest.number; prNodeId = $entry.pullRequest.id
+      sourceOid = $headA; queueEntryId = $entry.id; baseOid = $repairBase
+      groupOid = $repairHead; enqueuedAt = ([datetimeoffset]::UtcNow.AddMinutes(-1)).ToString('o') }
     mutation = @{ enqueue = @{ complete = $true; entry = $entry }; dequeue = @{ complete = $true; entryId = $entry.id } }
   }
   $collision = Copy-TestValue $positive
@@ -2812,11 +2883,24 @@ function Test-StandingRepairApply {
   $auditCollision.observations[2].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs')
   $auditWrongEntry = Copy-TestValue $auditCollision
   $auditWrongEntry.observations[2].pr.mergeQueueEntryId = 'MQE_OTHER'
+  $groupMoved = Copy-TestValue $positive
+  $groupMoved.standingImmediateQueue = Copy-TestValue $audit.standingRepair.queue
+  $groupMoved.standingImmediateQueue.entries[0].transient.headOid = 'f' * 40
+  $noMaterializedGroup = Copy-TestValue $positive
+  $noMaterializedGroup.observations[2].standingRepair.queue.entries[0].transient.headOid = $null
+  $missingAcknowledgement = Copy-TestValue $positive
+  $missingAcknowledgement.standingQueueSource = $null
+  $wrongAcknowledgement = Copy-TestValue $positive
+  $wrongAcknowledgement.standingQueueSource.groupOid = 'f' * 40
+  $auditReadFailed = Copy-TestValue $positive
+  $auditReadFailed.standingAuditThrows = $true
   $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
     wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
     wrongRef = $wrongRef; closingRef = $closingRef; duplicateRef = $duplicateRef
     wrongAttempt = $wrongAttempt; lateOrigin = $lateOrigin; malformedOrigin = $malformedOrigin; wrongHead = $wrongHead
-    replay = $replay; unknownEntry = $unknownEntry; auditCollision = $auditCollision; auditWrongEntry = $auditWrongEntry }
+    replay = $replay; unknownEntry = $unknownEntry; auditCollision = $auditCollision; auditWrongEntry = $auditWrongEntry
+    groupMoved = $groupMoved; noMaterializedGroup = $noMaterializedGroup
+    missingAcknowledgement = $missingAcknowledgement; wrongAcknowledgement = $wrongAcknowledgement; auditReadFailed = $auditReadFailed }
   $cases = @(
     @{ name = 'positive'; action = 'Apply'; reason = 'ENQUEUE_CONFIRMED'; mutations = 1; audit = 'confirmed' },
     @{ name = 'positive'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
@@ -2838,8 +2922,13 @@ function Test-StandingRepairApply {
     @{ name = 'queueOccupied'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'queue' },
     @{ name = 'replay'; action = 'Apply'; reason = 'REPAIR_RESERVATION_ALREADY_CONSUMED'; mutations = 0 },
     @{ name = 'unknownEntry'; action = 'Apply'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; mutations = 1; audit = 'unknown' },
-    @{ name = 'auditCollision'; action = 'Apply'; reason = 'ADMISSION_COMPROMISE_RECOVERED'; mutations = 2; audit = 'compromised' },
-    @{ name = 'auditWrongEntry'; action = 'Apply'; reason = 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+    @{ name = 'auditCollision'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'auditWrongEntry'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'groupMoved'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'noMaterializedGroup'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'missingAcknowledgement'; action = 'Apply'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'wrongAcknowledgement'; action = 'Apply'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'auditReadFailed'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1 }
   )
   foreach ($configurationCase in @(
       @{ name = 'queueTimeoutMismatch'; edit = { param($v) $v.mergeQueue.checkResponseTimeout = 3600 } },
@@ -2867,6 +2956,11 @@ function Test-StandingRepairApply {
     Assert-True (-not $case.denied -or $result.admission.conjuncts[$case.denied] -eq $false) "standing negative $($case.name) refused at its own gate"
     Assert-True (-not $case.bound -or $result.admission.priorQueueSourceProved -eq $true) 'exact prior source is shown without permitting enqueue'
     Assert-True (-not $case.audit -or $result.admission.audit.decision -ceq $case.audit) "standing audit $($case.name)"
+    if ($case.mutations -eq 1 -and $case.reason -cne 'ENQUEUE_CONFIRMED') {
+      Assert-True ($result.status -ceq 'unknown' -and $result.dequeueAttempts -eq 0 -and
+        $result.admission.reservationSpent -eq $true -and $result.admission.queueDisposition -ceq 'UNKNOWN' -and
+        $result.admission.nonPass -ceq 'PARK') "post-submit $($case.name) parks, never compensates or reports success"
+    }
     Assert-True ((Get-FileHash -LiteralPath $path).Hash -ceq $before) 'fixture cannot write attempt to the ledger'
   }
   Write-Output "PASS standing circuit repair Apply/Report controls: $($cases.Count)"
@@ -2909,29 +3003,44 @@ function Test-StandingRepairApply {
     $conflicting.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $conflicting.mutationCount -eq 0 -and
     (Get-FileHash -LiteralPath $path).Hash -ceq $before) 'report and conflicting Apply must not reach the real reservation'
 
-  $unknownRuntime = Join-Path $testRoot 'standing-unknown-runtime'
-  [void][IO.Directory]::CreateDirectory($unknownRuntime)
-  foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1','dispatch-log.jsonl',(Split-Path -Leaf $standingRepairLogLockPath))) {
-    Copy-Item -LiteralPath (Join-Path $runtime $name) -Destination $unknownRuntime
-  }
   $durableCases = @(
-    @{ runtime = $runtime; scenario = 'positive'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
-    @{ runtime = $unknownRuntime; scenario = 'unknownEntry'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; audit = 'unknown' }
+    @{ name = 'confirmed'; scenario = 'positive'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
+    @{ name = 'unconfirmed'; scenario = 'unknownEntry'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; audit = 'unknown' },
+    @{ name = 'unavailable binding'; scenario = 'missingAcknowledgement'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed' },
+    @{ name = 'row budget'; scenario = 'positive'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed'; rows = 3 },
+    @{ name = 'byte budget'; scenario = 'positive'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed'; bytes = $true }
   )
+  $baseBytes = (Get-Item -LiteralPath $path).Length
   foreach ($case in $durableCases) {
-    $preflight = Join-Path $case.runtime 'landing-preflight.ps1'
-    $ledger = Join-Path $case.runtime 'dispatch-log.jsonl'
-    $first = & $preflight @invoke -AuthorityScenario $case.scenario -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    $caseRoot = Join-Path $testRoot ('standing-' + $case.name.Replace(' ', '-'))
+    [void][IO.Directory]::CreateDirectory($caseRoot)
+    foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1','dispatch-log.jsonl',(Split-Path -Leaf $standingRepairLogLockPath))) {
+      Copy-Item -LiteralPath (Join-Path $runtime $name) -Destination $caseRoot
+    }
+    $preflight = Join-Path $caseRoot 'landing-preflight.ps1'
+    $ledger = Join-Path $caseRoot 'dispatch-log.jsonl'
+    $caps = @{}
+    if ($case.rows) { $caps.MaxHistoryRows = $case.rows }
+    if ($case.bytes) { $caps.MaxHistoryBytes = $baseBytes + $reservationBytes + 8 }
+    $first = & $preflight @invoke @caps -AuthorityScenario $case.scenario -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
     $retained = Read-ExactHeadReviewHistory -Path $ledger
+    $confirmed = $case.reason -ceq 'ENQUEUE_CONFIRMED'
     Assert-True ($first.reason -ceq $case.reason -and $first.mutationCount -eq 1 -and
       $first.dequeueAttempts -eq 0 -and $first.admission.reservation.fixture -ne $true -and
       $first.admission.audit.decision -ceq $case.audit -and
-      $retained.complete -and $retained.rows.Count -eq 3 -and $retained.rows[-1].value.kind -ceq 'repair-attempt-consumed' -and
+      $retained.complete -and $retained.rows.Count -eq $(if ($confirmed) { 4 } else { 3 }) -and
+      $retained.rows[2].value.kind -ceq 'repair-attempt-consumed' -and
       $retained.rows[0].value.kind -ceq 'breaker-open' -and $retained.rows[1].value.kind -ceq 'review-complete' -and
-      $retained.rows[-1].value.head -ceq $headA -and $retained.rows[-1].value.prNodeId -ceq $observation.pr.id -and
-      $retained.rows[-1].value.breakerRowSha256 -ceq $retained.rows[0].rawSha256) "real reservation $($case.scenario) must be durable before the one enqueue: $($first.reason)"
-    if ($case.audit -ceq 'unknown') {
-      Assert-True ($first.status -ceq 'unknown' -and $first.admission.nonPass -ceq 'PARK') 'unconfirmed submission must park'
+      $retained.rows[2].value.head -ceq $headA -and $retained.rows[2].value.prNodeId -ceq $observation.pr.id -and
+      $retained.rows[2].value.breakerRowSha256 -ceq $retained.rows[0].rawSha256) "real reservation $($case.name) must be durable before the one enqueue: $($first.reason)"
+    if ($confirmed) {
+      $reservationBytes = $retained.rows[2].byteLength + [Environment]::NewLine.Length
+      $bound = Get-RepairQueueLedgerBindings $retained $entry.pullRequest.number $entry.pullRequest.id $headA
+      Assert-True ($first.status -ceq 'enqueued' -and $first.queueSourceEvidence -ceq 'RECORDED' -and
+        $bound.complete -and $bound.bindings.Count -eq 1 -and $bound.bindings[0].groupOid -ceq $repairHead -and
+        $bound.bindings[0].queueEntryId -ceq $entry.id) 'confirmed outcome has a canonically readable materialized-group acknowledgement'
+    } else {
+      Assert-True ($first.status -ceq 'unknown' -and $first.admission.nonPass -ceq 'PARK' -and $first.admission.reservationSpent) 'unconfirmed submission must park and remain spent'
     }
     $after = (Get-FileHash -LiteralPath $ledger).Hash
     $again = & $preflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String

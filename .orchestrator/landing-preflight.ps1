@@ -1814,14 +1814,29 @@ function Get-FrontierClosure([int]$Root) {
   [ordered]@{ complete = $true; rows = @($rows | Sort-Object parent, number) }
 }
 
-function Get-FrontierPullRequestFiles([int]$Number) {
+function Get-FrontierPullRequestFiles([int]$Number, $ExpectedRevision) {
   $query = @'
 query($owner:String!,$name:String!,$pr:Int!,$cursor:String){
   repository(owner:$owner,name:$name){pullRequest(number:$pr){files(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{path}}}}
 }
 '@
+  if ($null -ne $ExpectedRevision) {
+    $query = $query.Replace('{files(first:', '{id number state headRefOid baseRefName baseRefOid files(first:')
+  }
   $owner, $name = $Repository.Split("/")
-  $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name; pr = $Number } { param($p) $p.data.repository.pullRequest.files }
+  $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name; pr = $Number } {
+    param($p)
+    $pull = $p.data.repository.pullRequest
+    if ($null -ne $ExpectedRevision -and
+        (-not (Test-ExactKeys $pull @('id','number','state','headRefOid','baseRefName','baseRefOid','files')) -or
+         -not (Test-WholeNumber $pull.number 1) -or $pull.number -ne $Number -or
+         $pull.state -isnot [string] -or $pull.state -cne 'OPEN' -or
+         $pull.id -isnot [string] -or $pull.id -cne $ExpectedRevision.id -or
+         $pull.headRefOid -isnot [string] -or $pull.headRefOid -cne $ExpectedRevision.headRefOid -or
+         $pull.baseRefName -isnot [string] -or $pull.baseRefName -cne $ExpectedRevision.baseRefName -or
+         $pull.baseRefOid -isnot [string] -or $pull.baseRefOid -cne $ExpectedRevision.baseRefOid)) { return }
+    $pull.files
+  }
   if (-not $connection.complete) { return $null }
   $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($node in @($connection.nodes)) {
@@ -1837,7 +1852,7 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){
   Write-Output -NoEnumerate $result
 }
 
-function Get-FrontierOpenPullRequests {
+function Get-FrontierOpenPullRequests([switch]$ExactRevision) {
   $query = @'
 query($owner:String!,$name:String!,$cursor:String){
   repository(owner:$owner,name:$name){pullRequests(first:100,after:$cursor,states:OPEN,orderBy:{field:CREATED_AT,direction:ASC}){
@@ -1845,17 +1860,26 @@ query($owner:String!,$name:String!,$cursor:String){
   }}
 }
 '@
+  $keys = @('id','number','state','isDraft','headRefOid','autoMergeRequest')
+  if ($ExactRevision) {
+    $query = $query.Replace('headRefOid autoMergeRequest', 'headRefOid baseRefName baseRefOid autoMergeRequest')
+    $keys += 'baseRefName','baseRefOid'
+  }
   $owner, $name = $Repository.Split("/")
-  $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name } { param($p) $p.data.repository.pullRequests }
+  $variables = @{ owner = $owner; name = $name }
+  $selector = { param($p) $p.data.repository.pullRequests }
+  $connection = Get-PagedGraphConnection $query $variables $selector
   if (-not $connection.complete) { return [ordered]@{ complete = $false; pullRequests = @() } }
   $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $numbers = [Collections.Generic.HashSet[int]]::new()
   foreach ($pull in $connection.nodes) {
-    if (-not (Test-ExactKeys $pull @("id", "number", "state", "isDraft", "headRefOid", "autoMergeRequest")) -or
+    if (-not (Test-ExactKeys $pull $keys) -or
         $pull.id -isnot [string] -or $pull.id -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
         -not (Test-WholeNumber $pull.number 1) -or [long]$pull.number -gt [int]::MaxValue -or
         $pull.state -isnot [string] -or $pull.state -cne 'OPEN' -or $pull.isDraft -isnot [bool] -or
         $pull.headRefOid -isnot [string] -or $pull.headRefOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        ($ExactRevision -and ($pull.baseRefName -isnot [string] -or [string]::IsNullOrWhiteSpace($pull.baseRefName) -or
+          $pull.baseRefOid -isnot [string] -or $pull.baseRefOid -cnotmatch '\A[a-f0-9]{40}\z')) -or
         ($null -ne $pull.autoMergeRequest -and
           (-not (Test-ExactKeys $pull.autoMergeRequest @('enabledAt')) -or
            -not (Test-RequiredCheckInstant $pull.autoMergeRequest.enabledAt))) -or
@@ -1865,18 +1889,29 @@ query($owner:String!,$name:String!,$cursor:String){
   }
   $rows = [Collections.Generic.List[object]]::new()
   foreach ($pull in @($connection.nodes)) {
-    $files = Get-FrontierPullRequestFiles ([int]$pull.number)
+    $files = Get-FrontierPullRequestFiles ([int]$pull.number) $(if ($ExactRevision) { $pull })
     if ($null -eq $files) {
       return [ordered]@{ complete = $false; pullRequests = @() }
     }
-    $rows.Add([ordered]@{
+    $row = [ordered]@{
         id = [string]$pull.id
         number = [int]$pull.number
         isDraft = [bool]$pull.isDraft
         headOid = [string]$pull.headRefOid
         autoMerge = $null -ne $pull.autoMergeRequest
         files = $files
-      })
+      }
+    if ($ExactRevision) {
+      $row.baseRefName = $pull.baseRefName
+      $row.baseOid = $pull.baseRefOid
+    }
+    $rows.Add($row)
+  }
+  if ($ExactRevision) {
+    $after = Get-PagedGraphConnection $query $variables $selector
+    if (-not $after.complete -or (Get-CanonicalSha256 $connection.nodes) -cne (Get-CanonicalSha256 $after.nodes)) {
+      return [ordered]@{ complete = $false; pullRequests = @() }
+    }
   }
   [ordered]@{ complete = $true; pullRequests = @($rows | Sort-Object number) }
 }
@@ -1941,15 +1976,33 @@ fragment BindingEntry on MergeQueueEntry{
   $second
 }
 
-function Save-ConfirmedQueueSource($Pull, $MutationResult) {
-  if ($fixtureScenario -or $Action -cne 'Apply' -or $MutationDisabled -or $ControllerCandidate -or
-      $GhCommand -cne 'gh' -or $Repository -cne 'chase-sets/chase-sets' -or
+function Test-ExactHistoryTail($Stream, $Row) {
+  $tail = [byte[]]::new([int][Math]::Min($Row.byteLength + 2, $Stream.Length))
+  [void]$Stream.Seek(-$tail.Length, [IO.SeekOrigin]::End)
+  $Stream.ReadExactly($tail)
+  $text = [Text.UTF8Encoding]::new($false).GetString($tail)
+  $text.EndsWith($Row.raw + "`n", [StringComparison]::Ordinal) -or
+    $text.EndsWith($Row.raw + "`r`n", [StringComparison]::Ordinal)
+}
+
+function Save-ConfirmedQueueSource($Pull, $MutationResult, [string]$StandingGroup = '', $Reservation) {
+  if ($Action -cne 'Apply' -or $MutationDisabled -or $ControllerCandidate -or
+      (-not $fixtureScenario -and $GhCommand -cne 'gh') -or $Repository -cne 'chase-sets/chase-sets' -or
       $MutationResult.complete -isnot [bool] -or -not $MutationResult.complete) { return 'NOT_APPLICABLE' }
   try {
     $path = [IO.Path]::GetFullPath($standingRepairLedgerPath)
     if ([IO.Path]::GetFullPath($HistoryPath) -cne $path) { return 'NOT_APPLICABLE' }
     # Provider reads must finish before acquiring the writer lock.
-    $binding = Get-RepairQueueSourceBinding $Pr $Pull.id $Pull.head $MutationResult.entryId $Pull.baseHead
+    $binding = if ($fixtureScenario) { $fixtureScenario.standingQueueSource }
+    else { Get-RepairQueueSourceBinding $Pr $Pull.id $Pull.head $MutationResult.entryId $Pull.baseHead }
+    if ($StandingGroup -and
+        (-not (Test-RepairQueueBindingShape $binding) -or $binding.groupOid -cne $StandingGroup -or
+         $binding.pr -ne $Pr -or $binding.prNodeId -cne $Pull.id -or $binding.sourceOid -cne $Pull.head -or
+         $binding.queueEntryId -cne $MutationResult.entryId -or $binding.baseOid -cne $Pull.baseHead)) { return 'UNAVAILABLE' }
+    if ($fixtureScenario -and ($null -eq $Reservation -or $Reservation.fixture -eq $true)) {
+      if ($StandingGroup) { return 'RECORDED' }
+      return 'NOT_APPLICABLE'
+    }
     if ($null -eq $binding) { return 'UNAVAILABLE' }
     $record = [ordered]@{
       ts = [DateTimeOffset]::UtcNow.ToString('o'); kind = 'queue-source-observed'
@@ -1958,6 +2011,20 @@ function Save-ConfirmedQueueSource($Pull, $MutationResult) {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Compress -Depth 5) + "`n")
     Import-Module $standingRepairLogLockPath -ErrorAction Stop
     Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $path) -Body {
+      if ($StandingGroup) {
+        $before = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes
+        $retained = Get-RepairQueueLedgerBindings $before $Pr $Pull.id $Pull.head
+        $spent = @($before.rows | Where-Object { $_.value.kind -ceq 'repair-attempt-consumed' -and
+            $_.value.circuitKey -ceq $Reservation.record.circuitKey })
+        if (-not $retained.complete -or $before.rows.Count -lt 1 -or
+            $Reservation.reserved -ne $true -or $spent.Count -ne 1 -or
+            (Get-CanonicalSha256 $spent[0].value) -cne (Get-CanonicalSha256 $Reservation.record) -or
+            $before.rows[-1].line -ge $MaxHistoryRows -or $bytes.Length -gt ($MaxHistoryBytes - $before.audit.bytes) -or
+            @($before.rows | Where-Object { $_.value.kind -ceq 'queue-source-observed' -and
+              ($_.value.binding.queueEntryId -ceq $binding.queueEntryId -or $_.value.binding.groupOid -ceq $StandingGroup) }).Count) {
+          return 'UNAVAILABLE'
+        }
+      }
       # Never create a replacement ledger, join an unterminated row, or
       # release exclusivity between checking the boundary and writing.
       $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
@@ -1965,14 +2032,27 @@ function Save-ConfirmedQueueSource($Pull, $MutationResult) {
         $length = $stream.Length
         if ($length -le 0 -or $stream.Seek(-1, [IO.SeekOrigin]::End) -ne ($length - 1) -or
             $stream.ReadByte() -ne 10) { return 'UNAVAILABLE' }
+        if ($StandingGroup -and ($length -ne $before.audit.bytes -or
+            -not (Test-ExactHistoryTail $stream $before.rows[-1]))) { return 'UNAVAILABLE' }
+        $stream.Position = $length
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush($true)
         $stream.Position = $length
         $actual = [byte[]]::new($bytes.Length)
         $stream.ReadExactly($actual)
         if ([Convert]::ToHexString($actual) -cne [Convert]::ToHexString($bytes)) { return 'UNAVAILABLE' }
-        return 'RECORDED'
       } finally { $stream.Dispose() }
+      if ($StandingGroup) {
+        $after = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes
+        $bound = Get-RepairQueueLedgerBindings $after $Pr $Pull.id $Pull.head
+        if (-not $bound.complete -or $after.rows[-1].line -ne ($before.rows[-1].line + 1) -or
+            $after.rows[-1].value.kind -cne 'queue-source-observed' -or
+            (Get-CanonicalSha256 $after.rows[-1].value.binding) -cne (Get-CanonicalSha256 $binding) -or
+            @($bound.bindings | Where-Object { (Get-CanonicalSha256 $_) -ceq (Get-CanonicalSha256 $binding) }).Count -ne 1) {
+          return 'UNAVAILABLE'
+        }
+      }
+      return 'RECORDED'
     }
   } catch {
     # A confirmed enqueue is not retriable. Do not retry even the write,
@@ -2400,7 +2480,21 @@ function Get-RetryProviderAuthority {
   }
 }
 
-function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
+function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests, [switch]$StandingRepair) {
+  $unknown = [ordered]@{ complete = $false; value = $null; sha256 = $null }
+  if ($StandingRepair) {
+    foreach ($key in @('autoMergeAllowed','mergeCommitAllowed','rebaseMergeAllowed','squashMergeAllowed')) {
+      if ((Get-ObjectValue $RepositoryCore $key) -isnot [bool]) { return $unknown }
+    }
+    if ($RepositoryCore.viewerPermission -isnot [string] -or
+        $RepositoryCore.viewerPermission -cnotin @('ADMIN','MAINTAIN','WRITE','TRIAGE','READ') -or
+        $RepositoryCore.mergeQueue.mergeMethod -isnot [string] -or $RepositoryCore.mergeQueue.mergingStrategy -isnot [string] -or
+        $OpenPullRequests.complete -isnot [bool] -or -not $OpenPullRequests.complete) { return $unknown }
+    foreach ($key in @('maximumEntriesToBuild','maximumEntriesToMerge','minimumEntriesToMerge','minimumEntriesToMergeWaitTime','checkResponseTimeout')) {
+      $value = Get-ObjectValue $RepositoryCore.mergeQueue $key
+      if (-not (Test-WholeNumber $value 0) -or $value -gt [int]::MaxValue) { return $unknown }
+    }
+  }
   $owner, $name = $Repository.Split("/")
   $rulesetList = Get-RestCollection "repos/$owner/$name/rulesets"
   $collaboratorList = Get-RestCollection "repos/$owner/$name/collaborators?affiliation=all"
@@ -2410,9 +2504,18 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
   }
   $rulesets = [Collections.Generic.List[object]]::new()
   foreach ($summary in @($rulesetList.values | Sort-Object id)) {
+    if ($StandingRepair -and -not (Test-WholeNumber $summary.id 1)) { return $unknown }
     $detailResult = Invoke-GhRestJson @("repos/$owner/$name/rulesets/$([long]$summary.id)")
     if (-not $detailResult.complete) { return [ordered]@{ complete = $false; value = $null; sha256 = $null } }
     $detail = $detailResult.value
+    if ($StandingRepair) {
+      if (-not (Test-WholeNumber $detail.id 1) -or $detail.id -ne $summary.id -or
+          $detail.target -isnot [string] -or $detail.target -cnotin @('branch','tag','push')) { return $unknown }
+      if ($detail.target -ceq 'branch' -and
+          ($detail.conditions.ref_name.include -isnot [Array] -or $detail.conditions.ref_name.exclude -isnot [Array] -or
+           @(($detail.conditions.ref_name.include + $detail.conditions.ref_name.exclude) |
+             Where-Object { $_ -isnot [string] }).Count)) { return $unknown }
+    }
     if ([string]$detail.target -cne "branch" -or $null -eq $detail.conditions -or $null -eq $detail.conditions.ref_name) { continue }
     $include = [string[]]@($detail.conditions.ref_name.include | ForEach-Object { [string]$_ })
     $exclude = [string[]]@($detail.conditions.ref_name.exclude | ForEach-Object { [string]$_ })
@@ -2421,11 +2524,14 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
     $applies = @($include | Where-Object { $_ -in @("refs/heads/main", "~DEFAULT_BRANCH") }).Count -gt 0 -and
       @($exclude | Where-Object { $_ -in @("refs/heads/main", "~DEFAULT_BRANCH") }).Count -eq 0
     if (-not $applies) { continue }
+    if ($StandingRepair -and ($detail.enforcement -isnot [string] -or $detail.name -isnot [string] -or
+        $detail.bypass_actors -isnot [Array] -or $detail.rules -isnot [Array])) { return $unknown }
     if ([string]$detail.enforcement -cne "active" -or @($detail.bypass_actors).Count -ne 0) {
       return [ordered]@{ complete = $false; value = $null; sha256 = $null }
     }
     $rules = [Collections.Generic.List[object]]::new()
     foreach ($rule in @($detail.rules | Sort-Object type)) {
+      if ($StandingRepair -and $rule.type -isnot [string]) { return $unknown }
       switch ([string]$rule.type) {
         "required_linear_history" {
           if (-not (Test-ExactKeys $rule @("type"))) { return [ordered]@{ complete = $false; value = $null; sha256 = $null } }
@@ -2437,6 +2543,10 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
         }
         "required_status_checks" {
           $p = $rule.parameters
+          if ($StandingRepair -and ($p.strict_required_status_checks_policy -isnot [bool] -or
+              $p.do_not_enforce_on_create -isnot [bool] -or $p.required_status_checks -isnot [Array] -or
+              @($p.required_status_checks | Where-Object { $_.context -isnot [string] -or
+                -not (Test-WholeNumber $_.integration_id 1) }).Count)) { return $unknown }
           if (-not (Test-ExactKeys $rule @("type", "parameters")) -or
               -not (Test-ExactKeys $p @("strict_required_status_checks_policy", "do_not_enforce_on_create", "required_status_checks")) -or
               $p.strict_required_status_checks_policy -ne $true -or $p.do_not_enforce_on_create -ne $false) {
@@ -2453,6 +2563,13 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
         }
         "merge_queue" {
           $p = $rule.parameters
+          if ($StandingRepair) {
+            if ($p.merge_method -isnot [string] -or $p.grouping_strategy -isnot [string]) { return $unknown }
+            foreach ($key in @('max_entries_to_build','max_entries_to_merge','min_entries_to_merge','min_entries_to_merge_wait_minutes')) {
+              $value = Get-ObjectValue $p $key
+              if (-not (Test-WholeNumber $value 0) -or $value -gt [int]::MaxValue) { return $unknown }
+            }
+          }
           if (-not (Test-ExactKeys $rule @("type", "parameters")) -or
               -not (Test-ExactKeys $p @("merge_method", "max_entries_to_build", "min_entries_to_merge", "max_entries_to_merge", "min_entries_to_merge_wait_minutes", "grouping_strategy", "check_response_timeout_minutes")) -or
               -not (Test-WholeNumber $p.check_response_timeout_minutes 1) -or $p.check_response_timeout_minutes -gt [int]::MaxValue) {
@@ -2475,6 +2592,23 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
       })
   }
   $p = $protectionResult.value
+  if ($StandingRepair) {
+    foreach ($key in @('enforce_admins','required_signatures','required_linear_history','required_conversation_resolution',
+        'allow_force_pushes','allow_deletions','block_creations','lock_branch','allow_fork_syncing')) {
+      if ((Get-ObjectValue $p $key).enabled -isnot [bool]) { return $unknown }
+    }
+    $status = $p.required_status_checks
+    if ($status.strict -isnot [bool] -or $status.contexts -isnot [Array] -or $status.checks -isnot [Array] -or
+        @($status.contexts | Where-Object { $_ -isnot [string] }).Count -or
+        @($status.checks | Where-Object { $_.context -isnot [string] -or -not (Test-WholeNumber $_.app_id 1) }).Count) { return $unknown }
+    foreach ($collaborator in $collaboratorList.values) {
+      if ($collaborator.login -isnot [string] -or $collaborator.node_id -isnot [string] -or $collaborator.role_name -isnot [string] -or
+          -not (Test-WholeNumber $collaborator.id 1)) { return $unknown }
+      foreach ($key in @('admin','maintain','push','triage','pull')) {
+        if ((Get-ObjectValue $collaborator.permissions $key) -isnot [bool]) { return $unknown }
+      }
+    }
+  }
   $protection = [ordered]@{
     enforceAdmins = [bool]$p.enforce_admins.enabled
     requiredStatusChecks = [ordered]@{
@@ -3461,6 +3595,7 @@ function Get-AuthorityObservation {
 
 function Get-ImmediateQueueObservation {
   if ($fixtureScenario) {
+    if (Test-ObjectProperty $fixtureScenario 'standingImmediateQueue') { return $fixtureScenario.standingImmediateQueue }
     $observations = @($fixtureScenario.observations)
     if ($observationIndex -ge $observations.Count) {
       return [ordered]@{ complete = $false; totalCount = $null; entries = @() }
@@ -3697,8 +3832,7 @@ function Get-StandingRunbookOverlapPolicy($Circuit) {
   if ($Circuit.key -cne '8316/12233' -or $Circuit.repairPr -ne 12259 -or
       $Circuit.repairPrNodeId -cne 'PR_kwDORKgVcc8AAAABTifmlg' -or
       $Circuit.repairHead -cne '387ecc0642ae2ddd35ca14a3ab3f91da28dd56c9') { return }
-  # Exact immutable compares, reviewed as ordinary 100644 changes with
-  # disjoint hunks on the same runbook base blob. Never generalize by suffix.
+  # Exact immutable compare digests and Git tree leaves for this one path.
   @{
     base = 'daa3d7332f7f21feea05fcc532c8bbba06010e8f'
     number = 12262; id = 'PR_kwDORKgVcc8AAAABTngl-Q'
@@ -3706,7 +3840,43 @@ function Get-StandingRunbookOverlapPolicy($Circuit) {
     path = 'docs/runbooks/doks-platform-operations.md'
     repairCompare = 'c05ead25bfac760b0b49160eb4983e63ac49f7a175b18acfc6b284ecbf31874b'
     previewCompare = 'c50ceae48b17873d6627e011c7f149fa0a1ed8f6eeb19d2739df6f7707f8997f'
+    repairBefore = @{ commit = 'daa3d7332f7f21feea05fcc532c8bbba06010e8f'; mode = '100644'; blob = 'cb33df2d57e22d8fa04f4320151d63085c16e261' }
+    repairAfter = @{ commit = $Circuit.repairHead; mode = '100644'; blob = '8aebbecbb644e7e5d43ff2d9a3f1f6091d25e22b' }
+    previewBefore = @{ commit = 'eb6eded271977ec4fc54e1ac05b562cf5f32dfd6'; mode = '100644'; blob = 'cb33df2d57e22d8fa04f4320151d63085c16e261' }
+    previewAfter = @{ commit = '0f7b684189b0baa5a5715acc943c3b0ea3dd581a'; mode = '100644'; blob = '070ee8192dbe2bfc9436f3b339a67f173ed56063' }
   }
+}
+
+function Get-StandingRunbookRanges($Compare, [string]$Path, $Before, $After) {
+  $files = @($Compare.files | Where-Object { $_.filename -ceq $Path })
+  if ($files.Count -ne 1) { return }
+  $file = $files[0]
+  if ($Before.mode -cne '100644' -or $After.mode -cne '100644' -or
+      $Before.blob -cnotmatch '\A[a-f0-9]{40}\z' -or $After.blob -cnotmatch '\A[a-f0-9]{40}\z' -or
+      $Before.commit -cne $Compare.merge_base_commit.sha -or $After.commit -cne $Compare.commits[-1].sha -or
+      $file.sha -cne $After.blob -or -not (Test-WholeNumber $file.additions 0) -or
+      -not (Test-WholeNumber $file.deletions 0) -or -not (Test-WholeNumber $file.changes 1) -or
+      $file.changes -ne ($file.additions + $file.deletions)) { return }
+  $ranges = [Collections.Generic.List[object]]::new()
+  $oldRemaining = $newRemaining = $adds = $deletes = 0
+  foreach ($line in ($file.patch -split '\r?\n')) {
+    if ($line -cmatch '^@@ -([1-9][0-9]{0,8})(?:,([0-9]{1,9}))? \+([1-9][0-9]{0,8})(?:,([0-9]{1,9}))? @@(?: |$)') {
+      if ($oldRemaining -ne 0 -or $newRemaining -ne 0) { return }
+      $start = [int]$Matches[1]
+      $oldRemaining = if ($Matches.ContainsKey(2)) { [int]$Matches[2] } else { 1 }
+      $newRemaining = if ($Matches.ContainsKey(4)) { [int]$Matches[4] } else { 1 }
+      # Include context and the end boundary, conservatively covering inserts.
+      $ranges.Add(@{ start = $start; end = $start + $oldRemaining })
+    } elseif ($ranges.Count -eq 0) { return }
+    elseif ($line.StartsWith('+', [StringComparison]::Ordinal)) { $adds++; $newRemaining-- }
+    elseif ($line.StartsWith('-', [StringComparison]::Ordinal)) { $deletes++; $oldRemaining-- }
+    elseif ($line.StartsWith(' ', [StringComparison]::Ordinal)) { $oldRemaining--; $newRemaining-- }
+    else { return }
+    if ($oldRemaining -lt 0 -or $newRemaining -lt 0) { return }
+  }
+  if ($ranges.Count -lt 1 -or $oldRemaining -ne 0 -or $newRemaining -ne 0 -or
+      $adds -ne $file.additions -or $deletes -ne $file.deletions) { return }
+  Write-Output -NoEnumerate $ranges.ToArray()
 }
 
 function Get-StandingComparePathEvidence($Compare, [string]$Runbook) {
@@ -3759,6 +3929,16 @@ function Get-StandingRunbookOverlapEvidence($Policy, $Data, [string]$Base) {
   $preview = Get-StandingComparePathEvidence $Data.overlapCompare $Policy.path
   if ($null -eq $repair -or $null -eq $preview -or
       $repair.sha256 -cne $Policy.repairCompare -or $preview.sha256 -cne $Policy.previewCompare) { return }
+  if ($Policy.repairBefore.blob -cne $Policy.previewBefore.blob -or
+      $Policy.repairAfter.commit -cne $Data.pull.headRefOid -or $Policy.previewAfter.commit -cne $Policy.head) { return }
+  $repairRanges = Get-StandingRunbookRanges $Data.compare $Policy.path $Policy.repairBefore $Policy.repairAfter
+  $previewRanges = Get-StandingRunbookRanges $Data.overlapCompare $Policy.path $Policy.previewBefore $Policy.previewAfter
+  if ($null -eq $repairRanges -or $null -eq $previewRanges) { return }
+  foreach ($a in $repairRanges) {
+    foreach ($b in $previewRanges) {
+      if ($a.start -le $b.end -and $b.start -le $a.end) { return }
+    }
+  }
   $intersection = @($repair.paths | Where-Object { $_ -in $preview.paths })
   if ($intersection.Count -eq 1 -and $intersection[0] -ceq $Policy.path) { return $repair }
 }
@@ -3804,7 +3984,7 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePe
   $originRun = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)")
   $originJob = Invoke-GhRestJson @("repos/$Repository/actions/jobs/$($Circuit.originJob)")
   if (-not $originRun.complete -or -not $originJob.complete) { return $null }
-  $open = Get-FrontierOpenPullRequests
+  $open = Get-FrontierOpenPullRequests -ExactRevision
   if (-not $open.complete) { return $null }
   $queue = Get-FrontierQueue
   if (-not $queue.complete) { return $null }
@@ -3812,7 +3992,7 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePe
     autoMergeAllowed = $repo.autoMergeAllowed; mergeCommitAllowed = $repo.mergeCommitAllowed
     rebaseMergeAllowed = $repo.rebaseMergeAllowed; squashMergeAllowed = $repo.squashMergeAllowed
     viewerPermission = $repo.viewerPermission; mergeQueue = $repo.mergeQueue.configuration
-  } $open
+  } $open -StandingRepair
   $history = if (-not $Audit) { Get-RepairQueueWorkflowHistory $Pr $repo.pullRequest.id $Head ([datetimeoffset]::UtcNow) }
   $after = Invoke-GhGraphQl $query $variables
   if (-not $after.complete -or (Get-CanonicalSha256 $repo) -cne (Get-CanonicalSha256 $after.payload.data.repository)) { return $null }
@@ -3886,6 +4066,10 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     $firstEntry = if ($ImmediateQueue.complete -eq $true -and $ImmediateQueue.totalCount -eq 1 -and @($ImmediateQueue.entries).Count -eq 1) { $ImmediateQueue.entries[0] }
     $queuePredicates = Get-StableEntryConjuncts $Mutation $observedEntry $candidate
     $firstPredicates = Get-StableEntryConjuncts $Mutation $firstEntry $candidate
+    $group = $observedEntry.transient.headOid
+    $queuePredicates.materializedGroupStable = $group -is [string] -and $group -cmatch '\A[a-f0-9]{40}\z' -and
+      $group -cnotin @($base, $head) -and $group -ceq $firstEntry.transient.headOid -and
+      ($null -eq $Mutation.entry.transient.headOid -or $group -ceq $Mutation.entry.transient.headOid)
     $conjuncts.queue = $Mutation.complete -eq $true -and $pull.mergeQueueEntryId -ceq $Mutation.entryId -and
       $native.mergeQueueEntry.id -ceq $Mutation.entryId -and
       $firstEntry.transient.position -eq 1 -and $observedEntry.transient.position -eq 1 -and
@@ -3899,6 +4083,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $admitted = @($conjuncts.Values | Where-Object { $_ -ne $true }).Count -eq 0
   [ordered]@{
     admitted = $admitted; candidate = $candidate; breakerRow = $Observation.breaker.openRows[0]
+    groupOid = if ($audit -and $admitted) { $group }
     projection = [ordered]@{
       circuit = $circuit; breaker = $Observation.breaker.openRows[0]; candidate = $candidate
       open = $data.open; runbookEvidence = $runbookEvidence; deploy = $Observation.deploy
@@ -4051,6 +4236,14 @@ function Get-FixtureEnqueueGraphResult($FixtureMutation, [string]$RequestedClien
     payload = $payload
     process = [ordered]@{ exitCode = $(if ($FixtureMutation.complete -eq $true) { 0 } else { 1 }); stdout = $stdout; stderr = $(if ($FixtureMutation.complete -eq $true) { "" } else { "synthetic enqueue failure" }) }
   }
+}
+
+function Write-StandingRepairPark([string]$Reason, $Initial, $Final, $Review) {
+  $script:currentAdmission.decision = $Reason
+  $script:currentAdmission.nonPass = 'PARK'
+  $script:currentAdmission.reservationSpent = $true
+  $script:currentAdmission.queueDisposition = 'UNKNOWN'
+  New-PreflightResult 'unknown' $Reason 1 $Initial $Final $Review | ConvertTo-Json -Depth 100
 }
 
 function Invoke-EnqueueMutation([string]$PullRequestId, [string]$ExpectedHeadOid = "", [bool]$RepairAdmission = $false) {
@@ -4276,7 +4469,13 @@ if ($repairAdmission) {
 
 $script:enqueueAttempts = 1
 $mutationCount = 1
-$mutationResult = Invoke-EnqueueMutation ([string]$final.pr.id) ([string]$final.pr.head) $repairAdmission
+try {
+  $mutationResult = Invoke-EnqueueMutation ([string]$final.pr.id) ([string]$final.pr.head) $repairAdmission
+} catch {
+  if (-not $standingAdmission) { throw }
+  Write-StandingRepairPark 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED' $initial $final $finalReview
+  return
+}
 if ($repairAdmission) {
   $script:currentAdmission.mutation = [ordered]@{
     schemaVersion = if ($standingAdmission) { 'standing-circuit-repair-mutation/v1' } elseif ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-mutation/v1" } else { "breaker-repair-frontier-mutation/v1" }
@@ -4296,7 +4495,11 @@ $audit = $null
 if ($repairAdmission) {
   # The complete paginated queue is deliberately the first provider
   # observation after the enqueue response. No admission branch precedes it.
-  $immediateQueue = Get-ImmediateQueueObservation
+  try { $immediateQueue = Get-ImmediateQueueObservation } catch {
+    if (-not $standingAdmission) { throw }
+    Write-StandingRepairPark 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED' $initial $final $finalReview
+    return
+  }
   $auditSchema = if ($standingAdmission) { 'standing-circuit-repair-audit/v1' } elseif ($decision7643Admission) { "decision-7643-pr-7641-landing-adapter-audit/v1" } else { "breaker-repair-frontier-audit/v1" }
   if ([string]::IsNullOrWhiteSpace([string]$mutationResult.entryId)) {
     $queueEntries = @($immediateQueue.entries)
@@ -4314,19 +4517,30 @@ if ($repairAdmission) {
       failedPredicates = [string[]]@($queuePredicates.Keys | Where-Object { $queuePredicates[$_] -ne $true })
     }
     $script:currentAdmission.audit = $audit
+    if ($standingAdmission) {
+      Write-StandingRepairPark 'ENQUEUE_ENTRY_ID_UNCONFIRMED' $initial $final $finalReview
+      return
+    }
     $script:currentAdmission.decision = "ENQUEUE_UNKNOWN_PARK"
     $script:currentAdmission.nonPass = "PARK"
     New-PreflightResult "unknown" "ENQUEUE_ENTRY_ID_UNCONFIRMED" $mutationCount $initial $final $finalReview |
       ConvertTo-Json -Depth 100
     return
   }
-  $auditObservation = Get-AuthorityObservation
-  $auditEvaluation = if ($standingAdmission) {
-    Test-StandingRepairAdmission $auditObservation (Get-ReviewReduction ([string]$final.pr.head)) $mutationResult $immediateQueue
-  } elseif ($decision7643Admission) {
-    Test-Decision7643LandingAdapter $auditObservation $mutationResult $immediateQueue
-  } else {
-    Test-BreakerRepairFrontier $auditObservation $mutationResult $immediateQueue
+  try {
+    if ($standingAdmission -and $fixtureScenario.standingAuditThrows -eq $true) { throw 'synthetic audit error' }
+    $auditObservation = Get-AuthorityObservation
+    $auditEvaluation = if ($standingAdmission) {
+      Test-StandingRepairAdmission $auditObservation (Get-ReviewReduction ([string]$final.pr.head)) $mutationResult $immediateQueue
+    } elseif ($decision7643Admission) {
+      Test-Decision7643LandingAdapter $auditObservation $mutationResult $immediateQueue
+    } else {
+      Test-BreakerRepairFrontier $auditObservation $mutationResult $immediateQueue
+    }
+  } catch {
+    if (-not $standingAdmission) { throw }
+    Write-StandingRepairPark 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED' $initial $final $finalReview
+    return
   }
   $stable = if ($standingAdmission) {
     $auditEvaluation.admitted -and
@@ -4358,12 +4572,9 @@ if ($repairAdmission) {
   }
   $script:currentAdmission.audit = $audit
   if (-not $stable) {
-    if ($standingAdmission -and ($auditObservation.pr.id -cne $final.pr.id -or
-        $auditObservation.pr.head -cne $final.pr.head -or
-        $auditObservation.pr.mergeQueueEntryId -cne $mutationResult.entryId)) {
-      $script:currentAdmission.decision = 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED'
-      $script:currentAdmission.nonPass = 'PARK'
-      New-PreflightResult 'unknown' 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED' $mutationCount $initial $final $finalReview | ConvertTo-Json -Depth 100
+    if ($standingAdmission) {
+      # GitHub's dequeue is PR-scoped, not conditional on an entry ID.
+      Write-StandingRepairPark 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED' $initial $final $finalReview
       return
     }
     $script:dequeueAttempts = 1
@@ -4378,9 +4589,20 @@ if ($repairAdmission) {
     return
   }
 }
+$queueSourceEvidence = if ($standingAdmission) {
+  Save-ConfirmedQueueSource $final.pr $mutationResult $auditEvaluation.groupOid $reservation
+} else {
+  Save-ConfirmedQueueSource $final.pr $mutationResult
+}
+if ($standingAdmission) {
+  if ($queueSourceEvidence -cne 'RECORDED') {
+    Write-StandingRepairPark 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED' $initial $final $finalReview
+    return
+  }
+  $script:currentAdmission.groupOid = $auditEvaluation.groupOid
+}
 $result = New-PreflightResult "enqueued" "ENQUEUE_CONFIRMED" $mutationCount $initial $final $finalReview
 $result | Add-Member -NotePropertyName mergeQueueEntryId -NotePropertyValue $mutationResult.entryId
-$queueSourceEvidence = Save-ConfirmedQueueSource $final.pr $mutationResult
 if ($queueSourceEvidence -cne 'NOT_APPLICABLE') {
   $result | Add-Member -NotePropertyName queueSourceEvidence -NotePropertyValue $queueSourceEvidence
 }
