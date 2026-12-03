@@ -1930,7 +1930,16 @@ query($owner:String!,$name:String!,$cursor:String){
       if ($row.renamedPaths.Count -gt 0) {
         $compare = Invoke-GhRestJson @("repos/$Repository/compare/$($row.baseOid)...$($row.headOid)")
         if (-not $compare.complete) { return [ordered]@{ complete = $false; pullRequests = @() } }
-        $peerCompares.Add([ordered]@{ number = $row.number; compare = $compare.value })
+        $peerCompare = [ordered]@{ number = $row.number; compare = $compare.value }
+        if (Test-StandingRepairCompareCapped $compare.value $row) {
+          # Validate the immutable native envelope before reading the local store.
+          $partial = Get-StandingRepairCompareEvidence $compare.value $row.baseOid $row.headOid -Peer -CappedPeer
+          if ($null -eq $partial) { return [ordered]@{ complete = $false; pullRequests = @() } }
+          $objectRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'main'
+          $peerCompare.local = Get-StandingRepairLocalPaths $objectRoot $row.baseOid $row.headOid $partial.mergeBase
+          if ($null -eq $peerCompare.local) { return [ordered]@{ complete = $false; pullRequests = @() } }
+        }
+        $peerCompares.Add($peerCompare)
       }
     }
     $rows.Add($row)
@@ -3875,7 +3884,72 @@ function Test-StandingComparePath($Path) {
     @($Path.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -eq 0
 }
 
-function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Head, [switch]$Peer) {
+function Test-StandingRepairCompareCapped($Compare, $Peer) {
+  $Compare.files -is [Array] -and $Compare.files.Count -eq 300 -and
+    $Peer.files -is [Array] -and $Peer.files.Count -gt 300
+}
+
+function Invoke-StandingRepairGitRead([string]$GitDir, [string[]]$Arguments) {
+  $process = $null
+  $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(10))
+  $bytes = [IO.MemoryStream]::new()
+  try {
+    $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $git.Source
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($key in @($start.Environment.Keys)) {
+      if ($key.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { [void]$start.Environment.Remove($key) }
+    }
+    foreach ($argument in (@('--no-pager','--no-lazy-fetch','--no-replace-objects','--no-optional-locks',"--git-dir=$GitDir") + $Arguments)) {
+      [void]$start.ArgumentList.Add($argument)
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    $null = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null, $timeout.Token)
+    $stream = $process.StandardOutput.BaseStream
+    $buffer = [byte[]]::new(8192)
+    while (($read = $stream.ReadAsync($buffer, 0, $buffer.Length, $timeout.Token).WaitAsync($timeout.Token).GetAwaiter().GetResult()) -gt 0) {
+      if ($bytes.Length + $read -gt 1048576) { return }
+      $bytes.Write($buffer, 0, $read)
+    }
+    $null = $process.WaitForExitAsync($timeout.Token).GetAwaiter().GetResult()
+    if ($process.ExitCode -eq 0) { [Text.UTF8Encoding]::new($false, $true).GetString($bytes.ToArray()) }
+  } catch {
+    return
+  } finally {
+    $timeout.Cancel()
+    if ($null -ne $process) {
+      $process.StandardOutput.Dispose()
+      $process.StandardError.Dispose()
+      $process.Dispose()
+    }
+    $bytes.Dispose()
+    $timeout.Dispose()
+  }
+}
+
+function Get-StandingRepairLocalPaths([string]$Root, [string]$Base, [string]$Head, [string]$MergeBase) {
+  if (@($Base,$Head,$MergeBase | Where-Object { $_ -cnotmatch '\A[a-f0-9]{40}\z' }).Count -gt 0) { return }
+  $gitDir = Join-Path $Root '.git'
+  if (-not [IO.Directory]::Exists($gitDir)) { return }
+  $native = Invoke-StandingRepairGitRead $gitDir @('merge-base','--all',$Base,$Head)
+  if ($native -cne "$MergeBase`n" -and $native -cne "$MergeBase`r`n") { return }
+  $raw = Invoke-StandingRepairGitRead $gitDir @('diff','--no-ext-diff','--no-textconv','--no-renames','--no-relative','--ignore-submodules=none','--name-only','-z',$MergeBase,$Head,'--')
+  $nul = [char]0
+  if ($null -eq $raw -or -not $raw.EndsWith([string]$nul, [StringComparison]::Ordinal)) { return }
+  $paths = $raw.Substring(0, $raw.Length - 1).Split($nul)
+  $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($path in $paths) {
+    if (-not (Test-StandingComparePath $path) -or -not $unique.Add($path)) { return }
+  }
+  [Array]::Sort($paths, [StringComparer]::Ordinal)
+  [ordered]@{ base = $Base; head = $Head; mergeBase = $MergeBase; paths = $paths }
+}
+
+function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Head, [switch]$Peer, [switch]$CappedPeer) {
   if ($Compare.status -isnot [string] -or
       -not (Test-WholeNumber $Compare.total_commits 1) -or
       -not (Test-WholeNumber $Compare.ahead_by 1) -or $Compare.ahead_by -ne $Compare.total_commits -or
@@ -3884,7 +3958,9 @@ function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Hea
       $Compare.merge_base_commit.sha -isnot [string] -or $Compare.merge_base_commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
       $Compare.commits -isnot [Array] -or $Compare.commits.Count -ne $Compare.total_commits -or
       $Compare.commits[-1].sha -cne $Head -or
-      $Compare.files -isnot [Array] -or $Compare.files.Count -lt 1 -or $Compare.files.Count -ge 300) { return }
+      $Compare.files -isnot [Array] -or $Compare.files.Count -lt 1 -or
+      ($CappedPeer -and (-not $Peer -or $Compare.files.Count -ne 300)) -or
+      (-not $CappedPeer -and $Compare.files.Count -ge 300)) { return }
   if ($Compare.status -ceq 'ahead') {
     if ($Compare.behind_by -ne 0 -or $Compare.merge_base_commit.sha -cne $Base) { return }
   } elseif (-not $Peer -or $Compare.status -cne 'diverged' -or $Compare.behind_by -le 0 -or
@@ -3922,14 +3998,16 @@ function Get-StandingRepairPeerEvidence($Open, [int]$Number) {
   $compares = @{}
   foreach ($row in $Open.peerCompares) {
     if (-not (Test-WholeNumber $row.number 1) -or $compares.ContainsKey([long]$row.number)) { return }
-    $compares[[long]$row.number] = $row.compare
+    $compares[[long]$row.number] = $row
   }
   $evidence = foreach ($other in @($Open.pullRequests | Where-Object { $_.number -ne $Number })) {
     if ($other.renamedPaths -isnot [Array] -or $other.files -isnot [Array]) { return }
     if ($other.renamedPaths.Count -eq 0) { continue }
     $peerNumber = [long]$other.number
     if (-not $compares.ContainsKey($peerNumber)) { return }
-    $compare = Get-StandingRepairCompareEvidence $compares[$peerNumber] $other.baseOid $other.headOid -Peer
+    $record = $compares[$peerNumber]
+    $capped = Test-StandingRepairCompareCapped $record.compare $other
+    $compare = Get-StandingRepairCompareEvidence $record.compare $other.baseOid $other.headOid -Peer -CappedPeer:$capped
     $compares.Remove($peerNumber)
     if ($null -eq $compare) { return }
     $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -3938,7 +4016,26 @@ function Get-StandingRepairPeerEvidence($Open, [int]$Number) {
       [void]$destinations.Add($file.path)
       if ($file.status -ceq 'renamed') { [void]$renames.Add($file.path) }
     }
-    if (-not $destinations.SetEquals([string[]]$other.files) -or -not $renames.SetEquals([string[]]$other.renamedPaths)) { return }
+    if ($capped) {
+      $local = $record.local
+      if (-not (Test-ExactKeys $local @('base','head','mergeBase','paths')) -or
+          $local.base -isnot [string] -or $local.base -cne $other.baseOid -or
+          $local.head -isnot [string] -or $local.head -cne $other.headOid -or
+          $local.mergeBase -isnot [string] -or $local.mergeBase -cne $compare.mergeBase -or
+          $local.paths -isnot [Array] -or $local.paths.Count -gt ($other.files.Count + $other.renamedPaths.Count)) { return }
+      $complete = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      foreach ($path in $local.paths) {
+        if (-not (Test-StandingComparePath $path) -or -not $complete.Add($path)) { return }
+      }
+      # The exact tree diff includes old names even past the provider's rename metadata cap.
+      $completeFolded = [Collections.Generic.HashSet[string]]::new($complete, [StringComparer]::OrdinalIgnoreCase)
+      $observedRenames = @($other.renamedPaths | Where-Object { $destinations.Contains($_) })
+      if (-not $destinations.IsSubsetOf([string[]]$other.files) -or -not $renames.SetEquals([string[]]$observedRenames) -or
+          -not $completeFolded.IsSupersetOf([string[]]$other.files) -or
+          -not $completeFolded.IsSupersetOf([string[]]$compare.paths)) { return }
+      $compare.paths = [string[]]$local.paths
+      $compare.capped = $true
+    } elseif (-not $destinations.SetEquals([string[]]$other.files) -or -not $renames.SetEquals([string[]]$other.renamedPaths)) { return }
     [ordered]@{ number = $peerNumber; compare = $compare }
   }
   if ($compares.Count -ne 0) { return }
@@ -3954,10 +4051,20 @@ function Test-StandingRosterBase($Roster, $Native) {
 
 function Get-StandingRepairCollisions($Open, $Target, [int]$Number, $CompareEvidence, $PeerEvidence) {
   $allPaths = @{}
-  foreach ($row in $PeerEvidence.rows) { $allPaths[[long]$row.number] = $row.compare.paths }
+  foreach ($row in $PeerEvidence.rows) { $allPaths[[long]$row.number] = $row.compare }
+  $targetPaths = @($Target.files) + @($CompareEvidence.paths)
   foreach ($other in @($Open.pullRequests | Where-Object { $_.number -ne $Number })) {
-    foreach ($path in ($allPaths[[long]$other.number] ?? $other.files)) {
-      if ($path -in $Target.files -or $path -in $CompareEvidence.paths) { [ordered]@{ pr = $other.number; path = $path } }
+    $peerCompare = $allPaths[[long]$other.number]
+    foreach ($path in ($peerCompare.paths ?? $other.files)) {
+      $overlap = $path -in $targetPaths
+      if (-not $overlap -and $peerCompare.capped) {
+        foreach ($targetPath in $targetPaths) {
+          if ($null -ne $targetPath -and
+              ($path.StartsWith("$targetPath/", [StringComparison]::OrdinalIgnoreCase) -or
+               $targetPath.StartsWith("$path/", [StringComparison]::OrdinalIgnoreCase))) { $overlap = $true; break }
+        }
+      }
+      if ($overlap) { [ordered]@{ pr = $other.number; path = $path } }
     }
   }
 }

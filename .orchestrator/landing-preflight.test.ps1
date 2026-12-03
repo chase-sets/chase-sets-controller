@@ -1416,7 +1416,8 @@ foreach ($functionName in @(
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
     "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference",
-  "Test-StandingComparePath", "Get-StandingRepairCompareEvidence", "Get-StandingRepairPeerEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
+  "Test-StandingComparePath", "Test-StandingRepairCompareCapped", "Invoke-StandingRepairGitRead", "Get-StandingRepairLocalPaths",
+  "Get-StandingRepairCompareEvidence", "Get-StandingRepairPeerEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2590,6 +2591,36 @@ function New-StandingPeerRenameCompare($Peer, [string]$Source) {
   }
 }
 
+function Test-StandingRepairLocalGit {
+  $root = Join-Path $testRoot 'standing-git-object-proof'
+  [void][IO.Directory]::CreateDirectory($root)
+  function Invoke-StandingScratchGit([string[]]$GitArgs) {
+    $out = & git -C $root @GitArgs
+    Assert-True ($LASTEXITCODE -eq 0) "standing scratch Git: $($GitArgs[0])"
+    $out
+  }
+  $null = Invoke-StandingScratchGit @('init','-q')
+  $old = "before $([char]0x00e9).txt"
+  $new = "after $([char]0x00e9).txt"
+  [IO.File]::WriteAllText((Join-Path $root $old), 'rename fixture')
+  $null = Invoke-StandingScratchGit @('add','--',$old)
+  $identity = @('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false')
+  $null = Invoke-StandingScratchGit ($identity + @('commit','-qm','base'))
+  $base = Invoke-StandingScratchGit @('rev-parse','HEAD')
+  $null = Invoke-StandingScratchGit @('mv','--',$old,$new)
+  $null = Invoke-StandingScratchGit ($identity + @('commit','-qm','rename'))
+  $tip = Invoke-StandingScratchGit @('rev-parse','HEAD')
+  $null = Invoke-StandingScratchGit @('config','--local','diff.external','missing-fixture-diff-must-not-run')
+  $null = Invoke-StandingScratchGit @('replace',$tip,$base)
+  $proof = Get-StandingRepairLocalPaths $root $base $tip $base
+  Assert-True ($proof.base -ceq $base -and $proof.head -ceq $tip -and $proof.paths.Count -eq 2 -and
+    $old -cin $proof.paths -and $new -cin $proof.paths) 'local exact Git proof keeps both UTF-8 rename paths and ignores replace refs and external diff'
+  Assert-True ($null -eq (Get-StandingRepairLocalPaths $root $base ('f' * 40) $base) -and
+    $null -eq (Get-StandingRepairLocalPaths $root $base $tip $tip) -and
+    $null -eq (Get-StandingRepairLocalPaths (Join-Path $root 'absent') $base $tip $base)) 'local Git proof refuses missing objects, wrong native merge base and absent object root'
+  Write-Output 'PASS standing local Git object proof, UTF-8 rename pair and fail-closed object/base controls'
+}
+
 function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$ClosingReads) {
   $Pr = $Circuit.repairPr
   $data = $Observation.standingRepair
@@ -2722,6 +2753,7 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
 
 
 function Test-StandingRepairApply {
+  Test-StandingRepairLocalGit
   $runtime = Join-Path $testRoot 'standing-fixture-runtime'
   [void][IO.Directory]::CreateDirectory($runtime)
   foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1')) {
@@ -2827,6 +2859,34 @@ function Test-StandingRepairApply {
   $movedPeerCompareBase.observations[0].standingRepair.open.peerCompares[0].compare.base_commit.sha = 'f' * 40
   $changedRenameSource = Copy-TestValue $disjointRename
   $changedRenameSource.observations[1].standingRepair.open.peerCompares[0].compare.files[0].previous_filename = 'scripts/another-unrelated.mjs'
+  $cappedPeer = Copy-TestValue $positive
+  foreach ($snapshot in $cappedPeer.observations) {
+    $peer = $snapshot.standingRepair.open.pullRequests[1]
+    $peer.files = @(1..301 | ForEach-Object { 'scripts/peer-{0:000}.mjs' -f $_ })
+    $peer.renamedPaths = @($peer.files[0], $peer.files[-1])
+    $compare = New-StandingPeerRenameCompare $peer 'scripts/first-rename-source.mjs'
+    $first = $compare.files[0]
+    $compare.files = @($first) + @(1..299 | ForEach-Object {
+      $file = Copy-TestValue $first
+      $file.Remove('previous_filename') | Out-Null
+      $file.filename = $peer.files[$_]
+      $file.status = 'modified'
+      $file
+    })
+    $snapshot.standingRepair.open.peerCompares = @(@{ number = $peer.number; compare = $compare
+      local = @{ base = $peer.baseOid; head = $peer.headOid; mergeBase = $compare.merge_base_commit.sha
+        paths = $peer.files + @('scripts/first-rename-source.mjs','scripts/tail-rename-source.mjs') } })
+  }
+  $cappedOverlap = Copy-TestValue $cappedPeer
+  $cappedOverlap.observations[0].standingRepair.open.peerCompares[0].local.paths[-1] = 'docs/runbooks/maintenance.md/peer-file'
+  $cappedMissingLocal = Copy-TestValue $cappedPeer
+  $cappedMissingLocal.observations[0].standingRepair.open.peerCompares[0].Remove('local') | Out-Null
+  $cappedMissingPrior = Copy-TestValue $cappedPeer
+  $cappedMissingPrior.observations[0].standingRepair.open.peerCompares[0].local.paths[-2] = 'scripts/not-the-native-rename-source.mjs'
+  $cappedWrongBase = Copy-TestValue $cappedPeer
+  $cappedWrongBase.observations[0].standingRepair.open.peerCompares[0].local.mergeBase = 'f' * 40
+  $cappedDrift = Copy-TestValue $cappedPeer
+  $cappedDrift.observations[1].standingRepair.open.peerCompares[0].local.paths[-1] = 'scripts/other-tail-source.mjs'
   $incompleteRoster = Copy-TestValue $positive
   $incompleteRoster.observations[0].standingRepair.open.complete = $false
   $changedCompare = Copy-TestValue $positive
@@ -2901,6 +2961,8 @@ function Test-StandingRepairApply {
   $scenarios = @{ positive = $positive; collision = $collision; exactCompareCollision = $exactCompareCollision
     disjointRename = $disjointRename; renameAway = $renameAway; missingRenameSource = $missingRenameSource
     incompletePeerCompare = $incompletePeerCompare; movedPeerCompareBase = $movedPeerCompareBase; changedRenameSource = $changedRenameSource
+    cappedPeer = $cappedPeer; cappedOverlap = $cappedOverlap; cappedMissingLocal = $cappedMissingLocal
+    cappedMissingPrior = $cappedMissingPrior; cappedWrongBase = $cappedWrongBase; cappedDrift = $cappedDrift
     incompleteRoster = $incompleteRoster; changedCompare = $changedCompare
     nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
     listedBaseMismatch = $listedBaseMismatch; listedBaseNameMismatch = $listedBaseNameMismatch
@@ -2922,6 +2984,12 @@ function Test-StandingRepairApply {
     @{ name = 'incompletePeerCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'movedPeerCompareBase'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'changedRenameSource'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
+    @{ name = 'cappedPeer'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
+    @{ name = 'cappedOverlap'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree'; collisionPath = 'docs/runbooks/maintenance.md/peer-file' },
+    @{ name = 'cappedMissingLocal'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'cappedMissingPrior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'cappedWrongBase'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'cappedDrift'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
     @{ name = 'incompleteRoster'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'changedCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
     @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
