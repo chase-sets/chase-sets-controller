@@ -1816,7 +1816,7 @@ function Get-FrontierClosure([int]$Root) {
   [ordered]@{ complete = $true; rows = @($rows | Sort-Object parent, number) }
 }
 
-function Get-FrontierPullRequestFiles([int]$Number, $ExpectedRevision) {
+function Get-FrontierPullRequestFiles([int]$Number, $ExpectedRevision, [switch]$IncludeChangeType) {
   $query = @'
 query($owner:String!,$name:String!,$pr:Int!,$cursor:String){
   repository(owner:$owner,name:$name){pullRequest(number:$pr){files(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{path}}}}
@@ -1824,6 +1824,11 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){
 '@
   if ($null -ne $ExpectedRevision) {
     $query = $query.Replace('{files(first:', '{id number state headRefOid baseRefName baseRefOid files(first:')
+  }
+  $fileKeys = @('path')
+  if ($IncludeChangeType) {
+    $query = $query.Replace('nodes{path}', 'nodes{path changeType}')
+    $fileKeys += 'changeType'
   }
   $owner, $name = $Repository.Split("/")
   $connection = Get-PagedGraphConnection $query @{ owner = $owner; name = $name; pr = $Number } {
@@ -1841,20 +1846,29 @@ query($owner:String!,$name:String!,$pr:Int!,$cursor:String){
   }
   if (-not $connection.complete) { return $null }
   $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $changes = [Collections.Generic.List[object]]::new()
   foreach ($node in @($connection.nodes)) {
-    if (-not (Test-ExactKeys $node @("path")) -or $node.path -isnot [string]) { return $null }
+    if (-not (Test-ExactKeys $node $fileKeys) -or $node.path -isnot [string]) { return $null }
     $rawPath = [string]$node.path
     $path = $rawPath.ToLowerInvariant()
     if ([string]::IsNullOrWhiteSpace($rawPath) -or $rawPath.Contains("\", [StringComparison]::Ordinal) -or
         $rawPath.StartsWith("/", [StringComparison]::Ordinal) -or $rawPath.StartsWith("./", [StringComparison]::Ordinal) -or
         @($rawPath.Split("/") | Where-Object { $_ -in @("", ".", "..") }).Count -gt 0 -or
         -not $paths.Add($path)) { return $null }
+    if ($IncludeChangeType) {
+      if ($node.changeType -isnot [string] -or $node.changeType -cnotin @('ADDED','DELETED','MODIFIED','CHANGED','RENAMED')) { return $null }
+      $changes.Add([ordered]@{ path = $path; changeType = $node.changeType })
+    }
+  }
+  if ($IncludeChangeType) {
+    Write-Output -NoEnumerate ([object[]]@($changes | Sort-Object path -CaseSensitive))
+    return
   }
   $result = [string[]]@($paths | Sort-Object -CaseSensitive)
   Write-Output -NoEnumerate $result
 }
 
-function Get-FrontierOpenPullRequests([switch]$ExactRevision) {
+function Get-FrontierOpenPullRequests([switch]$ExactRevision, [int]$StandingRepairPr) {
   $query = @'
 query($owner:String!,$name:String!,$cursor:String){
   repository(owner:$owner,name:$name){pullRequests(first:100,after:$cursor,states:OPEN,orderBy:{field:CREATED_AT,direction:ASC}){
@@ -1890,11 +1904,15 @@ query($owner:String!,$name:String!,$cursor:String){
     }
   }
   $rows = [Collections.Generic.List[object]]::new()
+  $peerCompares = [Collections.Generic.List[object]]::new()
   foreach ($pull in @($connection.nodes)) {
-    $files = Get-FrontierPullRequestFiles ([int]$pull.number) $(if ($ExactRevision) { $pull })
-    if ($null -eq $files) {
+    $peer = $ExactRevision -and $StandingRepairPr -gt 0 -and $pull.number -ne $StandingRepairPr
+    $inventory = Get-FrontierPullRequestFiles ([int]$pull.number) $(if ($ExactRevision) { $pull }) -IncludeChangeType:$peer
+    if ($null -eq $inventory) {
       return [ordered]@{ complete = $false; pullRequests = @() }
     }
+    $files = $inventory
+    if ($peer) { $files = [string[]]@($inventory | ForEach-Object { $_.path }) }
     $row = [ordered]@{
         id = [string]$pull.id
         number = [int]$pull.number
@@ -1907,6 +1925,14 @@ query($owner:String!,$name:String!,$cursor:String){
       $row.baseRefName = $pull.baseRefName
       $row.baseOid = $pull.baseRefOid
     }
+    if ($peer) {
+      $row.renamedPaths = [string[]]@($inventory | Where-Object changeType -CEQ 'RENAMED' | ForEach-Object { $_.path })
+      if ($row.renamedPaths.Count -gt 0) {
+        $compare = Invoke-GhRestJson @("repos/$Repository/compare/$($row.baseOid)...$($row.headOid)")
+        if (-not $compare.complete) { return [ordered]@{ complete = $false; pullRequests = @() } }
+        $peerCompares.Add([ordered]@{ number = $row.number; compare = $compare.value })
+      }
+    }
     $rows.Add($row)
   }
   if ($ExactRevision) {
@@ -1916,7 +1942,9 @@ query($owner:String!,$name:String!,$cursor:String){
       return [ordered]@{ complete = $false; pullRequests = @() }
     }
   }
-  [ordered]@{ complete = $true; pullRequests = @($rows | Sort-Object number) }
+  $result = [ordered]@{ complete = $true; pullRequests = @($rows | Sort-Object number) }
+  if ($StandingRepairPr -gt 0) { $result.peerCompares = @($peerCompares | Sort-Object number) }
+  $result
 }
 
 function ConvertTo-RepairQueueSourceBinding($Repo, [int]$Number, [string]$NodeId, [string]$SourceOid, [string]$EntryId, [string]$BaseOid) {
@@ -3841,32 +3869,80 @@ function Test-StandingRepairReference($Circuit, $Incident, $Pull, $ClosingIssues
     @($Pull.body -split '\r?\n' | Where-Object { $_ -cmatch ('\ARefs \[[^\r\n]+\]\(' + $issueUrl + '\)\.?\z') }).Count -eq 1
 }
 
-function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Head) {
-  if ($Compare.status -isnot [string] -or $Compare.status -cne 'ahead' -or
+function Test-StandingComparePath($Path) {
+  $Path -is [string] -and -not [string]::IsNullOrWhiteSpace($Path) -and
+    -not $Path.Contains('\', [StringComparison]::Ordinal) -and
+    @($Path.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -eq 0
+}
+
+function Get-StandingRepairCompareEvidence($Compare, [string]$Base, [string]$Head, [switch]$Peer) {
+  if ($Compare.status -isnot [string] -or
       -not (Test-WholeNumber $Compare.total_commits 1) -or
       -not (Test-WholeNumber $Compare.ahead_by 1) -or $Compare.ahead_by -ne $Compare.total_commits -or
-      -not (Test-WholeNumber $Compare.behind_by 0) -or $Compare.behind_by -ne 0 -or
+      -not (Test-WholeNumber $Compare.behind_by 0) -or
       $Compare.base_commit.sha -isnot [string] -or $Compare.base_commit.sha -cne $Base -or
-      $Compare.merge_base_commit.sha -isnot [string] -or $Compare.merge_base_commit.sha -cne $Base -or
+      $Compare.merge_base_commit.sha -isnot [string] -or $Compare.merge_base_commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
       $Compare.commits -isnot [Array] -or $Compare.commits.Count -ne $Compare.total_commits -or
       $Compare.commits[-1].sha -cne $Head -or
       $Compare.files -isnot [Array] -or $Compare.files.Count -lt 1 -or $Compare.files.Count -ge 300) { return }
+  if ($Compare.status -ceq 'ahead') {
+    if ($Compare.behind_by -ne 0 -or $Compare.merge_base_commit.sha -cne $Base) { return }
+  } elseif (-not $Peer -or $Compare.status -cne 'diverged' -or $Compare.behind_by -le 0 -or
+            $Compare.merge_base_commit.sha -cin @($Base, $Head)) { return }
   $commits = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($commit in $Compare.commits) {
     if ($commit.sha -isnot [string] -or $commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or -not $commits.Add($commit.sha)) { return }
   }
-  $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $files = foreach ($file in $Compare.files) {
     $keys = @('sha','filename','status','additions','deletions','changes','blob_url','raw_url','contents_url')
     if (Test-ObjectProperty $file 'patch') { $keys += 'patch' }
-    if (-not (Test-ExactKeys $file $keys) -or $file.filename -isnot [string] -or [string]::IsNullOrWhiteSpace($file.filename) -or
-        $file.filename.Contains('\', [StringComparison]::Ordinal) -or
-        @($file.filename.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0 -or
-        -not $paths.Add($file.filename) -or $file.status -cnotin @('added','modified','removed') -or
+    $rename = $Peer -and $file.status -is [string] -and $file.status -ceq 'renamed'
+    if ($rename) { $keys += 'previous_filename' }
+    if (-not (Test-ExactKeys $file $keys) -or -not (Test-StandingComparePath $file.filename) -or
+        -not $destinations.Add($file.filename) -or $file.status -isnot [string] -or
+        (-not $rename -and $file.status -cnotin @('added','modified','removed')) -or
         $file.sha -isnot [string] -or $file.sha -cnotmatch '\A[a-f0-9]{40}\z') { return }
-    [ordered]@{ path = $file.filename; status = $file.status; blob = $file.sha }
+    $row = [ordered]@{ path = $file.filename; status = $file.status; blob = $file.sha }
+    if ($rename) {
+      if (-not (Test-StandingComparePath $file.previous_filename) -or $file.previous_filename -ceq $file.filename -or
+          -not $sources.Add($file.previous_filename)) { return }
+      $row.previousPath = $file.previous_filename
+    }
+    $row
   }
-  [ordered]@{ paths = [string[]]@($files.path); files = @($files); commits = @($Compare.commits.sha) }
+  $destinations.UnionWith($sources)
+  [ordered]@{ paths = [string[]]@($destinations | Sort-Object -CaseSensitive); files = @($files)
+    commits = @($Compare.commits.sha); mergeBase = $Compare.merge_base_commit.sha }
+}
+
+function Get-StandingRepairPeerEvidence($Open, [int]$Number) {
+  if ($Open.complete -ne $true -or $Open.peerCompares -isnot [Array]) { return }
+  $compares = @{}
+  foreach ($row in $Open.peerCompares) {
+    if (-not (Test-WholeNumber $row.number 1) -or $compares.ContainsKey([long]$row.number)) { return }
+    $compares[[long]$row.number] = $row.compare
+  }
+  $evidence = foreach ($other in @($Open.pullRequests | Where-Object { $_.number -ne $Number })) {
+    if ($other.renamedPaths -isnot [Array] -or $other.files -isnot [Array]) { return }
+    if ($other.renamedPaths.Count -eq 0) { continue }
+    $peerNumber = [long]$other.number
+    if (-not $compares.ContainsKey($peerNumber)) { return }
+    $compare = Get-StandingRepairCompareEvidence $compares[$peerNumber] $other.baseOid $other.headOid -Peer
+    $compares.Remove($peerNumber)
+    if ($null -eq $compare) { return }
+    $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $renames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $compare.files) {
+      [void]$destinations.Add($file.path)
+      if ($file.status -ceq 'renamed') { [void]$renames.Add($file.path) }
+    }
+    if (-not $destinations.SetEquals([string[]]$other.files) -or -not $renames.SetEquals([string[]]$other.renamedPaths)) { return }
+    [ordered]@{ number = $peerNumber; compare = $compare }
+  }
+  if ($compares.Count -ne 0) { return }
+  [ordered]@{ rows = @($evidence) }
 }
 
 function Test-StandingRosterBase($Roster, $Native) {
@@ -3876,9 +3952,11 @@ function Test-StandingRosterBase($Roster, $Native) {
     $Roster.baseOid -is [string] -and $Roster.baseOid -ceq $Native.baseRefOid
 }
 
-function Get-StandingRepairCollisions($Open, $Target, [int]$Number, $CompareEvidence) {
+function Get-StandingRepairCollisions($Open, $Target, [int]$Number, $CompareEvidence, $PeerEvidence) {
+  $allPaths = @{}
+  foreach ($row in $PeerEvidence.rows) { $allPaths[[long]$row.number] = $row.compare.paths }
   foreach ($other in @($Open.pullRequests | Where-Object { $_.number -ne $Number })) {
-    foreach ($path in $other.files) {
+    foreach ($path in ($allPaths[[long]$other.number] ?? $other.files)) {
       if ($path -in $Target.files -or $path -in $CompareEvidence.paths) { [ordered]@{ pr = $other.number; path = $path } }
     }
   }
@@ -3907,7 +3985,7 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!){repository(owner:$ow
   $originRun = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)")
   $originJob = Invoke-GhRestJson @("repos/$Repository/actions/jobs/$($Circuit.originJob)")
   if (-not $originRun.complete -or -not $originJob.complete) { return $null }
-  $open = Get-FrontierOpenPullRequests -ExactRevision
+  $open = Get-FrontierOpenPullRequests -ExactRevision -StandingRepairPr $Pr
   if (-not $open.complete) { return $null }
   $queue = Get-FrontierQueue
   if (-not $queue.complete) { return $null }
@@ -3951,7 +4029,8 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $matches = @($data.open.pullRequests | Where-Object { $_.number -eq $Pr })
   $target = if ($matches.Count -eq 1) { $matches[0] }
   $compareEvidence = Get-StandingRepairCompareEvidence $data.compare $base $head
-  $collisions = @(Get-StandingRepairCollisions $data.open $target $Pr $compareEvidence)
+  $peerEvidence = Get-StandingRepairPeerEvidence $data.open $Pr
+  $collisions = @(Get-StandingRepairCollisions $data.open $target $Pr $compareEvidence $peerEvidence)
   $native = $data.pull
   $inc = $data.incident
   $conjuncts = [ordered]@{
@@ -3972,7 +4051,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
       (Test-StandingRosterBase $target $native) -and
       $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and
-      $null -ne $compareEvidence -and $collisions.Count -eq 0
+      $null -ne $compareEvidence -and $null -ne $peerEvidence -and $collisions.Count -eq 0
     configuration = (Test-FrontierConfiguration $data.configuration -StandingRepair) -and $data.configuration.sha256 -ceq $circuit.configurationSha256
     # A historical group, even a failed one, is not equivalent to a
     # verified same-circuit failure. Only the zero-history case is wired.
@@ -4008,7 +4087,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
     groupOid = if ($audit -and $admitted) { $group }
     projection = [ordered]@{
       circuit = $circuit; breaker = $Observation.breaker.openRows[0]; candidate = $candidate
-      open = $data.open; compareEvidence = $compareEvidence; deploy = $Observation.deploy
+      open = $data.open.pullRequests; compareEvidence = $compareEvidence; peerEvidence = $peerEvidence; deploy = $Observation.deploy
       required = $pull.requiredCheckReductions; closing = $pull.closingIssues
       receipt = $Review.latest.receiptIdentity
     }

@@ -1416,7 +1416,7 @@ foreach ($functionName in @(
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
     "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference",
-    "Get-StandingRepairCompareEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
+  "Test-StandingComparePath", "Get-StandingRepairCompareEvidence", "Get-StandingRepairPeerEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -2581,10 +2581,21 @@ function Test-RepairQueueWorkflowHistory {
   Write-Output 'PASS repair history confirms exact workflow attempts and rejects changed timeline or attempt evidence'
 }
 
+function New-StandingPeerRenameCompare($Peer, [string]$Source) {
+  @{
+    base_commit = @{ sha = $Peer.baseOid }; merge_base_commit = @{ sha = '2' * 40 }
+    status = 'diverged'; ahead_by = 1; behind_by = 1; total_commits = 1; commits = @(@{ sha = $Peer.headOid })
+    files = @(@{ sha = '3' * 40; filename = $Peer.files[0]; status = 'renamed'; previous_filename = $Source
+                 additions = 1; deletions = 1; changes = 2; blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture' })
+  }
+}
+
 function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$ClosingReads) {
   $Pr = $Circuit.repairPr
   $data = $Observation.standingRepair
   $compareEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($Circuit.repairHead)"
+  $fixturePeer = $data.open.pullRequests[1]
+  $peerEndpoint = "repos/$Repository/compare/$($fixturePeer.baseOid)...$($fixturePeer.headOid)"
   $runEndpoint = "repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)"
   $jobEndpoint = "repos/$Repository/actions/jobs/$($Circuit.originJob)"
   $repo = [ordered]@{
@@ -2596,6 +2607,9 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
   $cases = @(
     @{ name = 'exact'; graphReads = 2; historyReads = 1; accepted = $true },
     @{ name = 'audit omits prior history only'; graphReads = 2; historyReads = 0; audit = $true; accepted = $true },
+    @{ name = 'peer rename exact compare'; peerRename = $true; graphReads = 2; historyReads = 1; accepted = $true },
+    @{ name = 'peer rename compare transport failure'; peerRename = $true; peerFailure = $true; graphReads = 1; historyReads = 0; stopRoster = $true },
+    @{ name = 'peer untyped change metadata'; missingChangeType = $true; graphReads = 1; historyReads = 0; stopRoster = $true },
     @{ name = 'candidate compare transport failure'; omit = $compareEndpoint; graphReads = 1; historyReads = 0 },
     @{ name = 'attempt transport failure'; omit = $runEndpoint; graphReads = 1; historyReads = 0 },
     @{ name = 'job transport failure'; omit = $jobEndpoint; graphReads = 1; historyReads = 0 },
@@ -2625,6 +2639,11 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
       $row = $data.open.pullRequests | Where-Object number -eq $Variables.pr
       Assert-True ($null -ne $row) 'standing roster reads files only for listed fixture revisions'
       $files = @($row.files | ForEach-Object { @{path = $_} })
+      $isPeer = $Variables.pr -ne $Pr
+      Assert-True (($Query -cmatch 'nodes\{path changeType\}') -eq $isPeer) 'standing roster asks all peers for revision-bound change metadata'
+      if ($isPeer -and -not $case.missingChangeType) {
+        foreach ($file in $files) { $file.changeType = if ($case.peerRename) { 'RENAMED' } else { 'MODIFIED' } }
+      }
       $pull = @{ id = $row.id; number = $row.number; state = 'OPEN'; headRefOid = $row.headOid
         baseRefName = 'main'; baseRefOid = $row.baseOid ?? $data.pull.baseRefOid
         files = @{ totalCount = $files.Count; pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = $files } }
@@ -2648,9 +2667,10 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
     Assert-True ($Command -ceq $GhCommand -and $Arguments.Count -eq 2 -and $Arguments[0] -ceq 'api') 'collector uses read-only exact REST endpoints only'
     $endpoint = $Arguments[1]
     $calls.rest.Add($endpoint)
-    if ($endpoint -ceq $case.omit) { return @{ exitCode = 2; stdout = '' } }
+    if ($endpoint -ceq $case.omit -or ($endpoint -ceq $peerEndpoint -and $case.peerFailure)) { return @{ exitCode = 2; stdout = '' } }
     $value = switch -CaseSensitive ($endpoint) {
       $compareEndpoint { $data.compare }
+      $peerEndpoint { New-StandingPeerRenameCompare $fixturePeer 'docs/runbooks/maintenance.md' }
       $runEndpoint { $data.origin.run }
       $jobEndpoint {
         $job = Copy-TestValue $data.origin.job
@@ -2675,16 +2695,24 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$
     if ($case.closingEdit) { $ClosingReads[$case.name] = $result }
     $expectedEndpoints = @($compareEndpoint)
     if ($case.omit -cne $compareEndpoint) { $expectedEndpoints += @($runEndpoint, $jobEndpoint) }
-    $expectedRoster = if ($case.omit) { 0 } else { 2 }
+    if ($case.peerRename) { $expectedEndpoints += $peerEndpoint }
+    $expectedRoster = if ($case.omit) { 0 } elseif ($case.stopRoster) { 1 } else { 2 }
+    $expectedFiles = if ($case.omit) { 0 } else { $data.open.pullRequests.Count }
     Assert-True ($calls.graph -eq $case.graphReads -and $calls.history -eq $case.historyReads -and
-      $calls.roster -eq $expectedRoster -and $calls.files -eq ($expectedRoster / 2 * $data.open.pullRequests.Count) -and
+      $calls.roster -eq $expectedRoster -and $calls.files -eq $expectedFiles -and
       ($calls.rest -join '|') -ceq ($expectedEndpoints -join '|')) "standing native collection inputs: $($case.name)"
     if ($case.accepted -or $case.originMismatch) {
       $bound = Test-StandingRepairOrigin $Circuit $result.origin $Observation.breaker.openRows[0]
+      $peerEvidence = Get-StandingRepairPeerEvidence $result.open $Pr
       Assert-True ($result.complete -eq $true -and $bound -eq [bool]$case.accepted -and
         (Test-StandingRepairReference $Circuit $result.incident $result.pull @()) -and
         ($null -eq $result.history) -eq [bool]$case.audit -and
+        $null -ne $peerEvidence -and $peerEvidence.rows.Count -eq [int][bool]$case.peerRename -and
         $null -ne (Get-StandingRepairCompareEvidence $result.compare $Observation.pr.baseHead $Circuit.repairHead)) "standing native collection bound evidence: $($case.name)"
+      if ($case.peerRename) {
+        Assert-True ('docs/runbooks/maintenance.md' -cin $peerEvidence.rows[0].compare.paths -and
+          'scripts/unrelated.mjs' -cin $peerEvidence.rows[0].compare.paths) 'exact peer compare binds both names'
+      }
     } else {
       Assert-True ($null -eq $result) "standing native collector failed open: $($case.name)"
     }
@@ -2738,8 +2766,9 @@ function Test-StandingRepairApply {
     origin = @{ run = $originRun; job = $originJob }
     open = @{ complete = $true; pullRequests = @(
         @{ number = 6254; id = $observation.pr.id; headOid = $headA; baseRefName = 'main'; baseOid = $headB; isDraft = $false; autoMerge = $false; files = @('scripts/addons.mjs','scripts/addons.test.mjs') },
-        @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs') }
-      ) }
+        @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; baseRefName = 'main'; baseOid = '1' * 40
+          isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs'); renamedPaths = @() }
+      ); peerCompares = @() }
     queue = @{ complete = $true; totalCount = 0; entries = @() }
     configuration = New-FrontierConfiguration -StandingRepair
     history = @{ complete = $true; groups = @() }
@@ -2781,6 +2810,23 @@ function Test-StandingRepairApply {
   $collision.observations[0].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs','scripts/addons.test.mjs')
   $exactCompareCollision = Copy-TestValue $positive
   $exactCompareCollision.observations[0].standingRepair.open.pullRequests[1].files = @('docs/runbooks/maintenance.md')
+  $disjointRename = Copy-TestValue $positive
+  foreach ($snapshot in $disjointRename.observations) {
+    $peer = $snapshot.standingRepair.open.pullRequests[1]
+    $peer.renamedPaths = @($peer.files[0])
+    $snapshot.standingRepair.open.peerCompares = @(@{ number = $peer.number
+      compare = New-StandingPeerRenameCompare $peer 'scripts/unrelated-old.mjs' })
+  }
+  $renameAway = Copy-TestValue $disjointRename
+  $renameAway.observations[0].standingRepair.open.peerCompares[0].compare.files[0].previous_filename = 'docs/runbooks/maintenance.md'
+  $missingRenameSource = Copy-TestValue $disjointRename
+  $missingRenameSource.observations[0].standingRepair.open.peerCompares[0].compare.files[0].Remove('previous_filename') | Out-Null
+  $incompletePeerCompare = Copy-TestValue $disjointRename
+  $incompletePeerCompare.observations[0].standingRepair.open.pullRequests[1].files += 'scripts/missing-from-compare.mjs'
+  $movedPeerCompareBase = Copy-TestValue $disjointRename
+  $movedPeerCompareBase.observations[0].standingRepair.open.peerCompares[0].compare.base_commit.sha = 'f' * 40
+  $changedRenameSource = Copy-TestValue $disjointRename
+  $changedRenameSource.observations[1].standingRepair.open.peerCompares[0].compare.files[0].previous_filename = 'scripts/another-unrelated.mjs'
   $incompleteRoster = Copy-TestValue $positive
   $incompleteRoster.observations[0].standingRepair.open.complete = $false
   $changedCompare = Copy-TestValue $positive
@@ -2853,6 +2899,8 @@ function Test-StandingRepairApply {
   $auditReadFailed = Copy-TestValue $positive
   $auditReadFailed.standingAuditThrows = $true
   $scenarios = @{ positive = $positive; collision = $collision; exactCompareCollision = $exactCompareCollision
+    disjointRename = $disjointRename; renameAway = $renameAway; missingRenameSource = $missingRenameSource
+    incompletePeerCompare = $incompletePeerCompare; movedPeerCompareBase = $movedPeerCompareBase; changedRenameSource = $changedRenameSource
     incompleteRoster = $incompleteRoster; changedCompare = $changedCompare
     nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
     listedBaseMismatch = $listedBaseMismatch; listedBaseNameMismatch = $listedBaseNameMismatch
@@ -2868,6 +2916,12 @@ function Test-StandingRepairApply {
     @{ name = 'positive'; action = 'Apply'; disabled = $true; reason = 'MUTATION_HARD_DISABLED'; mutations = 0 },
     @{ name = 'collision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'exactCompareCollision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'renameAway'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree'; collisionPath = 'docs/runbooks/maintenance.md' },
+    @{ name = 'disjointRename'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
+    @{ name = 'missingRenameSource'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'incompletePeerCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'movedPeerCompareBase'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'changedRenameSource'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
     @{ name = 'incompleteRoster'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'changedCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
     @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
@@ -2941,6 +2995,8 @@ function Test-StandingRepairApply {
       ConvertFrom-Json -AsHashtable -DateKind String
     Assert-True ($result.reason -ceq $case.reason -and $result.mutationCount -eq $case.mutations) "standing $($case.name)/$($case.action): $($result.reason); count=$($result.mutationCount); decision=$($result.admission.decision); gates=$($result.admission.conjuncts | ConvertTo-Json -Compress)"
     Assert-True (-not $case.denied -or $result.admission.conjuncts[$case.denied] -eq $false) "standing negative $($case.name) refused at its own gate"
+    Assert-True (-not $case.collisionPath -or ($result.admission.collisions[0].path -ceq $case.collisionPath -and
+      $result.admission.collisions[0].pr -eq 900115 -and $result.admission.reservationSpent -ne $true)) "standing rename source is reported before reservation"
     Assert-True (-not $case.decision -or $result.admission.decision -ceq $case.decision) "standing negative $($case.name) reports its exact refusal"
     Assert-True (-not $case.bound -or $result.admission.priorQueueSourceProved -eq $true) 'exact prior source is shown without permitting enqueue'
     Assert-True (-not $case.audit -or $result.admission.audit.decision -ceq $case.audit) "standing audit $($case.name)"
