@@ -11,7 +11,25 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
     [ordered]@{ts=$now.AddMinutes(-1).ToString('o');kind='deploy-verified';outcome='PASS'}
   );[IO.File]::WriteAllLines($log,@($rows|ForEach-Object{$_|ConvertTo-Json -Compress}),[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText($cost,([ordered]@{ts=$now.ToString('o');transcript='synthetic-a';usd=12.5;costSource='stream-json'}|ConvertTo-Json -Compress)+"`n",[Text.UTF8Encoding]::new($false))
   $waiting=Join-Path $root 'waiting-on-todd.psd1';[IO.File]::WriteAllText($waiting,"@{ Repo = 'synthetic/chase-sets'; PinnedIssue = 909229; Assignee = 'synthetic-todd'; DoneWindowDays = 7 }",[Text.UTF8Encoding]::new($false))
-  $body=&(Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+  # Keep the canonical classifier but replace census collection with fixtures.
+  $publisher=Join-Path $root 'digest-publish.ps1'
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'digest-publish.ps1') -Destination $publisher
+  $reducer=Join-Path $root 'dispatch-ownership.ps1'
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ownership.ps1') -Destination $reducer
+  @'
+
+function Get-LiveDispatchOwnership {
+  param($RuntimeRoot,$ContainerRoot,$TempRoot)
+  if($RuntimeRoot -cne $PSScriptRoot -or $ContainerRoot -cne (Split-Path -Parent $PSScriptRoot) -or $TempRoot -cne [IO.Path]::GetTempPath()){throw 'unexpected census roots'}
+  [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'census-calls'),"called`n")
+  $fixture=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'census.json')|ConvertFrom-Json
+  if($fixture.fail){throw 'synthetic census probe failure'}
+  if($fixture.extraOutput){'unexpected ownership output'}
+  $fixture
+}
+'@ | Add-Content -LiteralPath $reducer -Encoding utf8
+  '{}' | Set-Content -LiteralPath (Join-Path $root 'census.json')
+  $body=& $publisher -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
   Assert-Digest ($body.Contains('**Waiting on Todd:** #909229 lists every packaged operator action') -and -not $body.Contains('Open for Todd')) 'digest does not link the synthetic pinned Waiting-on-Todd issue'
   # SYNTHETIC refused-sync and absent-assignment controls (#9228 F1): the digest
   # carries no synchronization evidence, so it links the pinned issue but never
@@ -24,36 +42,20 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
   & (Join-Path $PSScriptRoot 'log-event.ps1') -Log dispatch -Kind todd-action -ActionId 'synthetic-absent-assignment' -Issue 909232 -ActionState now -Action 'SYNTHETIC step whose assignment is absent' -ActionTime 'synthetic minutes' -Unblocks '#909233' -OutFile $absent -NoBoard|Out-Null
   $planned=(& (Join-Path $PSScriptRoot 'waiting-on-todd.ps1') @sync -DispatchLog $absent|Out-String)|ConvertFrom-Json
   Assert-Digest ((@($planned.adds)-join',') -ceq '909232' -and $planned.dryRun) 'synthetic Now issue was not left unassigned by the dry-run sync'
-  $absentBody=&(Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $absent -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+  $absentBody=& $publisher -Tracking 4388 -DryRun -DispatchLog $absent -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
   foreach($control in @(@{name='refused-sync';text=$body},@{name='absent-assignment';text=$absentBody})){
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
-  foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
+  foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& $publisher -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
   $spendUnknown='| Spend today | unknown (daily completeness unavailable) |'
   Assert-Digest ($body.Contains($spendUnknown) -and $body.Contains('| Recorded cost, partial | USD 12.50 (stream-reported) |')) 'a cost row is partial evidence, not complete daily spend'
   $breakerUnknown='| Open breakers | unknown (no current breaker snapshot) |'
   $decisionUnknown='**Open decisions:** unknown (no current decision snapshot).'
   Assert-Digest ($body.Contains($breakerUnknown)) 'an in-tail breaker-open event is not current breaker authority'
   Assert-Digest ($body.Contains($decisionUnknown) -and -not $body.Contains('#4388')) 'identified and unidentified decision filings are not current operator tasks'
-  $deployUnknown='| Real deploy | unknown (no current deploy snapshot)'
-  $deployStamp=$now.AddMinutes(-1).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
-  Assert-Digest ($body.Contains("$deployUnknown; last recorded verification: PASS at $deployStamp |")) 'a recorded deploy outcome must be timestamped history, not current deploy health'
+  $deployUnknown='| Real deploy | unknown (no current deploy snapshot) |'
   $queueUnknown='| Merge queue | unknown (no current queue snapshot) |'
   Assert-Digest ($body.Contains($queueUnknown)) 'a literal enqueue receipt does not establish current queue occupancy'
-  # Copy the real renderer beside a synthetic reducer, isolated from live ownership records.
-  $publisher=Join-Path $root 'digest-publish.ps1'
-  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'digest-publish.ps1') -Destination $publisher
-  @'
-function Get-LiveDispatchOwnership {
-  param($RuntimeRoot,$ContainerRoot,$TempRoot)
-  if($RuntimeRoot -cne $PSScriptRoot -or $ContainerRoot -cne (Split-Path -Parent $PSScriptRoot) -or $TempRoot -cne [IO.Path]::GetTempPath()){throw 'unexpected census roots'}
-  [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'census-calls'),"called`n")
-  $fixture=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'census.json')|ConvertFrom-Json
-  if($fixture.fail){throw 'synthetic census probe failure'}
-  if($fixture.extraOutput){'unexpected ownership output'}
-  $fixture
-}
-'@ | Set-Content -LiteralPath (Join-Path $root 'dispatch-ownership.ps1')
   $ownershipLog=Join-Path $root 'historical-dispatch.jsonl'
   [IO.File]::WriteAllLines($ownershipLog,@(1..105|ForEach-Object{[ordered]@{kind='dispatch';lane="historic-$_";ts=$now.ToString('o')}|ConvertTo-Json -Compress}))
   # Confirmed exact-head fallback receipts lack a literal enqueue row, but
@@ -78,6 +80,18 @@ function Get-LiveDispatchOwnership {
     $after=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
     Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
   }
+  Assert-CensusDigest $census '4 active'
+  $savedLanes=$census.activeLanes
+  $census.activeLanes=@(@{lane='live-1'},@{lane='LIVE-1'},@{lane='live-3'},@{lane='live-4'})
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $census.activeLanes=$savedLanes
+  foreach($code in 'duplicate-live-ownership','future-unclassified-diagnostic') {
+    $census.health.diagnostics=@(@{code=$code})
+    Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  }
+  $census.health.diagnostics=$null
+  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  $census.health.diagnostics=@()
   Assert-CensusDigest $census '4 active'
   $costFixture=Join-Path $root 'cost-controls.jsonl'
   $costToday=$now.ToString('o')
@@ -122,14 +136,14 @@ function Get-LiveDispatchOwnership {
   Assert-CostDigest 'unknown (malformed cost history)'
   $deployLog=Join-Path $root 'deploy-history.jsonl'
   foreach($case in @(
-    @{name='absent';rows=@($rows[0]);expected="$deployUnknown |"},
+    @{name='staging-only';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified';outcome='PASS';note='SYNTHETIC staging-only smoke; actual deployment not checked'}},
+    @{name='absent';rows=@($rows[0])},
     @{name='missing';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified'}},
     @{name='blank';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified';outcome='  '}}
   )){
     [IO.File]::WriteAllLines($deployLog,@($case.rows|ForEach-Object{$_|ConvertTo-Json -Compress}))
     $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $deployLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
-    $expected=if($case.expected){$case.expected}else{"$deployUnknown; last recorded verification: outcome not recorded at $($now.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')) |"}
-    Assert-Digest ($render.Contains($expected)) "$($case.name) deploy evidence must not yield a blank cell or fall back to an older outcome"
+    Assert-Digest ($render.Contains($deployUnknown)) "$($case.name) must report Real deploy unknown without an unbound historical outcome"
     Assert-Digest ($render.Contains('| Lanes | 4 active |')) "$($case.name) deploy evidence suppressed healthy independent ownership"
   }
   $census.extraOutput=$true
@@ -154,6 +168,7 @@ function Get-LiveDispatchOwnership {
   $counts.inactive=4
   $counts.active=0
   $census.activeLanes=@()
+  $census.health.diagnostics=@(@{code='dispatch-owner-exited'})
   Assert-CensusDigest $census '0 active'
   Assert-CensusDigest @{fail=$true} 'unknown (ownership census unavailable)'
   Assert-CensusDigest @{} 'unknown (ownership census incomplete)'
@@ -189,6 +204,6 @@ exit 0
   $calls=@(Get-Content -LiteralPath $postCalls)
   Assert-Digest ($postFailure -eq 'digest post failed: synthetic publish rejected' -and $failureOutput.Count -eq 0 -and $calls.Count -eq 2 -and -not (Test-Path -LiteralPath $calls[1])) 'failed publication was hidden, retried, or left its temporary body'
 
-  [IO.File]::AppendAllText($log,'{malformed'+"`n",[Text.UTF8Encoding]::new($false));$failed=$false;try{& (Join-Path $PSScriptRoot 'digest-publish.ps1') -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-Null}catch{$failed=$true};Assert-Digest $failed 'malformed lifecycle history was rendered as success'
+  [IO.File]::AppendAllText($log,'{malformed'+"`n",[Text.UTF8Encoding]::new($false));$failed=$false;try{& $publisher -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-Null}catch{$failed=$true};Assert-Digest $failed 'malformed lifecycle history was rendered as success'
   Write-Output 'PASS digest renders canonical ownership or unknown and preserves bounded lifecycle, spend and Waiting-on-Todd evidence'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}

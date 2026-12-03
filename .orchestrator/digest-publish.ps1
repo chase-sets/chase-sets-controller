@@ -19,7 +19,12 @@ function Get-DigestLaneText {
   }
   $unknown = 'unknown (ownership census incomplete)'
   if ($census -isnot [pscustomobject] -or $census.health.status -isnot [string] -or
-      $census.health.status -cne 'ok' -or $census.activeLanes -isnot [array]) { return $unknown }
+      $census.health.status -cne 'ok' -or $census.activeLanes -isnot [array] -or
+      $census.health.diagnostics -isnot [array]) { return $unknown }
+  foreach ($diagnostic in $census.health.diagnostics) {
+    if ($diagnostic.code -isnot [string]) { return $unknown }
+  }
+  if ((Get-LaneHealthStatus $census.health.diagnostics) -cne 'ok') { return $unknown }
   $counts = $census.health.counts
   $unresolved = @('legacyLiveOwners', 'lingeringAttempts', 'rejected', 'probeFailures', 'truncated')
   foreach ($name in @('candidates', 'examined', 'active', 'inactive') + $unresolved) {
@@ -29,8 +34,10 @@ function Get-DigestLaneText {
   }
   if ($counts.candidates -ne $counts.examined -or $counts.examined -ne ($counts.active + $counts.inactive) -or
       $counts.active -ne $census.activeLanes.Count) { return $unknown }
+  $lanes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($owner in $census.activeLanes) {
-    if ($owner.lane -isnot [string] -or [string]::IsNullOrWhiteSpace($owner.lane)) { return $unknown }
+    if ($owner.lane -isnot [string] -or [string]::IsNullOrWhiteSpace($owner.lane) -or
+        -not $lanes.Add($owner.lane)) { return $unknown }
   }
   return "$($counts.active) active"
 }
@@ -86,21 +93,13 @@ $rows=Read-DigestRows $dispatchPath 500
 if($rows.Count-eq0){throw 'lifecycle log has no rows'}
 $latest=@($rows|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)[0]
 $laneText=Get-DigestLaneText
-$deploy=@($rows|Where-Object{[string]$_.kind-ceq'deploy-verified'}|Sort-Object{[datetimeoffset]::Parse([string]$_.ts)}-Descending|Select-Object -First 1)
-$deployText='unknown (no current deploy snapshot)'
-if($deploy.Count){
-  $deployStamp=[datetimeoffset]::Parse([string]$deploy[0].ts).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-  $outcome=$deploy[0].outcome
-  if($outcome -isnot [string] -or [string]::IsNullOrWhiteSpace($outcome)){$outcome='outcome not recorded'}
-  $deployText+="; last recorded verification: $outcome at $deployStamp"
-}
 $recordedCost=Get-DigestRecordedCost $costPath ([datetimeoffset]::UtcNow.UtcDateTime.Date)
 $stamp=[datetimeoffset]::Parse([string]$latest.ts).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
 $body=@(
   "**Cycle digest — $stamp**",'', '| | |','|---|---|',
   '| Merge queue | unknown (no current queue snapshot) |',
   "| Lanes | $laneText |",
-  "| Real deploy | $deployText |",
+  '| Real deploy | unknown (no current deploy snapshot) |',
   '| Open breakers | unknown (no current breaker snapshot) |',
   '| Spend today | unknown (daily completeness unavailable) |',
   "| Recorded cost, partial | $recordedCost |",'',
