@@ -36,7 +36,7 @@ $standingRepairLogLockPath = Join-Path $PSScriptRoot "orchestration-log-lock.psm
 $standingRepairLedgerPath = Join-Path $PSScriptRoot "dispatch-log.jsonl"
 # Activated circuit bindings belong to reviewed release bytes, not to caller
 # parameters, PR comments, or machine-local authority files.
-$standingRepairAuthorityJson = '{"schemaVersion":"standing-circuit-repair-authority/v1","circuits":[]}'
+$standingRepairAuthorityJson = '{"schemaVersion":"standing-circuit-repair-authority/v2","circuits":[]}'
 $frontierAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-authority.json"
 $frontierRetryAuthorityPath = Join-Path $PSScriptRoot "breaker-repair-frontier-retry-authority.json"
 $frontierAuthorityIssue = 7476
@@ -3608,21 +3608,26 @@ function Get-StandingRepairCircuit($Breaker) {
     $document = if ($fixtureScenario) { [string]$fixtureScenario.standingAuthorityJson } else { $standingRepairAuthorityJson }
     $doc = ConvertFrom-ClosedJson $document
     if (-not (Test-ExactKeys $doc @('schemaVersion','circuits')) -or
-        $doc.schemaVersion -cne 'standing-circuit-repair-authority/v1' -or $doc.circuits -isnot [Array]) { return $null }
+        $doc.schemaVersion -cne 'standing-circuit-repair-authority/v2' -or $doc.circuits -isnot [Array]) { return $null }
     if ($Breaker.complete -ne $true -or $Breaker.healthy -ne $false -or
         @($Breaker.openRows).Count -ne 1 -or @($Breaker.open).Count -ne 1 -or
         $Breaker.open[0] -cne $Breaker.openRows[0].key -or $Breaker.unpairedClears -ne 0) { return $null }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $match = $null
     foreach ($circuit in $doc.circuits) {
-      if (-not (Test-ExactKeys $circuit @('key','breakerRowSha256','incident','incidentNodeId','repair','repairNodeId','repairBodySha256','configurationSha256')) -or
+      if (-not (Test-ExactKeys $circuit @('key','breakerRowSha256','incident','incidentNodeId','repairPr','repairPrNodeId','repairHead',
+            'originRun','originAttempt','originJob','originHead','configurationSha256')) -or
           $circuit.key -isnot [string] -or $circuit.key -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -or -not $seen.Add($circuit.key) -or
           -not (Test-WholeNumber $circuit.incident 1) -or $circuit.incident -gt [int]::MaxValue -or
-          -not (Test-WholeNumber $circuit.repair 1) -or $circuit.repair -gt [int]::MaxValue -or $circuit.repair -eq $circuit.incident) { return $null }
-      foreach ($field in @('incidentNodeId','repairNodeId')) {
-        if ($circuit[$field] -isnot [string] -or $circuit[$field] -cnotmatch '\AI_[A-Za-z0-9_=-]+\z') { return $null }
+          -not (Test-WholeNumber $circuit.repairPr 1) -or $circuit.repairPr -gt [int]::MaxValue -or $circuit.repairPr -eq $circuit.incident -or
+          -not (Test-WholeNumber $circuit.originRun 1) -or -not (Test-WholeNumber $circuit.originJob 1) -or
+          -not (Test-WholeNumber $circuit.originAttempt 1) -or $circuit.originAttempt -gt [int]::MaxValue -or
+          $circuit.incidentNodeId -isnot [string] -or $circuit.incidentNodeId -cnotmatch '\AI_[A-Za-z0-9_=-]+\z' -or
+          $circuit.repairPrNodeId -isnot [string] -or $circuit.repairPrNodeId -cnotmatch '\APR_[A-Za-z0-9_=-]+\z') { return $null }
+      foreach ($field in @('originHead','repairHead')) {
+        if ($circuit[$field] -isnot [string] -or $circuit[$field] -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
       }
-      foreach ($field in @('breakerRowSha256','repairBodySha256','configurationSha256')) {
+      foreach ($field in @('breakerRowSha256','configurationSha256')) {
         if ($circuit[$field] -isnot [string] -or $circuit[$field] -cnotmatch '\A[a-f0-9]{64}\z') { return $null }
       }
       if ($circuit.key -ceq $Breaker.openRows[0].key -and $circuit.breakerRowSha256 -ceq $Breaker.openRows[0].rowSha256) { $match = $circuit }
@@ -3631,19 +3636,54 @@ function Get-StandingRepairCircuit($Breaker) {
   } catch { return $null }
 }
 
+function Test-StandingRepairOrigin($Circuit, $Origin, $BreakerRow) {
+  $run = $Origin.run
+  $job = $Origin.job
+  if ($run.head_sha -isnot [string] -or $run.repository.full_name -isnot [string] -or
+      $run.path -isnot [string] -or $run.event -isnot [string] -or
+      $run.status -isnot [string] -or $run.conclusion -isnot [string] -or
+      $job.head_sha -isnot [string] -or $job.name -isnot [string] -or
+      $job.status -isnot [string] -or $job.conclusion -isnot [string] -or
+      $job.completed_at -isnot [string] -or $BreakerRow.openTs -isnot [string]) { return $false }
+  $jobEnd = ConvertTo-ReviewInstant ([string]$job.completed_at)
+  $opened = ConvertTo-ReviewInstant ([string]$BreakerRow.openTs)
+  return (Test-WholeNumber $run.id 1) -and $run.id -eq $Circuit.originRun -and
+    (Test-WholeNumber $run.run_attempt 1) -and $run.run_attempt -eq $Circuit.originAttempt -and
+    $run.head_sha -ceq $Circuit.originHead -and $run.repository.full_name -ceq $Repository -and
+    $run.path -ceq '.github/workflows/platform-production.yml' -and $run.event -ceq 'workflow_dispatch' -and
+    $run.status -ceq 'completed' -and $run.conclusion -ceq 'failure' -and
+    (Test-WholeNumber $job.id 1) -and $job.id -eq $Circuit.originJob -and
+    (Test-WholeNumber $job.run_id 1) -and $job.run_id -eq $Circuit.originRun -and
+    (Test-WholeNumber $job.run_attempt 1) -and $job.run_attempt -eq $Circuit.originAttempt -and
+    $job.head_sha -ceq $Circuit.originHead -and $job.name -ceq 'Deploy Production' -and
+    $job.status -ceq 'completed' -and $job.conclusion -ceq 'failure' -and
+    $null -ne $jobEnd -and $null -ne $opened -and $jobEnd -le $opened
+}
+
+function Test-StandingRepairReference($Circuit, $Incident, $Pull, $ClosingIssues) {
+  if ($Incident.id -isnot [string] -or $Incident.id -cne $Circuit.incidentNodeId -or -not (Test-WholeNumber $Incident.number 1) -or
+      $Incident.number -ne $Circuit.incident -or $Incident.state -isnot [string] -or $Incident.state -cne 'OPEN' -or
+      $Incident.body -isnot [string] -or $Pull.body -isnot [string] -or
+      @($ClosingIssues | Where-Object { $_.number -eq $Circuit.incident }).Count -ne 0) { return $false }
+  $runUrl = [regex]::Escape("https://github.com/$Repository/actions/runs/$($Circuit.originRun)")
+  $issueUrl = [regex]::Escape("https://github.com/$Repository/issues/$($Circuit.incident)")
+  return $Incident.body -cmatch ($runUrl + '(?![0-9A-Za-z_/-])') -and
+    [regex]::Matches($Pull.body, $issueUrl + '(?![0-9A-Za-z_/-])').Count -eq 1 -and
+    @($Pull.body -split '\r?\n' | Where-Object { $_ -cmatch ('\ARefs \[[^\r\n]+\]\(' + $issueUrl + '\)\.?\z') }).Count -eq 1
+}
+
 function Get-StandingRepairProviderObservation($Circuit, [string]$Head, [bool]$Audit) {
   $query = @'
-query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$repair:Int!){repository(owner:$owner,name:$name){
+query($owner:String!,$name:String!,$pr:Int!,$incident:Int!){repository(owner:$owner,name:$name){
   autoMergeAllowed mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed viewerPermission
   defaultBranchRef{name target{... on Commit{oid}}}
   mergeQueue(branch:"main"){configuration{mergeMethod maximumEntriesToBuild maximumEntriesToMerge minimumEntriesToMerge minimumEntriesToMergeWaitTime checkResponseTimeout mergingStrategy}}
-  pullRequest(number:$pr){id number state isDraft headRefOid baseRefName isCrossRepository mergeable mergeQueueEntry{id}}
-  incident:issue(number:$incident){id number state}
-  repair:issue(number:$repair){id number state body}
+  pullRequest(number:$pr){id number state isDraft headRefOid baseRefName isCrossRepository mergeable mergeQueueEntry{id} body}
+  incident:issue(number:$incident){id number state body}
 }}
 '@
   $owner, $name = $Repository.Split('/')
-  $variables = @{ owner = $owner; name = $name; pr = $Pr; incident = $Circuit.incident; repair = $Circuit.repair }
+  $variables = @{ owner = $owner; name = $name; pr = $Pr; incident = $Circuit.incident }
   $before = Invoke-GhGraphQl $query $variables
   $repo = $before.payload.data.repository
   if (-not $before.complete -or $null -eq $repo -or $null -eq $repo.mergeQueue.configuration -or
@@ -3652,6 +3692,9 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$repair:Int!){reposit
   if ($base -cnotmatch '\A[a-f0-9]{40}\z') { return $null }
   $compare = Invoke-GhRestJson @("repos/$Repository/compare/$base...${Head}")
   if (-not $compare.complete) { return $null }
+  $originRun = Invoke-GhRestJson @("repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)")
+  $originJob = Invoke-GhRestJson @("repos/$Repository/actions/jobs/$($Circuit.originJob)")
+  if (-not $originRun.complete -or -not $originJob.complete) { return $null }
   $open = Get-FrontierOpenPullRequests
   if (-not $open.complete) { return $null }
   $queue = Get-FrontierQueue
@@ -3667,7 +3710,7 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$repair:Int!){reposit
   [ordered]@{
     complete = $true; pull = $repo.pullRequest; defaultBranch = $repo.defaultBranchRef
     compare = $compare.value
-    incident = $repo.incident; repair = $repo.repair; open = $open; queue = $queue
+    incident = $repo.incident; origin = @{ run = $originRun.value; job = $originJob.value }; open = $open; queue = $queue
     configuration = $configuration; history = $history
   }
 }
@@ -3703,14 +3746,11 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   )
   $native = $data.pull
   $inc = $data.incident
-  $repair = $data.repair
-  $marker = "Repairs circuit: https://github.com/$Repository/issues/$($circuit.incident)"
-  $issue = @($pull.closingIssues | Where-Object { $_.number -eq $circuit.repair -and $_.state -ceq 'OPEN' })
   $conjuncts = [ordered]@{
     exactReviewAndBase = $exact
     canonicalHistory = $canonicalInput
     nativeCandidate = $data.complete -eq $true -and
-      (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','isCrossRepository','mergeable','mergeQueueEntry')) -and
+      (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','isCrossRepository','mergeable','mergeQueueEntry','body')) -and
       $native.id -ceq $pull.id -and (Test-WholeNumber $native.number 1) -and $native.number -eq $Pr -and
       $native.state -ceq 'OPEN' -and $native.isDraft -is [bool] -and -not $native.isDraft -and
       $native.isCrossRepository -is [bool] -and -not $native.isCrossRepository -and
@@ -3718,13 +3758,10 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       $data.defaultBranch.name -ceq 'main' -and $data.defaultBranch.target.oid -ceq $base -and
       $data.compare.base_commit.sha -ceq $base -and $data.compare.merge_base_commit.sha -ceq $base -and
       $data.compare.status -ceq 'ahead'
-    incidentAndRepair = $inc.id -ceq $circuit.incidentNodeId -and (Test-WholeNumber $inc.number 1) -and
-      $inc.number -eq $circuit.incident -and $inc.state -ceq 'OPEN' -and
-      $repair.id -ceq $circuit.repairNodeId -and (Test-WholeNumber $repair.number 1) -and
-      $repair.number -eq $circuit.repair -and $repair.state -ceq 'OPEN' -and
-      $issue.Count -eq 1 -and $repair.body -is [string] -and (Get-BodySha256 $repair.body) -ceq $circuit.repairBodySha256 -and
-      @($repair.body -split '\r?\n' | Where-Object { $_ -ceq $marker }).Count -eq 1 -and
-      @($pull.closingIssues | Where-Object { $_.number -eq $circuit.incident }).Count -eq 0
+    incidentAndRepair = $Pr -eq $circuit.repairPr -and $pull.id -ceq $circuit.repairPrNodeId -and
+      $head -ceq $circuit.repairHead -and
+      (Test-StandingRepairOrigin $circuit $data.origin $Observation.breaker.openRows[0]) -and
+      (Test-StandingRepairReference $circuit $inc $native $pull.closingIssues)
     conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
       $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and $collisions.Count -eq 0
     configuration = (Test-FrontierConfiguration $data.configuration) -and $data.configuration.sha256 -ceq $circuit.configurationSha256
@@ -3761,9 +3798,9 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       receipt = $Review.latest.receiptIdentity
     }
     admission = [ordered]@{
-      schemaVersion = 'standing-circuit-repair-admission/v1'
+      schemaVersion = 'standing-circuit-repair-admission/v2'
       decision = if ($admitted) { 'STANDING_CIRCUIT_REPAIR' } else { 'STANDING_CIRCUIT_REPAIR_REFUSED' }
-      circuit = [ordered]@{ key = $circuit.key; breakerRowSha256 = $circuit.breakerRowSha256; incident = $circuit.incident; repair = $circuit.repair }
+      circuit = [ordered]@{ key = $circuit.key; breakerRowSha256 = $circuit.breakerRowSha256; incident = $circuit.incident; repairPr = $circuit.repairPr }
       conjuncts = $conjuncts; queuePredicates = $queuePredicates; collisions = $collisions
       priorQueueSourceProved = -not $audit -and $data.history.groups.Count -gt 0 -and $Observation.queueSources.complete -eq $true -and
         (Test-RepairQueueHistorySource $data.history $Observation.queueSources.bindings $Pr $pull.id $head)

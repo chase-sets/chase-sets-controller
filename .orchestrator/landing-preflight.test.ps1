@@ -2522,9 +2522,19 @@ function Test-StandingRepairApply {
   $observation = New-ScopeBreakerObservation $null
   $observation.breaker = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $path)
   $observation.pr.baseHead = $repairBase
-  $observation.pr.closingIssues[0].number = 900114
+  $observation.pr.closingIssues = @()
   $observation.pr.checks = @((New-SyntheticRequiredCheckProjection 7000 '2026-12-02T15:00:00Z'))
-  $body = "Synthetic fix`nRepairs circuit: https://github.com/chase-sets/chase-sets/issues/900113"
+  $body = "Synthetic fix`nRefs [Incident [synthetic]](https://github.com/chase-sets/chase-sets/issues/900113)."
+  $originHead = 'e' * 40
+  $originRun = [ordered]@{
+    id = 900116; run_attempt = 1; head_sha = $originHead; path = '.github/workflows/platform-production.yml'
+    event = 'workflow_dispatch'; status = 'completed'; conclusion = 'failure'; repository = @{ full_name = 'chase-sets/chase-sets' }
+  }
+  $originJob = [ordered]@{
+    id = 900117; run_id = $originRun.id; run_attempt = 1; head_sha = $originHead
+    name = 'Deploy Production'; status = 'completed'; conclusion = 'failure'
+    completed_at = ([datetimeoffset]::Parse($opening.ts)).AddMinutes(-1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  }
   $entry = [ordered]@{
     id = 'MQE_SYNTHETIC_STANDING'; position = 1; state = 'AWAITING_CHECKS'; solo = $false; jump = $false
     baseCommit = @{ oid = $repairBase }; headCommit = @{ oid = $repairHead }
@@ -2532,11 +2542,11 @@ function Test-StandingRepairApply {
   }
   $observation.standingRepair = [ordered]@{
     complete = $true
-    pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null }
+    pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null; body = $body }
     defaultBranch = @{ name = 'main'; target = @{ oid = $repairBase } }
     compare = @{ base_commit = @{sha = $repairBase}; merge_base_commit = @{sha = $repairBase}; status = 'ahead' }
-    incident = @{ id = 'I_SYNTHETIC_STANDING_INCIDENT'; number = 900113; state = 'OPEN' }
-    repair = @{ id = 'I_SYNTHETIC_STANDING_REPAIR'; number = 900114; state = 'OPEN'; body = $body }
+    incident = @{ id = 'I_SYNTHETIC_STANDING_INCIDENT'; number = 900113; state = 'OPEN'; body = 'Origin: https://github.com/chase-sets/chase-sets/actions/runs/900116' }
+    origin = @{ run = $originRun; job = $originJob }
     open = @{ complete = $true; pullRequests = @(
         @{ number = 6254; id = $observation.pr.id; headOid = $headA; isDraft = $false; autoMerge = $false; files = @('scripts/addons.mjs','scripts/addons.test.mjs') },
         @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs') }
@@ -2546,11 +2556,12 @@ function Test-StandingRepairApply {
     history = @{ complete = $true; groups = @() }
   }
   $record = [ordered]@{
-    schemaVersion = 'standing-circuit-repair-authority/v1'
+    schemaVersion = 'standing-circuit-repair-authority/v2'
     circuits = @([ordered]@{
         key = $observation.breaker.openRows[0].key; breakerRowSha256 = $observation.breaker.openRows[0].rowSha256
         incident = 900113; incidentNodeId = 'I_SYNTHETIC_STANDING_INCIDENT'
-        repair = 900114; repairNodeId = 'I_SYNTHETIC_STANDING_REPAIR'; repairBodySha256 = Get-TestSha256 $body
+        repairPr = 6254; repairPrNodeId = $observation.pr.id; repairHead = $headA
+        originRun = $originRun.id; originAttempt = 1; originJob = $originJob.id; originHead = $originHead
         configurationSha256 = $observation.standingRepair.configuration.sha256
       })
   }
@@ -2585,7 +2596,23 @@ function Test-StandingRepairApply {
   $badRecord.circuits[0].breakerRowSha256 = 'f' * 64
   $wrongBinding.standingAuthorityJson = $badRecord | ConvertTo-Json -Depth 8 -Compress
   $moved = Copy-TestValue $positive
-  $moved.observations[1].standingRepair.repair.body += "`nchanged"
+  $moved.observations[1].standingRepair.pull.body = 'Refs changed'
+  $wrongRef = Copy-TestValue $positive
+  $wrongRef.observations[0].standingRepair.pull.body = $body -replace '/900113', '/900119'
+  $closingRef = Copy-TestValue $positive
+  $closingRef.observations[0].pr.closingIssues = @(@{ number = 900113; state = 'OPEN'; blockersComplete = $true; blockers = @() })
+  $duplicateRef = Copy-TestValue $positive
+  $duplicateRef.observations[0].standingRepair.pull.body = "$body`n$body"
+  $wrongAttempt = Copy-TestValue $positive
+  $wrongAttempt.observations[0].standingRepair.origin.job.run_attempt = 2
+  $lateOrigin = Copy-TestValue $positive
+  $lateOrigin.observations[0].standingRepair.origin.job.completed_at = ([datetimeoffset]::Parse($opening.ts)).AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  $malformedOrigin = Copy-TestValue $positive
+  $malformedOrigin.observations[0].standingRepair.origin.run.head_sha = @($originHead)
+  $wrongHead = Copy-TestValue $positive
+  $badHeadRecord = Copy-TestValue $record
+  $badHeadRecord.circuits[0].repairHead = $headB
+  $wrongHead.standingAuthorityJson = $badHeadRecord | ConvertTo-Json -Depth 8 -Compress
   $closedIncident = Copy-TestValue $positive
   $closedIncident.observations[0].standingRepair.incident.state = 'CLOSED'
   $queueOccupied = Copy-TestValue $positive
@@ -2600,6 +2627,8 @@ function Test-StandingRepairApply {
   $auditWrongEntry.observations[2].pr.mergeQueueEntryId = 'MQE_OTHER'
   $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
     wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
+    wrongRef = $wrongRef; closingRef = $closingRef; duplicateRef = $duplicateRef
+    wrongAttempt = $wrongAttempt; lateOrigin = $lateOrigin; malformedOrigin = $malformedOrigin; wrongHead = $wrongHead
     replay = $replay; unknownEntry = $unknownEntry; auditCollision = $auditCollision; auditWrongEntry = $auditWrongEntry }
   $cases = @(
     @{ name = 'positive'; action = 'Apply'; reason = 'ENQUEUE_CONFIRMED'; mutations = 1; audit = 'confirmed' },
@@ -2611,6 +2640,13 @@ function Test-StandingRepairApply {
     @{ name = 'boundPrior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved'; bound = $true },
     @{ name = 'wrongBinding'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
     @{ name = 'moved'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+    @{ name = 'wrongRef'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'closingRef'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'duplicateRef'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'wrongAttempt'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'lateOrigin'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'malformedOrigin'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'wrongHead'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
     @{ name = 'closedIncident'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
     @{ name = 'queueOccupied'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'queue' },
     @{ name = 'replay'; action = 'Apply'; reason = 'REPAIR_RESERVATION_ALREADY_CONSUMED'; mutations = 0 },
