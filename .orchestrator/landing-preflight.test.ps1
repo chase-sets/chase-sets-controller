@@ -2581,12 +2581,12 @@ function Test-RepairQueueWorkflowHistory {
   Write-Output 'PASS repair history confirms exact workflow attempts and rejects changed timeline or attempt evidence'
 }
 
-function Test-StandingRepairNativeCollector($Observation, $Circuit) {
+function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$ClosingReads) {
   $Pr = $Circuit.repairPr
   $data = $Observation.standingRepair
   $compareEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($Circuit.repairHead)"
   $preview = @{ id = 'PR_SYNTHETIC_PREVIEW'; number = 900114; state = 'OPEN'; isDraft = $true; headRefOid = 'f' * 40
-    baseRefName = 'main'; isCrossRepository = $false; mergeable = 'MERGEABLE' }
+    baseRefName = 'main'; baseRefOid = '1' * 40; isCrossRepository = $false; mergeable = 'MERGEABLE' }
   $previewEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($preview.headRefOid)"
   $runEndpoint = "repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)"
   $jobEndpoint = "repos/$Repository/actions/jobs/$($Circuit.originJob)"
@@ -2606,7 +2606,10 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     @{ name = 'different attempt'; wrongAttempt = $true; graphReads = 2; historyReads = 1; originMismatch = $true },
     @{ name = 'exact peer compare'; peer = $true; graphReads = 2; historyReads = 1; accepted = $true },
     @{ name = 'peer compare transport failure'; peer = $true; omit = $previewEndpoint; graphReads = 2; historyReads = 1; accepted = $true },
-    @{ name = 'peer head changed'; peer = $true; changed = 'peer'; graphReads = 2; historyReads = 1 }
+    @{ name = 'peer head changed'; peer = $true; changed = 'peer'; graphReads = 2; historyReads = 1 },
+    @{ name = 'closingBooleanArray'; closingEdit = 'boolean'; graphReads = 2; historyReads = 1 },
+    @{ name = 'closingBaseOidArray'; closingEdit = 'base'; graphReads = 2; historyReads = 1 },
+    @{ name = 'closingRosterBaseOidArray'; closingEdit = 'roster'; graphReads = 1; historyReads = 0 }
   )
   function Get-StandingRunbookOverlapPolicy($Subject) {
     if ($case.peer -and $Subject.repairHead -ceq $Circuit.repairHead) {
@@ -2614,6 +2617,29 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     }
   }
   function Invoke-GhGraphQl([string]$Query, [hashtable]$Variables) {
+    if ($Query -cmatch 'pullRequests\(first:100') {
+      $calls.roster++
+      $nodes = @($data.open.pullRequests | ForEach-Object {
+        @{ id = $_.id; number = $_.number; state = 'OPEN'; isDraft = $_.isDraft; headRefOid = $_.headOid
+          baseRefName = 'main'; baseRefOid = $_.baseOid ?? $data.pull.baseRefOid; autoMergeRequest = $null }
+      })
+      if ($calls.roster -eq 2 -and $case.closingEdit -ceq 'roster') {
+        $nodes[0].baseRefOid = @($nodes[0].baseRefOid)
+      }
+      $connection = @{ totalCount = $nodes.Count; pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = $nodes }
+      $payload = @{ data = @{ repository = @{ pullRequests = $connection } } } | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+      return @{ complete = $true; payload = $payload }
+    }
+    if ($Query -cmatch 'files\(first:100') {
+      $calls.files++
+      $row = $data.open.pullRequests | Where-Object number -eq $Variables.pr
+      Assert-True ($null -ne $row) 'standing roster reads files only for listed fixture revisions'
+      $files = @($row.files | ForEach-Object { @{path = $_} })
+      $pull = @{ id = $row.id; number = $row.number; state = 'OPEN'; headRefOid = $row.headOid
+        baseRefName = 'main'; baseRefOid = $row.baseOid ?? $data.pull.baseRefOid
+        files = @{ totalCount = $files.Count; pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = $files } }
+      return @{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = $pull } } } }
+    }
     $calls.graph++
     Assert-True ($Query -cmatch 'pullRequest\(number:\$pr\)\{[^}]*headRefOid baseRefName baseRefOid' -and
       $Query -cmatch 'incident:issue\(number:\$incident\)\{id number state body\}' -and
@@ -2623,6 +2649,8 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     $snapshot = Copy-TestValue $repo
     if ($calls.graph -eq 2 -and $case.changed -eq 'head') { $snapshot.pullRequest.headRefOid = $headB }
     if ($calls.graph -eq 2 -and $case.changed -eq 'incident') { $snapshot.incident.state = 'CLOSED' }
+    if ($calls.graph -eq 2 -and $case.closingEdit -ceq 'boolean') { $snapshot.autoMergeAllowed = @($snapshot.autoMergeAllowed) }
+    if ($calls.graph -eq 2 -and $case.closingEdit -ceq 'base') { $snapshot.pullRequest.baseRefOid = @($snapshot.pullRequest.baseRefOid) }
     Assert-True ($Variables.observePeer -eq [bool]$case.peer) 'collector only requests the peer on the exact overlap route'
     if ($case.peer) {
       Assert-True ($Variables.peer -eq $preview.number -and
@@ -2630,7 +2658,8 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
       $snapshot.overlapPull = Copy-TestValue $preview
       if ($calls.graph -eq 2 -and $case.changed -eq 'peer') { $snapshot.overlapPull.headRefOid = $headB }
     }
-    @{ complete = $true; payload = @{ data = @{ repository = $snapshot } } }
+    $payload = @{ data = @{ repository = $snapshot } } | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+    @{ complete = $true; payload = $payload }
   }
   function Invoke-ExternalProcess([string]$Command, [string[]]$Arguments) {
     Assert-True ($Command -ceq $GhCommand -and $Arguments.Count -eq 2 -and $Arguments[0] -ceq 'api') 'collector uses read-only exact REST endpoints only'
@@ -2639,7 +2668,7 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     if ($endpoint -ceq $case.omit) { return @{ exitCode = 2; stdout = '' } }
     $value = switch -CaseSensitive ($endpoint) {
       $compareEndpoint { $data.compare }
-      $previewEndpoint { @{ status = 'diverged'; fixture = 'peer compare' } }
+      $previewEndpoint { @{ status = 'diverged'; merge_base_commit = @{ sha = '2' * 40 } } }
       $runEndpoint { $data.origin.run }
       $jobEndpoint {
         $job = Copy-TestValue $data.origin.job
@@ -2650,7 +2679,6 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     }
     @{ exitCode = 0; stdout = ($value | ConvertTo-Json -Depth 8 -Compress) }
   }
-  function Get-FrontierOpenPullRequests { $data.open }
   function Get-FrontierQueue { $data.queue }
   function Get-FrontierConfiguration($RepoFields, $Open) { $data.configuration }
   function Get-RepairQueueWorkflowHistory($Number, $NodeId, $Head, $Through) {
@@ -2660,19 +2688,25 @@ function Test-StandingRepairNativeCollector($Observation, $Circuit) {
     $data.history
   }
   foreach ($case in $cases) {
-    $calls = @{ graph = 0; rest = [Collections.Generic.List[string]]::new(); history = 0 }
+    $calls = @{ graph = 0; roster = 0; files = 0; rest = [Collections.Generic.List[string]]::new(); history = 0 }
     $result = Get-StandingRepairProviderObservation $Circuit $Circuit.repairHead ([bool]$case.audit)
+    if ($case.closingEdit) { $ClosingReads[$case.name] = $result }
     $expectedEndpoints = @($compareEndpoint)
     if ($case.peer) { $expectedEndpoints += $previewEndpoint }
     $expectedEndpoints += @($runEndpoint, $jobEndpoint)
+    $expectedRoster = if ($case.omit -cin @($runEndpoint,$jobEndpoint)) { 0 } else { 2 }
     Assert-True ($calls.graph -eq $case.graphReads -and $calls.history -eq $case.historyReads -and
+      $calls.roster -eq $expectedRoster -and $calls.files -eq ($expectedRoster / 2 * $data.open.pullRequests.Count) -and
       ($calls.rest -join '|') -ceq ($expectedEndpoints -join '|')) "standing native collection inputs: $($case.name)"
     if ($case.accepted -or $case.originMismatch) {
       $bound = Test-StandingRepairOrigin $Circuit $result.origin $Observation.breaker.openRows[0]
       Assert-True ($result.complete -eq $true -and $bound -eq [bool]$case.accepted -and
         (Test-StandingRepairReference $Circuit $result.incident $result.pull @()) -and
         ($null -eq $result.history) -eq [bool]$case.audit -and
-        ($null -ne $result.overlapCompare) -eq [bool]($case.peer -and -not $case.omit)) "standing native collection bound evidence: $($case.name)"
+        ($null -ne $result.overlapCompare) -eq [bool]($case.peer -and -not $case.omit) -and
+        (-not $case.peer -or ($result.overlapPull.baseRefOid -ceq $preview.baseRefOid -and
+          $result.overlapPull.baseRefOid -cne $Observation.pr.baseHead -and
+          $result.overlapPull.baseRefOid -cne $result.overlapCompare.merge_base_commit.sha))) "standing native collection bound evidence: $($case.name)"
     } else {
       Assert-True ($null -eq $result) "standing native collector failed open: $($case.name)"
     }
@@ -2817,7 +2851,8 @@ function Test-StandingRepairApply {
         configurationSha256 = $observation.standingRepair.configuration.sha256
       })
   }
-  Test-StandingRepairNativeCollector $observation $record.circuits[0]
+  $closingReads = @{}
+  Test-StandingRepairNativeCollector $observation $record.circuits[0] $closingReads
   $originReference = $observation.standingRepair.incident.body
   foreach ($suffix in @('/attempts/1', '/attempts/2', '/attempts/10', '/artifacts')) {
     $incident = Copy-TestValue $observation.standingRepair.incident
@@ -2964,6 +2999,12 @@ function Test-StandingRepairApply {
     $scenario.standingAuthorityJson = $policyRecord | ConvertTo-Json -Depth 8 -Compress
     $scenarios[$configurationCase.name] = $scenario
     $cases += @{ name = $configurationCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'configuration' }
+  }
+  foreach ($name in $closingReads.Keys) {
+    $scenario = Copy-TestValue $positive
+    $scenario.observations[0].standingRepair = $closingReads[$name]
+    $scenarios[$name] = $scenario
+    $cases += @{ name = $name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' }
   }
   $fixturePath = Write-JsonFixture 'standing-repair-apply.json' @{ schema = 'landing-preflight-fixture/v1'; scenarios = $scenarios }
   foreach ($case in $cases) {

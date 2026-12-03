@@ -642,7 +642,7 @@ function Test-ExactKeys($Value, [string[]]$Expected) {
   return $true
 }
 
-function ConvertTo-CanonicalJson($Value) {
+function ConvertTo-CanonicalJson($Value, [switch]$PreserveShape) {
   if ($null -eq $Value) { return "null" }
   if ($Value -is [bool]) { return $(if ($Value) { "true" } else { "false" }) }
   if ($Value -is [string]) { return [System.Text.Json.JsonSerializer]::Serialize([string]$Value, [System.Text.Json.JsonSerializerOptions]::new()) }
@@ -655,19 +655,21 @@ function ConvertTo-CanonicalJson($Value) {
     $keys = [string[]]@(Get-ObjectKeys $Value)
     [Array]::Sort($keys, [StringComparer]::Ordinal)
     $members = foreach ($key in $keys) {
-      ([System.Text.Json.JsonSerializer]::Serialize($key, [System.Text.Json.JsonSerializerOptions]::new())) + ":" + (ConvertTo-CanonicalJson (Get-ObjectValue $Value $key))
+      if ($PreserveShape) { $field = Get-StandingNativeField $Value $key }
+      else { $field = Get-ObjectValue $Value $key }
+      ([System.Text.Json.JsonSerializer]::Serialize($key, [System.Text.Json.JsonSerializerOptions]::new())) + ":" + (ConvertTo-CanonicalJson $field -PreserveShape:$PreserveShape)
     }
     return "{" + ($members -join ",") + "}"
   }
   if ($Value -is [Collections.IEnumerable]) {
-    $items = foreach ($item in $Value) { ConvertTo-CanonicalJson $item }
+    $items = foreach ($item in $Value) { ConvertTo-CanonicalJson $item -PreserveShape:$PreserveShape }
     return "[" + ($items -join ",") + "]"
   }
   throw "unsupported canonical value"
 }
 
-function Get-CanonicalSha256($Value) {
-  Get-Sha256 ([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-CanonicalJson $Value)))
+function Get-CanonicalSha256($Value, [switch]$PreserveShape) {
+  Get-Sha256 ([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-CanonicalJson $Value -PreserveShape:$PreserveShape)))
 }
 
 function Get-ConfigurationSha256($Value) {
@@ -1909,7 +1911,8 @@ query($owner:String!,$name:String!,$cursor:String){
   }
   if ($ExactRevision) {
     $after = Get-PagedGraphConnection $query $variables $selector
-    if (-not $after.complete -or (Get-CanonicalSha256 $connection.nodes) -cne (Get-CanonicalSha256 $after.nodes)) {
+    if (-not $after.complete -or (Get-CanonicalSha256 $connection.nodes -PreserveShape) -cne
+        (Get-CanonicalSha256 $after.nodes -PreserveShape)) {
       return [ordered]@{ complete = $false; pullRequests = @() }
     }
   }
@@ -4013,7 +4016,8 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!,$peer:Int!,$observePe
   } $open -StandingRepair
   $history = if (-not $Audit) { Get-RepairQueueWorkflowHistory $Pr $repo.pullRequest.id $Head ([datetimeoffset]::UtcNow) }
   $after = Invoke-GhGraphQl $query $variables
-  if (-not $after.complete -or (Get-CanonicalSha256 $repo) -cne (Get-CanonicalSha256 $after.payload.data.repository)) { return $null }
+  if (-not $after.complete -or (Get-CanonicalSha256 $repo -PreserveShape) -cne
+      (Get-CanonicalSha256 $after.payload.data.repository -PreserveShape)) { return $null }
   [ordered]@{
     complete = $true; pull = $repo.pullRequest; defaultBranch = $repo.defaultBranchRef
     compare = $compare.value
