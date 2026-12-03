@@ -1501,6 +1501,10 @@ query($owner:String!, $name:String!, $pr:Int!, $cursor:String) {
 
   $history = Read-ExactHeadReviewHistory -Path $HistoryPath -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes
   $breaker = Get-PipelineBreakerObservation $history
+  $queueSources = if ((Get-StandingRepairCircuit $breaker) -and
+      [IO.Path]::GetFullPath($HistoryPath) -ceq [IO.Path]::GetFullPath($standingRepairLedgerPath)) {
+    Get-RepairQueueLedgerBindings $history $Pr ([string]$pull.id) ([string]$pull.headRefOid)
+  }
   [pscustomobject][ordered]@{
     complete = $closingComplete -and $checksComplete -and $deploy.complete -and $breaker.complete
     reason = if (-not $closingComplete) {
@@ -1538,6 +1542,7 @@ query($owner:String!, $name:String!, $pr:Int!, $cursor:String) {
     }
     deploy = $deploy
     breaker = $breaker
+    queueSources = $queueSources
     changeScope = $changeScope
   }
 }
@@ -2212,6 +2217,48 @@ function Get-RepairQueueWorkflowHistory([int]$Number, [string]$NodeId, [string]$
   $history
 }
 
+function Test-RepairQueueBindingShape($Binding) {
+  (Test-ExactKeys $Binding @('pr','prNodeId','sourceOid','queueEntryId','baseOid','groupOid','enqueuedAt')) -and
+    (Test-WholeNumber $Binding.pr 1) -and $Binding.pr -le [int]::MaxValue -and
+    $Binding.prNodeId -is [string] -and $Binding.prNodeId -cmatch '\A[A-Za-z0-9_=-]+\z' -and
+    $Binding.queueEntryId -is [string] -and $Binding.queueEntryId -cmatch '\A[A-Za-z0-9_=-]+\z' -and
+    $Binding.sourceOid -is [string] -and $Binding.sourceOid -cmatch '\A[a-f0-9]{40}\z' -and
+    $Binding.baseOid -is [string] -and $Binding.baseOid -cmatch '\A[a-f0-9]{40}\z' -and
+    $Binding.groupOid -is [string] -and $Binding.groupOid -cmatch '\A[a-f0-9]{40}\z' -and
+    $Binding.groupOid -cnotin @($Binding.baseOid, $Binding.sourceOid) -and
+    (Test-RequiredCheckInstant $Binding.enqueuedAt)
+}
+
+function Get-RepairQueueLedgerBindings($History, [int]$Number, [string]$NodeId, [string]$SourceOid) {
+  $unknown = [ordered]@{ complete = $false; bindings = @() }
+  if ($History.complete -isnot [bool] -or -not $History.complete -or $History.rows -isnot [Array] -or
+      $Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $SourceOid -cnotmatch '\A[a-f0-9]{40}\z') {
+    return $unknown
+  }
+  $bindings = [Collections.Generic.List[object]]::new()
+  $entryIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $groupOids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($entry in $History.rows) {
+    $row = $entry.value
+    if ([string]$row.kind -ine 'queue-source-observed' -and
+        [string]$row.schemaVersion -ine 'queue-source-observed/v1') { continue }
+    if (-not (Test-ExactKeys $row @('ts','kind','schemaVersion','repository','binding')) -or
+        $row.kind -isnot [string] -or $row.kind -cne 'queue-source-observed' -or
+        $row.schemaVersion -isnot [string] -or $row.schemaVersion -cne 'queue-source-observed/v1' -or
+        $row.repository -isnot [string] -or $row.repository -cne 'chase-sets/chase-sets' -or
+        -not (Test-RequiredCheckInstant $row.ts) -or -not (Test-RepairQueueBindingShape $row.binding)) { return $unknown }
+    $binding = $row.binding
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    if ([datetimeoffset]::Parse($row.ts, $culture) -lt [datetimeoffset]::Parse($binding.enqueuedAt, $culture) -or
+        -not $entryIds.Add($binding.queueEntryId) -or -not $groupOids.Add($binding.groupOid)) { return $unknown }
+    $numberMatches = $binding.pr -eq $Number
+    $nodeMatches = $binding.prNodeId -ceq $NodeId
+    if ($numberMatches -ne $nodeMatches) { return $unknown }
+    if ($numberMatches -and $binding.sourceOid -ceq $SourceOid) { $bindings.Add($binding) }
+  }
+  [ordered]@{ complete = $true; bindings = $bindings.ToArray() }
+}
+
 function Test-RepairQueueHistorySource($History, $Bindings, [int]$Number, [string]$NodeId, [string]$SourceOid) {
   if ($Number -lt 1 -or $NodeId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or $SourceOid -cnotmatch '\A[a-f0-9]{40}\z' -or
       $History.complete -isnot [bool] -or -not $History.complete -or $History.groups -isnot [Array] -or
@@ -2221,15 +2268,8 @@ function Test-RepairQueueHistorySource($History, $Bindings, [int]$Number, [strin
   $byGroup = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
   $entryIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($binding in $Bindings) {
-    if (-not (Test-ExactKeys $binding @('pr','prNodeId','sourceOid','queueEntryId','baseOid','groupOid','enqueuedAt')) -or
-        -not (Test-WholeNumber $binding.pr 1) -or $binding.pr -ne $Number -or
-        $binding.prNodeId -isnot [string] -or $binding.prNodeId -cne $NodeId -or
-        $binding.sourceOid -isnot [string] -or $binding.sourceOid -cne $SourceOid -or
-        $binding.queueEntryId -isnot [string] -or $binding.queueEntryId -cnotmatch '\A[A-Za-z0-9_=-]+\z' -or
-        $binding.baseOid -isnot [string] -or $binding.baseOid -cnotmatch '\A[a-f0-9]{40}\z' -or
-        $binding.groupOid -isnot [string] -or $binding.groupOid -cnotmatch '\A[a-f0-9]{40}\z' -or
-        $binding.groupOid -cin @($binding.baseOid, $SourceOid) -or
-        -not (Test-RequiredCheckInstant $binding.enqueuedAt) -or
+    if (-not (Test-RepairQueueBindingShape $binding) -or $binding.pr -ne $Number -or
+        $binding.prNodeId -cne $NodeId -or $binding.sourceOid -cne $SourceOid -or
         -not $entryIds.Add($binding.queueEntryId) -or -not $byGroup.TryAdd($binding.groupOid, $binding)) {
       return $false
     }
@@ -3688,6 +3728,8 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       decision = if ($admitted) { 'STANDING_CIRCUIT_REPAIR' } else { 'STANDING_CIRCUIT_REPAIR_REFUSED' }
       circuit = [ordered]@{ key = $circuit.key; breakerRowSha256 = $circuit.breakerRowSha256; incident = $circuit.incident; repair = $circuit.repair }
       conjuncts = $conjuncts; queuePredicates = $queuePredicates; collisions = $collisions
+      priorQueueSourceProved = -not $audit -and $data.history.groups.Count -gt 0 -and $Observation.queueSources.complete -eq $true -and
+        (Test-RepairQueueHistorySource $data.history $Observation.queueSources.bindings $Pr $pull.id $head)
     }
   }
 }

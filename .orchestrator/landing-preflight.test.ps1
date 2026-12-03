@@ -1412,7 +1412,7 @@ foreach ($functionName in @(
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
     "Save-ConfirmedQueueSource",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedJobInventory",
-    "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource",
+    "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Invoke-StandingRepairReservation", "Test-StandingRepairReview"
   )) {
   $definitions = @($productionAst.FindAll({
@@ -1930,8 +1930,53 @@ function Test-SaveConfirmedQueueSource {
     $row.binding.sourceOid -ceq $pull.head -and $row.binding.baseOid -ceq $pull.baseHead -and
     $row.binding.groupOid -ceq ('c' * 40) -and $row.binding.enqueuedAt -ceq $when -and
     $row.binding.queueEntryId -ceq $mutation.entryId) 'receipt keeps exact observed identity without changing the prior row'
+  $decoded = Read-ExactHeadReviewHistory -Path $HistoryPath
+  $recovered = Get-RepairQueueLedgerBindings $decoded $Pr $pull.id $pull.head
+  $group = @{ add = @{ createdAt = $when }; removal = @{ beforeCommitOid = 'c' * 40 }; run = @{ groupOid = 'c' * 40 }; baseOid = $pull.baseHead }
+  Assert-True ($recovered.complete -and
+    (Test-RepairQueueHistorySource @{complete=$true;groups=@($group)} $recovered.bindings $Pr $pull.id $pull.head)) 'canonical writer receipt joins exact native group through the real history decoder'
   $script:collectionGraphResponder = $null
   Write-Output 'PASS confirmed queue source evidence append and unavailable-evidence controls'
+}
+
+function Test-RepairQueueLedgerBindings {
+  $number = 900200
+  $node = 'PR_SYNTHETIC_REPAIR'
+  $source = 'a' * 40
+  $canonical = @{
+    ts = '2026-12-02T14:08:53Z'; kind = 'queue-source-observed'
+    schemaVersion = 'queue-source-observed/v1'; repository = 'chase-sets/chase-sets'
+    binding = @{
+      pr = $number; prNodeId = $node; sourceOid = $source; queueEntryId = 'MQE_FIRST'
+      baseOid = 'b' * 40; groupOid = 'c' * 40; enqueuedAt = '2026-12-02T14:08:50Z'
+    }
+  }
+  $cases = @(
+    @{ name = 'typed exact receipt'; complete = $true; count = 1 },
+    @{ name = 'complete older source'; complete = $true; edit = { param($r) $r.binding.sourceOid = 'd' * 40 } },
+    @{ name = 'another exact PR'; complete = $true; edit = { param($r) $r.binding.pr++; $r.binding.prNodeId = 'PR_OTHER' } },
+    @{ name = 'a caller note cannot claim source proof'; complete = $true; edit = { param($r) $r.kind = 'note'; $r.schemaVersion = 'note/v1' } },
+    @{ name = 'schema alias on wrong kind'; edit = { param($r) $r.kind = 'note' } },
+    @{ name = 'case-folded kind'; edit = { param($r) $r.kind = 'QUEUE-SOURCE-OBSERVED' } },
+    @{ name = 'future schema'; edit = { param($r) $r.schemaVersion = 'queue-source-observed/v2' } },
+    @{ name = 'unrelated repository'; edit = { param($r) $r.repository = 'other/repo' } },
+    @{ name = 'source row predates enqueue'; edit = { param($r) $r.ts = '2026-12-02T14:08:49Z' } },
+    @{ name = 'unexpected wrapper key'; edit = { param($r) $r.syntheticProof = $true } },
+    @{ name = 'unexpected binding key'; edit = { param($r) $r.binding.syntheticProof = $true } },
+    @{ name = 'mismatched PR node'; edit = { param($r) $r.binding.prNodeId = 'PR_OTHER' } },
+    @{ name = 'mismatched PR number'; edit = { param($r) $r.binding.pr++ } },
+    @{ name = 'duplicate exact row'; duplicate = $true },
+    @{ name = 'history incomplete'; incomplete = $true }
+  )
+  foreach ($case in $cases) {
+    $row = $canonical | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($case.edit) { & $case.edit $row }
+    $rows = @(@{value=@{kind='enqueue';pr=$number}}, @{value=$row})
+    if ($case.duplicate) { $rows += @{value=$row} }
+    $result = Get-RepairQueueLedgerBindings @{ complete = -not $case.incomplete; rows = $rows } $number $node $source
+    Assert-True ($result.complete -eq [bool]$case.complete -and $result.bindings.Count -eq [int]$case['count']) "queue source ledger reduction: $($case.name)"
+  }
+  Write-Output 'PASS queue source ledger reducer refuses incomplete, ambiguous, and malformed evidence'
 }
 
 function Test-RepairQueueTimeline {
@@ -2474,6 +2519,16 @@ function Test-StandingRepairApply {
   $nativeConflict.observations[0].standingRepair.pull.mergeable = 'CONFLICTING'
   $prior = Copy-TestValue $positive
   $prior.observations[0].standingRepair.history.groups = @(@{run = @{ conclusion = 'failure' }})
+  $boundPrior = Copy-TestValue $positive
+  $boundPriorTime = '2026-12-02T14:08:50Z'
+  $boundPrior.observations[0].standingRepair.history.groups = @(@{
+      add = @{ createdAt = $boundPriorTime }; removal = @{ beforeCommitOid = $repairHead }
+      run = @{ conclusion = 'failure'; groupOid = $repairHead }; baseOid = $repairBase
+    })
+  $boundPrior.observations[0].queueSources = @{ complete = $true; bindings = @(@{
+        pr = 6254; prNodeId = $observation.pr.id; sourceOid = $headA; queueEntryId = 'MQE_SYNTHETIC_PRIOR'
+        baseOid = $repairBase; groupOid = $repairHead; enqueuedAt = $boundPriorTime
+      }) }
   $wrongBinding = Copy-TestValue $positive
   $badRecord = Copy-TestValue $record
   $badRecord.circuits[0].breakerRowSha256 = 'f' * 64
@@ -2492,7 +2547,7 @@ function Test-StandingRepairApply {
   $auditCollision.observations[2].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs')
   $auditWrongEntry = Copy-TestValue $auditCollision
   $auditWrongEntry.observations[2].pr.mergeQueueEntryId = 'MQE_OTHER'
-  $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior
+  $scenarios = @{ positive = $positive; collision = $collision; nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
     wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
     replay = $replay; unknownEntry = $unknownEntry; auditCollision = $auditCollision; auditWrongEntry = $auditWrongEntry }
   $cases = @(
@@ -2502,6 +2557,7 @@ function Test-StandingRepairApply {
     @{ name = 'collision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
     @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
     @{ name = 'prior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved' },
+    @{ name = 'boundPrior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved'; bound = $true },
     @{ name = 'wrongBinding'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
     @{ name = 'moved'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
     @{ name = 'closedIncident'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
@@ -2517,6 +2573,7 @@ function Test-StandingRepairApply {
       ConvertFrom-Json -AsHashtable -DateKind String
     Assert-True ($result.reason -ceq $case.reason -and $result.mutationCount -eq $case.mutations) "standing $($case.name)/$($case.action): $($result.reason); count=$($result.mutationCount); decision=$($result.admission.decision); gates=$($result.admission.conjuncts | ConvertTo-Json -Compress)"
     Assert-True (-not $case.denied -or $result.admission.conjuncts[$case.denied] -eq $false) "standing negative $($case.name) refused at its own gate"
+    Assert-True (-not $case.bound -or $result.admission.priorQueueSourceProved -eq $true) 'exact prior source is shown without permitting enqueue'
     Assert-True (-not $case.audit -or $result.admission.audit.decision -ceq $case.audit) "standing audit $($case.name)"
     Assert-True ((Get-FileHash -LiteralPath $path).Hash -ceq $before) 'fixture cannot write attempt to the ledger'
   }
@@ -2603,6 +2660,7 @@ try {
   if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
     Test-RepairQueueSourceBinding
     Test-SaveConfirmedQueueSource
+    Test-RepairQueueLedgerBindings
     Test-RepairQueueTimeline
     Test-RepairMergeGroupRuns
     Test-RepairQueueWorkflowJoin
