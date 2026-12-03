@@ -3954,7 +3954,8 @@ function Get-StandingRepairLocalPaths([string]$Root, [string]$Base, [string]$Hea
   $gitDir = Join-Path $Root '.git'
   if (-not [IO.Directory]::Exists($gitDir)) { return }
   $native = Invoke-StandingRepairGitRead $gitDir @('merge-base','--all',$Base,$Head)
-  if ($native -cne "$MergeBase`n" -and $native -cne "$MergeBase`r`n") { return }
+  if (-not [string]::Equals($native, "$MergeBase`n", [StringComparison]::Ordinal) -and
+      -not [string]::Equals($native, "$MergeBase`r`n", [StringComparison]::Ordinal)) { return }
   $raw = Invoke-StandingRepairGitRead $gitDir @('diff','--no-ext-diff','--no-textconv','--no-renames','--no-relative','--ignore-submodules=none','--name-only','-z',$MergeBase,$Head,'--')
   $nul = [char]0
   if ($null -eq $raw -or -not $raw.EndsWith([string]$nul, [StringComparison]::Ordinal)) { return }
@@ -3970,27 +3971,28 @@ function Get-StandingRepairLocalPaths([string]$Root, [string]$Base, [string]$Hea
 function Get-StandingRepairCompareEvidence(
   $Compare, [string]$Base, [string]$Head, [switch]$Peer, [switch]$CappedPeer, $PreviewPin
 ) {
+  $ordinal = [StringComparer]::Ordinal
   if ($Compare -is [Array] -or $Compare.base_commit -is [Array] -or $Compare.merge_base_commit -is [Array] -or
       $Compare.status -isnot [string] -or
       -not (Test-WholeNumber $Compare.total_commits 1) -or
       -not (Test-WholeNumber $Compare.ahead_by 1) -or $Compare.ahead_by -ne $Compare.total_commits -or
       -not (Test-WholeNumber $Compare.behind_by 0) -or
-      $Compare.base_commit.sha -isnot [string] -or $Compare.base_commit.sha -cne $Base -or
+      $Compare.base_commit.sha -isnot [string] -or -not $ordinal.Equals($Compare.base_commit.sha, $Base) -or
       $Compare.merge_base_commit.sha -isnot [string] -or $Compare.merge_base_commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
       $Compare.commits -isnot [Array] -or $Compare.commits.Count -ne $Compare.total_commits -or
-      $Compare.commits[-1].sha -cne $Head -or
+      $Compare.commits[-1].sha -isnot [string] -or -not $ordinal.Equals($Compare.commits[-1].sha, $Head) -or
       $Compare.files -isnot [Array] -or $Compare.files.Count -lt 1 -or
       ($CappedPeer -and (-not $Peer -or $Compare.files.Count -ne 300)) -or
       (-not $CappedPeer -and $Compare.files.Count -ge 300)) { return }
-  if ($Compare.status -ceq 'ahead') {
-    if ($PreviewPin -or $Compare.behind_by -ne 0 -or $Compare.merge_base_commit.sha -cne $Base) { return }
+  if ($ordinal.Equals($Compare.status, 'ahead')) {
+    if ($PreviewPin -or $Compare.behind_by -ne 0 -or -not $ordinal.Equals($Compare.merge_base_commit.sha, $Base)) { return }
   } elseif ($PreviewPin) {
-    if ($Peer -or $Compare.status -cne 'diverged' -or $Base -cne $PreviewPin.currentBase -or
-        $Compare.merge_base_commit.sha -cne $PreviewPin.previewBase -or
+    if ($Peer -or -not $ordinal.Equals($Compare.status, 'diverged') -or -not $ordinal.Equals($Base, $PreviewPin.currentBase) -or
+        -not $ordinal.Equals($Compare.merge_base_commit.sha, $PreviewPin.previewBase) -or
         $Compare.total_commits -ne $PreviewPin.repairCommitCount -or
         $Compare.behind_by -ne $PreviewPin.landedCommits.Count -or $Compare.files.Count -ne $PreviewPin.repairPathCount) { return }
-  } elseif (-not $Peer -or $Compare.status -cne 'diverged' -or $Compare.behind_by -le 0 -or
-            $Compare.merge_base_commit.sha -cin @($Base, $Head)) { return }
+  } elseif (-not $Peer -or -not $ordinal.Equals($Compare.status, 'diverged') -or $Compare.behind_by -le 0 -or
+            $ordinal.Equals($Compare.merge_base_commit.sha, $Base) -or $ordinal.Equals($Compare.merge_base_commit.sha, $Head)) { return }
   $commits = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($commit in $Compare.commits) {
     if ($commit -is [Array] -or $commit.sha -isnot [string] -or $commit.sha -cnotmatch '\A[a-f0-9]{40}\z' -or
@@ -3998,18 +4000,19 @@ function Get-StandingRepairCompareEvidence(
   }
   $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $sources = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $ordinaryStatuses = [Collections.Generic.HashSet[string]]::new([string[]]@('added','modified','removed'), $ordinal)
   $files = foreach ($file in $Compare.files) {
     $keys = @('sha','filename','status','additions','deletions','changes','blob_url','raw_url','contents_url')
     if (Test-ObjectProperty $file 'patch') { $keys += 'patch' }
-    $rename = $Peer -and $file.status -is [string] -and $file.status -ceq 'renamed'
+    $rename = $Peer -and $file.status -is [string] -and $ordinal.Equals($file.status, 'renamed')
     if ($rename) { $keys += 'previous_filename' }
     if (-not (Test-ExactKeys $file $keys) -or -not (Test-StandingComparePath $file.filename) -or
         -not $destinations.Add($file.filename) -or $file.status -isnot [string] -or
-        (-not $rename -and $file.status -cnotin @('added','modified','removed')) -or
+        (-not $rename -and -not $ordinaryStatuses.Contains($file.status)) -or
         $file.sha -isnot [string] -or $file.sha -cnotmatch '\A[a-f0-9]{40}\z') { return }
     $row = [ordered]@{ path = $file.filename; status = $file.status; blob = $file.sha }
     if ($rename) {
-      if (-not (Test-StandingComparePath $file.previous_filename) -or $file.previous_filename -ceq $file.filename -or
+      if (-not (Test-StandingComparePath $file.previous_filename) -or $ordinal.Equals($file.previous_filename, $file.filename) -or
           -not $sources.Add($file.previous_filename)) { return }
       $row.previousPath = $file.previous_filename
     }
@@ -4027,13 +4030,15 @@ function Test-StandingPreviewPin($Pin) {
       -not (Test-WholeNumber $Pin.repairCommitCount 1) -or -not (Test-WholeNumber $Pin.repairPathCount 1) -or
       $Pin.repairCommitCount -gt 100 -or $Pin.repairPathCount -ge 300 -or
       $Pin.landedCommits -isnot [Array] -or $Pin.landedCommits.Count -ne 2 -or
-      $Pin.testPaths -isnot [Array] -or $Pin.testPaths.Count -ne 3 -or
-      $Pin.currentBase -cne $Pin.landedCommits[-1] -or
-      $Pin.previewBase -cin $Pin.landedCommits -or $Pin.landedCommits[0] -ceq $Pin.landedCommits[1] -or
-      $Pin.previewTree -ceq $Pin.combinedTree) { return $false }
+      $Pin.testPaths -isnot [Array] -or $Pin.testPaths.Count -ne 3) { return $false }
   foreach ($oid in (@($Pin.previewBase,$Pin.currentBase,$Pin.previewCommit,$Pin.previewTree,$Pin.combinedTree) + $Pin.landedCommits)) {
     if ($oid -isnot [string] -or $oid -cnotmatch '\A[a-f0-9]{40}\z') { return $false }
   }
+  $ordinal = [StringComparer]::Ordinal
+  if (-not $ordinal.Equals($Pin.currentBase, $Pin.landedCommits[1]) -or
+      $ordinal.Equals($Pin.previewBase, $Pin.landedCommits[0]) -or $ordinal.Equals($Pin.previewBase, $Pin.currentBase) -or
+      $ordinal.Equals($Pin.landedCommits[0], $Pin.landedCommits[1]) -or
+      $ordinal.Equals($Pin.previewTree, $Pin.combinedTree)) { return $false }
   $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($path in $Pin.testPaths) {
     if (-not (Test-StandingComparePath $path) -or $path -cnotmatch '\.(?:test|spec)\.(?:mjs|ts)\z' -or
@@ -4044,15 +4049,16 @@ function Test-StandingPreviewPin($Pin) {
 
 function Get-StandingPreviewContinuation($Circuit, $Proof, $Repair) {
   $pin = $Circuit.previewContinuity
+  $ordinal = [StringComparer]::Ordinal
   if (-not $Proof -or -not $Repair) { return }
   $landed = Get-StandingRepairCompareEvidence $Proof.compare $pin.previewBase $pin.currentBase
   if (-not $landed -or $landed.commits.Count -ne $pin.landedCommits.Count -or $landed.files.Count -ne $pin.testPaths.Count) { return }
   $parent = $pin.previewBase
   for ($i = 0; $i -lt $pin.landedCommits.Count; $i++) {
     $commit = $Proof.compare.commits[$i]
-    if ($commit.sha -cne $pin.landedCommits[$i] -or $commit.parents -isnot [Array] -or $commit.parents.Count -ne 1 -or
+    if (-not $ordinal.Equals($commit.sha, $pin.landedCommits[$i]) -or $commit.parents -isnot [Array] -or $commit.parents.Count -ne 1 -or
         $commit.parents[0] -is [Array] -or
-        $commit.parents[0].sha -isnot [string] -or $commit.parents[0].sha -cne $parent) { return }
+        $commit.parents[0].sha -isnot [string] -or -not $ordinal.Equals($commit.parents[0].sha, $parent)) { return }
     $parent = $commit.sha
   }
   $run = $Proof.run
@@ -4086,26 +4092,30 @@ function Get-StandingPreviewContinuation($Circuit, $Proof, $Repair) {
     @{ actual = $Proof.repairTree; expected = $pin.previewTree }
   )
   foreach ($field in $fields) {
-    if ($field.actual -isnot [string] -or $field.actual -cne $field.expected) { return }
+    if ($field.actual -isnot [string] -or -not $ordinal.Equals($field.actual, $field.expected)) { return }
   }
   if ($Proof.repairPaths -isnot [Array] -or $Proof.repairPaths.Count -ne $Repair.paths.Count -or
-      $Proof.baseDelta -isnot [string] -or $Proof.previewDelta -isnot [string] -or $Proof.baseDelta -cne $Proof.previewDelta) { return }
-  $repairPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      $Proof.baseDelta -isnot [string] -or $Proof.previewDelta -isnot [string] -or
+      -not $ordinal.Equals($Proof.baseDelta, $Proof.previewDelta)) { return }
+  $repairPaths = [Collections.Generic.HashSet[string]]::new($ordinal)
   foreach ($path in $Proof.repairPaths) {
-    if (-not (Test-StandingComparePath $path) -or -not $repairPaths.Add($path) -or $path -cnotin $Repair.paths) { return }
+    if (-not (Test-StandingComparePath $path) -or -not $repairPaths.Add($path)) { return }
   }
+  if (-not $repairPaths.SetEquals([string[]]$Repair.paths)) { return }
   # Equal raw tree deltas bind both blob IDs and modes, not patch text or only names.
   $raw = $Proof.baseDelta.Split([char]0)
-  if ($raw.Count -ne (2 * $pin.testPaths.Count + 1) -or $raw[-1] -cne '') { return }
-  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  if ($raw.Count -ne (2 * $pin.testPaths.Count + 1) -or $raw[-1].Length -ne 0) { return }
+  $expectedTests = [Collections.Generic.HashSet[string]]::new([string[]]$pin.testPaths, $ordinal)
   for ($i = 0; $i -lt $raw.Count - 1; $i += 2) {
     if ($raw[$i] -cnotmatch '\A:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M\z') { return }
     $oldBlob = $Matches[1]
     $newBlob = $Matches[2]
     $path = $raw[$i + 1]
-    if ($oldBlob -ceq $newBlob -or $path -cnotin $pin.testPaths -or -not $seen.Add($path) -or
-        @($landed.files | Where-Object { $_.path -ceq $path -and $_.status -ceq 'modified' -and $_.blob -ceq $newBlob }).Count -ne 1) { return }
-    foreach ($repairPath in $Repair.paths) {
+    if ($ordinal.Equals($oldBlob, $newBlob) -or -not $expectedTests.Remove($path) -or
+        @($landed.files | Where-Object {
+            $ordinal.Equals($_.path, $path) -and $ordinal.Equals($_.status, 'modified') -and $ordinal.Equals($_.blob, $newBlob)
+          }).Count -ne 1) { return }
+    foreach ($repairPath in $repairPaths) {
       if ([string]::Equals($repairPath, $path, [StringComparison]::OrdinalIgnoreCase) -or
           $repairPath.StartsWith("$path/", [StringComparison]::OrdinalIgnoreCase) -or
           $path.StartsWith("$repairPath/", [StringComparison]::OrdinalIgnoreCase)) { return }
@@ -4236,7 +4246,9 @@ query($owner:String!,$name:String!,$pr:Int!,$incident:Int!){repository(owner:$ow
   $compare = Invoke-GhRestJson @("repos/$Repository/compare/$base...${Head}")
   if (-not $compare.complete) { return $null }
   $continuity = if ($Circuit.previewContinuity) {
-    if ($base -cne $Circuit.previewContinuity.currentBase -or $Head -cne $Circuit.repairHead) { return $null }
+    $ordinal = [StringComparer]::Ordinal
+    if (-not $ordinal.Equals($base, $Circuit.previewContinuity.currentBase) -or -not $ordinal.Equals($Head, $Circuit.repairHead) -or
+        $repo.pullRequest.headRefOid -isnot [string] -or -not $ordinal.Equals($repo.pullRequest.headRefOid, $Head)) { return $null }
     $objectRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'main'
     Read-StandingPreviewContinuation $Circuit $objectRoot
   }
@@ -4294,11 +4306,16 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $collisions = @(Get-StandingRepairCollisions $data.open $target $Pr $compareEvidence $peerEvidence)
   $native = $data.pull
   $inc = $data.incident
+  $ordinal = [StringComparer]::Ordinal
   $conjuncts = [ordered]@{
     exactReviewAndBase = $exact
     canonicalHistory = $canonicalInput
     previewContinuity = -not $previewPin -or ($null -ne $previewEvidence -and
-      $data.pull.baseRefOid -is [string] -and $data.pull.baseRefOid -cin @($previewPin.previewBase, $previewPin.currentBase))
+      $native.baseRefOid -is [string] -and ($ordinal.Equals($native.baseRefOid, $previewPin.previewBase) -or
+        $ordinal.Equals($native.baseRefOid, $previewPin.currentBase)) -and
+      $native.id -is [string] -and $ordinal.Equals($native.id, $circuit.repairPrNodeId) -and
+      $native.headRefOid -is [string] -and $ordinal.Equals($native.headRefOid, $circuit.repairHead) -and
+      $data.defaultBranch.target.oid -is [string] -and $ordinal.Equals($data.defaultBranch.target.oid, $previewPin.currentBase))
     nativeCandidate = $data.complete -eq $true -and
       (Test-ExactKeys $native @('id','number','state','isDraft','headRefOid','baseRefName','baseRefOid','isCrossRepository','mergeable','mergeQueueEntry','body')) -and
       $native.id -ceq $pull.id -and (Test-WholeNumber $native.number 1) -and $native.number -eq $Pr -and

@@ -3106,6 +3106,20 @@ function Test-StandingRepairApply {
   $continuousAuditDrift.observations[2].standingRepair.continuity.run.run_attempt = 2
   $scenarios.continuousAuditDrift = $continuousAuditDrift
   $cases += @{ name = 'continuousAuditDrift'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+  $softHyphen = [string][char]0x00ad
+  $driftedDelta = $delta.Replace($testPaths[0], $testPaths[0].Insert(8, $softHyphen))
+  Assert-True ($delta -ceq $driftedDelta -and
+    -not [string]::Equals($delta, $driftedDelta, [StringComparison]::Ordinal)) 'soft-hyphen fixture reproduces the collation mismatch'
+  foreach ($phase in @(
+      @{ name = 'ordinalOpening'; index = 0; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+      @{ name = 'ordinalClosing'; index = 1; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+      @{ name = 'ordinalAudit'; index = 2; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+    )) {
+    $scenario = Copy-TestValue $continuous
+    $scenario.observations[$phase.index].standingRepair.continuity.previewDelta = $driftedDelta
+    $scenarios[$phase.name] = $scenario
+    $cases += @{ name = $phase.name; action = 'Apply'; reason = $phase.reason; mutations = $phase.mutations; audit = $phase.audit }
+  }
   foreach ($continuityCase in @(
       @{ name = 'unboundDivergence'; edit = { param($v) $v.standingAuthorityJson = $positive.standingAuthorityJson } },
       @{ name = 'rerunMoved'; edit = { param($v) $v.observations[1].standingRepair.continuity.run.run_attempt = 2 } },
@@ -3120,6 +3134,27 @@ function Test-StandingRepairApply {
       @{ name = 'landedChainInexact'; edit = { param($v) $v.observations[0].standingRepair.continuity.compare.commits[1].parents[0].sha = $oldBase } },
       @{ name = 'landedFilesIncomplete'; edit = { param($v) $v.observations[0].standingRepair.continuity.compare.files = @($baseFiles[0]) } },
       @{ name = 'treeDiffInexact'; edit = { param($v) $v.observations[0].standingRepair.continuity.previewDelta = $delta.Replace('100644', '100755') } },
+      @{ name = 'ordinalRepairPath'; edit = {
+          param($v)
+          $file = $v.observations[0].standingRepair.compare.files[0]
+          $file.filename = $file.filename.Insert(5, $softHyphen)
+        } },
+      @{ name = 'ordinalLandedPath'; edit = {
+          param($v)
+          $file = $v.observations[0].standingRepair.continuity.compare.files[0]
+          $file.filename = $file.filename.Insert(8, $softHyphen)
+        } },
+      @{ name = 'ordinalTestPath'; edit = {
+          param($v)
+          $proof = $v.observations[0].standingRepair.continuity
+          $proof.baseDelta = $proof.previewDelta = $driftedDelta
+          $proof.compare.files[0].filename = $proof.compare.files[0].filename.Insert(8, $softHyphen)
+        } },
+      @{ name = 'ordinalPreviewIdentity'; edit = {
+          param($v)
+          $job = $v.observations[0].standingRepair.continuity.job
+          $job.head_sha = $job.head_sha.Insert(5, $softHyphen)
+        } },
       @{ name = 'repairOverlap'; edit = {
           param($v)
           $s = $v.observations[0].standingRepair
@@ -3196,11 +3231,17 @@ function Test-StandingRepairApply {
   Assert-True ($report.reason -ceq 'REPORT_ONLY_ELIGIBLE' -and $report.mutationCount -eq 0 -and
     $conflicting.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $conflicting.mutationCount -eq 0 -and
     (Get-FileHash -LiteralPath $path).Hash -ceq $before) 'report and conflicting Apply must not reach the real reservation'
+  foreach ($name in @('ordinalOpening','ordinalClosing')) {
+    $refused = & $scratchPreflight @invoke -AuthorityScenario $name -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    Assert-True ($refused.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $refused.mutationCount -eq 0 -and
+      $null -eq $refused.admission.reservation -and (Get-FileHash -LiteralPath $path).Hash -ceq $before) "real reservation not reached on $name"
+  }
 
   $durableCases = @(
     @{ name = 'confirmed'; scenario = 'positive'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
     @{ name = 'continuity confirmed'; scenario = 'continuous'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
     @{ name = 'continuity drift'; scenario = 'continuousAuditDrift'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; audit = 'compromised' },
+    @{ name = 'ordinal audit drift'; scenario = 'ordinalAudit'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; audit = 'compromised' },
     @{ name = 'unconfirmed'; scenario = 'unknownEntry'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; audit = 'unknown' },
     @{ name = 'unavailable binding'; scenario = 'missingAcknowledgement'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed' },
     @{ name = 'row budget'; scenario = 'positive'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed'; rows = 3 },
