@@ -1127,17 +1127,18 @@ function Invoke-ScopeBreakerFixture(
   Invoke-Preflight "scope" $History -Action $Action -FixturePath $scopeFixture
 }
 
-function New-FrontierConfiguration {
+function New-FrontierConfiguration([switch]$StandingRepair) {
+  $timeoutMinutes = if ($StandingRepair) { 120 } else { 60 }
   $value = [ordered]@{
     schemaVersion = "admission-configuration/v1"
     repository = [ordered]@{ autoMergeAllowed = $false; mergeCommitAllowed = $true; rebaseMergeAllowed = $true; squashMergeAllowed = $true; viewerPermission = "ADMIN" }
-    mergeQueue = [ordered]@{ mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitTime = 0; checkResponseTimeout = 3600; mergingStrategy = "ALLGREEN" }
+    mergeQueue = [ordered]@{ mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitTime = 0; checkResponseTimeout = $timeoutMinutes * 60; mergingStrategy = "ALLGREEN" }
     applicableRulesetCount = 1
     applicableRulesets = @([ordered]@{
         id = 17097957; name = "SYNTHETIC exact main queue"; target = "branch"; enforcement = "active"
         include = @("refs/heads/main"); exclude = @(); bypassActors = @()
         rules = @(
-          [ordered]@{ type = "merge_queue"; mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitMinutes = 0; groupingStrategy = "ALLGREEN"; checkResponseTimeoutMinutes = 60 },
+          [ordered]@{ type = "merge_queue"; mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitMinutes = 0; groupingStrategy = "ALLGREEN"; checkResponseTimeoutMinutes = $timeoutMinutes },
           [ordered]@{ type = "non_fast_forward" },
           [ordered]@{ type = "required_linear_history" },
           [ordered]@{ type = "required_status_checks"; strict = $true; doNotEnforceOnCreate = $false; checks = @([ordered]@{ context = "PR Required"; integrationId = 15368 }) }
@@ -1786,6 +1787,21 @@ function Test-FrontierCollectionBoundaries {
     [string]$configuration.sha256 -cmatch '^[a-f0-9]{64}$') `
     "collaborators lifecycle did not produce a complete frontier configuration"
   Write-Output "PASS collaborators REST lifecycle reaches complete frontier configuration"
+
+  $endpoint = 'repos/chase-sets/chase-sets/rulesets/17097957'
+  $open = [ordered]@{ complete = $true; pullRequests = @() }
+  $repositoryCore.mergeQueue.checkResponseTimeout = 7200
+  $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', '"check_response_timeout_minutes":120')
+  $current = Get-FrontierConfiguration $repositoryCore $open
+  Assert-True ($current.complete -and $current.value.mergeQueue.checkResponseTimeout -eq 7200 -and
+    ($current.value.applicableRulesets[0].rules | Where-Object type -eq 'merge_queue').checkResponseTimeoutMinutes -eq 120) `
+    'the native collector did not preserve the independent timeout observations'
+  foreach ($token in @('"120"', '119.5', '2147483648', 'null')) {
+    $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', ('"check_response_timeout_minutes":' + $token))
+    $invalid = Get-FrontierConfiguration $repositoryCore $open
+    Assert-True (-not $invalid.complete -and $null -eq $invalid.sha256) "collector coerced native timeout token $token"
+  }
+  Write-Output 'PASS native configuration preserves 7200 seconds / 120 minutes and refuses malformed ruleset timeouts'
 }
 
 function Test-RepairQueueSourceBinding {
@@ -2629,7 +2645,7 @@ function Test-StandingRepairApply {
         @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs') }
       ) }
     queue = @{ complete = $true; totalCount = 0; entries = @() }
-    configuration = New-FrontierConfiguration
+    configuration = New-FrontierConfiguration -StandingRepair
     history = @{ complete = $true; groups = @() }
   }
   $record = [ordered]@{
@@ -2732,6 +2748,24 @@ function Test-StandingRepairApply {
     @{ name = 'auditCollision'; action = 'Apply'; reason = 'ADMISSION_COMPROMISE_RECOVERED'; mutations = 2; audit = 'compromised' },
     @{ name = 'auditWrongEntry'; action = 'Apply'; reason = 'STANDING_REPAIR_ENTRY_IDENTITY_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
   )
+  foreach ($configurationCase in @(
+      @{ name = 'queueTimeoutMismatch'; edit = { param($v) $v.mergeQueue.checkResponseTimeout = 3600 } },
+      @{ name = 'rulesetTimeoutMismatch'; edit = { param($v) $v.applicableRulesets[0].rules[0].checkResponseTimeoutMinutes = 60 } },
+      @{ name = 'queueTimeoutMissing'; edit = { param($v) $v.mergeQueue.Remove('checkResponseTimeout') | Out-Null } },
+      @{ name = 'rulesetTimeoutMissing'; edit = { param($v) $v.applicableRulesets[0].rules[0].Remove('checkResponseTimeoutMinutes') | Out-Null } },
+      @{ name = 'queueTimeoutUntyped'; edit = { param($v) $v.mergeQueue.checkResponseTimeout = '7200' } },
+      @{ name = 'otherQueuePolicyDrift'; edit = { param($v) $v.mergeQueue.maximumEntriesToMerge = 3 } }
+    )) {
+    $scenario = Copy-TestValue $positive
+    $configuration = $scenario.observations[0].standingRepair.configuration
+    & $configurationCase.edit $configuration.value
+    $configuration.sha256 = Get-ConfigurationSha256 $configuration.value
+    $policyRecord = Copy-TestValue $record
+    $policyRecord.circuits[0].configurationSha256 = $configuration.sha256
+    $scenario.standingAuthorityJson = $policyRecord | ConvertTo-Json -Depth 8 -Compress
+    $scenarios[$configurationCase.name] = $scenario
+    $cases += @{ name = $configurationCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'configuration' }
+  }
   $fixturePath = Write-JsonFixture 'standing-repair-apply.json' @{ schema = 'landing-preflight-fixture/v1'; scenarios = $scenarios }
   foreach ($case in $cases) {
     $result = & (Join-Path $runtime 'landing-preflight.ps1') -Pr 6254 -Action $case.action -MutationDisabled:([bool]$case.disabled) -AuthorityFixture $fixturePath -AuthorityScenario $case.name -GhCommand (Join-Path $testRoot 'provider-sentinel-must-not-run.exe') |

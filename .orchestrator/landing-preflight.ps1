@@ -2439,7 +2439,8 @@ function Get-FrontierConfiguration($RepositoryCore, $OpenPullRequests) {
         "merge_queue" {
           $p = $rule.parameters
           if (-not (Test-ExactKeys $rule @("type", "parameters")) -or
-              -not (Test-ExactKeys $p @("merge_method", "max_entries_to_build", "min_entries_to_merge", "max_entries_to_merge", "min_entries_to_merge_wait_minutes", "grouping_strategy", "check_response_timeout_minutes"))) {
+              -not (Test-ExactKeys $p @("merge_method", "max_entries_to_build", "min_entries_to_merge", "max_entries_to_merge", "min_entries_to_merge_wait_minutes", "grouping_strategy", "check_response_timeout_minutes")) -or
+              -not (Test-WholeNumber $p.check_response_timeout_minutes 1) -or $p.check_response_timeout_minutes -gt [int]::MaxValue) {
             return [ordered]@{ complete = $false; value = $null; sha256 = $null }
           }
           $rules.Add([ordered]@{ type = "merge_queue"; mergeMethod = [string]$p.merge_method; maximumEntriesToBuild = [int]$p.max_entries_to_build; maximumEntriesToMerge = [int]$p.max_entries_to_merge; minimumEntriesToMerge = [int]$p.min_entries_to_merge; minimumEntriesToMergeWaitMinutes = [int]$p.min_entries_to_merge_wait_minutes; groupingStrategy = [string]$p.grouping_strategy; checkResponseTimeoutMinutes = [int]$p.check_response_timeout_minutes })
@@ -3025,7 +3026,9 @@ function Invoke-RetryConsumptionProtocol($Record) {
   return $receipt
 }
 
-function Test-FrontierConfiguration($Configuration) {
+function Test-FrontierConfiguration($Configuration, [switch]$StandingRepair) {
+  # The standing route uses the current Chase Sets main policy; historical grants keep their original timeout.
+  $timeoutMinutes = if ($StandingRepair) { 120 } else { 60 }
   if ($null -eq $Configuration -or $Configuration.complete -ne $true -or
       [string]$Configuration.sha256 -cnotmatch "^[a-f0-9]{64}$" -or
       (Get-ConfigurationSha256 $Configuration.value) -cne [string]$Configuration.sha256) { return $false }
@@ -3037,7 +3040,8 @@ function Test-FrontierConfiguration($Configuration) {
       -not (Test-ExactKeys $value.mergeQueue @("mergeMethod", "maximumEntriesToBuild", "maximumEntriesToMerge", "minimumEntriesToMerge", "minimumEntriesToMergeWaitTime", "checkResponseTimeout", "mergingStrategy")) -or
       [string]$value.mergeQueue.mergeMethod -cne "SQUASH" -or [int]$value.mergeQueue.maximumEntriesToBuild -ne 2 -or
       [int]$value.mergeQueue.maximumEntriesToMerge -ne 2 -or [int]$value.mergeQueue.minimumEntriesToMerge -ne 1 -or
-      [int]$value.mergeQueue.minimumEntriesToMergeWaitTime -ne 0 -or [int]$value.mergeQueue.checkResponseTimeout -ne 3600 -or
+      [int]$value.mergeQueue.minimumEntriesToMergeWaitTime -ne 0 -or
+      -not (Test-WholeNumber $value.mergeQueue.checkResponseTimeout 1) -or $value.mergeQueue.checkResponseTimeout -ne ($timeoutMinutes * 60) -or
       [string]$value.mergeQueue.mergingStrategy -cne "ALLGREEN" -or
       -not (Test-WholeNumber $value.applicableRulesetCount 1) -or @($value.applicableRulesets).Count -ne [int]$value.applicableRulesetCount) { return $false }
   $types = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -3065,7 +3069,8 @@ function Test-FrontierConfiguration($Configuration) {
           if (-not (Test-ExactKeys $rule @("type", "mergeMethod", "maximumEntriesToBuild", "maximumEntriesToMerge", "minimumEntriesToMerge", "minimumEntriesToMergeWaitMinutes", "groupingStrategy", "checkResponseTimeoutMinutes")) -or
               [string]$rule.mergeMethod -cne "SQUASH" -or [int]$rule.maximumEntriesToBuild -ne 2 -or [int]$rule.maximumEntriesToMerge -ne 2 -or
               [int]$rule.minimumEntriesToMerge -ne 1 -or [int]$rule.minimumEntriesToMergeWaitMinutes -ne 0 -or
-              [string]$rule.groupingStrategy -cne "ALLGREEN" -or [int]$rule.checkResponseTimeoutMinutes -ne 60) { return $false }
+              [string]$rule.groupingStrategy -cne "ALLGREEN" -or
+              -not (Test-WholeNumber $rule.checkResponseTimeoutMinutes 1) -or $rule.checkResponseTimeoutMinutes -ne $timeoutMinutes) { return $false }
         }
       }
     }
@@ -3764,7 +3769,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       (Test-StandingRepairReference $circuit $inc $native $pull.closingIssues)
     conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
       $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and $collisions.Count -eq 0
-    configuration = (Test-FrontierConfiguration $data.configuration) -and $data.configuration.sha256 -ceq $circuit.configurationSha256
+    configuration = (Test-FrontierConfiguration $data.configuration -StandingRepair) -and $data.configuration.sha256 -ceq $circuit.configurationSha256
     # A historical group, even a failed one, is not equivalent to a
     # verified same-circuit failure. Only the zero-history case is wired.
     noPriorAttemptProved = $audit -or (Test-RepairQueueHistorySource $data.history @() $Pr $pull.id $head)
