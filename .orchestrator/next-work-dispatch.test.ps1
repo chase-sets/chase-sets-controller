@@ -77,3 +77,55 @@ Assert-Refuses 'NEXT_WORK_INVALID' {
 }
 
 Write-Output 'next-work selector checks passed'
+
+function New-RoutingRow($Label, $AttemptId, $Issue, $Role = 'implementation', $Lane = 'topic-lane') {
+  $row = [ordered]@{
+    ts='2026-12-04T22:00:00Z'; kind='dispatch'; dispatchRoutingSchema='watchdog-dispatch-routing/v3'
+    label=$Label; attemptId=$AttemptId; lane=$Lane; laneRole=$Role; transcript="$Label.jsonl"
+    harness='codex'; model='gpt-6.2-sol'; effort='high'; row='4'; placement='provisional'; worktree='C:/test/topic-lane'
+    branch='codex/topic'; head=('a' * 40); policyGeneration=10; registryAuthorityDigest='abc'; family='sol'; slot='explicit'; usedLastKnownGood=$false
+    capacityForecastStatus='not-evaluated'; capacityDecisionDigest=$null; capacityFlip=$null; capacityShadowFlip=$null; capacityFlipSkip=$null
+  }
+  if ($null -ne $Issue) { $row.issue = $Issue }
+  [pscustomobject]$row
+}
+function New-LiveOwner($Label, $Role = 'implementation', $Lane = 'topic-lane') {
+  [ordered]@{ label=$Label; laneRole=$Role; lane=$Lane }
+}
+function New-Census([object[]]$Live, $Status = 'ok') {
+  [pscustomobject]@{ activeLanes=$Live; health=[ordered]@{status=$Status} }
+}
+
+$original = New-RoutingRow 'original' 'original' 11
+$relaunch = New-RoutingRow 'original.wd1.next' 'original' $null
+$planning = New-LiveOwner 'without-routing' 'planning'
+$direct = Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original'))) @($original) $true
+Assert-NextWork ($direct.ActiveLanes[0].Issue -eq 11 -and $direct.CoveredIssues[0] -eq 11) 'Exact live label failed to map'
+$inherited = Get-NextWorkCoveredIssues (New-Census @($planning,(New-LiveOwner 'original.wd1.next'))) @($original,$relaunch) $true
+Assert-NextWork ($inherited.CoveredIssues.Count -eq 1 -and $inherited.CoveredIssues[0] -eq 11 -and $null -eq $inherited.ActiveLanes[0].Issue) 'Relaunch inheritance or unmapped planning handling failed'
+$nowCovered = Get-NextWorkDispatchOrder $artifact 13 $inherited.CoveredIssues
+Assert-NextWork (-not $nowCovered.RequiresReason) 'Mapped relaunch did not cover the higher ranked issue'
+$empty = Get-NextWorkCoveredIssues (New-Census @()) @() $true
+Assert-NextWork ($empty.CoveredIssues.Count -eq 0 -and $empty.ActiveLanes.Count -eq 0) 'A complete empty census did not map to zero'
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Get-NextWorkCoveredIssues (New-Census @() 'partial') @() $true }
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Get-NextWorkCoveredIssues (New-Census @()) @() $false }
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'missing'))) @($original) $true }
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'ORIGINAL'))) @($original) $true }
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original' 'implementation' 'different-lane'))) @($original) $true }
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' {
+  $conflict = New-RoutingRow 'other-label' 'original' 12
+  Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original.wd1.next'))) @($original,$relaunch,$conflict) $true
+}
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' {
+  $conflict = New-RoutingRow 'original' 'other-attempt' 11
+  Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original'))) @($original,$conflict) $true
+}
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' {
+  $conflict = New-RoutingRow 'not-implementation' 'original' 11 'planning'
+  Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original'))) @($original,$conflict) $true
+}
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' {
+  $invalid = New-RoutingRow 'original' 'original' '11'
+  Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original'))) @($invalid) $true
+}
+Write-Output 'maps live lanes to issues or refuses: 13 checks passed'

@@ -90,4 +90,65 @@ function Get-NextWorkDispatchOrder {
   [pscustomobject]@{ LaneClass = $null; Action = $null; FrontierRank = $null; SkippedAbove = [int[]]@(); RequiresReason = $true }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder
+function Get-NextWorkCoveredIssues {
+  param(
+    $Census,
+    [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RoutingRows,
+    [Parameter(Mandatory)][bool]$RoutingComplete
+  )
+
+  if (-not $RoutingComplete -or $Census.health.status -isnot [string] -or
+      -not [string]::Equals($Census.health.status, 'ok', 'Ordinal') -or $Census.activeLanes -isnot [array]) {
+    throw 'NEXT_WORK_CENSUS_INCOMPLETE'
+  }
+  $byLabel = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  $byAttempt = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  $roles = [Collections.Generic.HashSet[string]]::new([string[]]@('implementation','planning','review','decision'), [StringComparer]::Ordinal)
+  foreach ($row in $RoutingRows) {
+    if (-not (Test-NextWorkMembers $row @('kind','dispatchRoutingSchema','label','lane','laneRole','attemptId')) -or
+        $row.kind -isnot [string] -or -not [string]::Equals($row.kind, 'dispatch', 'Ordinal') -or
+        $row.dispatchRoutingSchema -isnot [string] -or $row.dispatchRoutingSchema -cnotmatch '\Awatchdog-dispatch-routing/v[123]\z' -or
+        $row.label -isnot [string] -or $row.label -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\z' -or
+        $row.attemptId -isnot [string] -or $row.attemptId -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\z' -or
+        $row.lane -isnot [string] -or [string]::IsNullOrWhiteSpace($row.lane) -or
+        $row.laneRole -isnot [string] -or -not $roles.Contains($row.laneRole) -or
+        -not (Test-DispatchRoutingLedgerEvidence $row)) { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+    if (-not $byLabel.ContainsKey($row.label)) {
+      $byLabel[$row.label] = [pscustomobject]@{ Row = $row; Conflict = $false }
+    }
+    $label = $byLabel[$row.label]
+    if (-not [string]::Equals($label.Row.attemptId, $row.attemptId, 'Ordinal') -or
+        -not [string]::Equals($label.Row.lane, $row.lane, 'Ordinal') -or
+        -not [string]::Equals($label.Row.laneRole, $row.laneRole, 'Ordinal')) { $label.Conflict = $true }
+
+    if (-not $byAttempt.ContainsKey($row.attemptId)) {
+      $byAttempt[$row.attemptId] = [pscustomobject]@{ Role = $row.laneRole; Issue = $null; Conflict = $false }
+    }
+    $attempt = $byAttempt[$row.attemptId]
+    if (-not [string]::Equals($attempt.Role, $row.laneRole, 'Ordinal')) { $attempt.Conflict = $true }
+    if ($null -ne $row.issue) {
+      if ($null -eq $attempt.Issue) { $attempt.Issue = $row.issue }
+      elseif ($attempt.Issue -ne $row.issue) { $attempt.Conflict = $true }
+    }
+  }
+
+  $mapped = [Collections.Generic.List[object]]::new()
+  $covered = [Collections.Generic.HashSet[int]]::new()
+  foreach ($lane in $Census.activeLanes) {
+    if ($lane.laneRole -isnot [string] -or -not $roles.Contains($lane.laneRole)) { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+    $issue = $null
+    if ($lane.label -is [string] -and $byLabel.ContainsKey($lane.label)) {
+      $label = $byLabel[$lane.label]
+      $attempt = $byAttempt[$label.Row.attemptId]
+      if (-not $label.Conflict -and -not $attempt.Conflict -and
+          [string]::Equals($lane.laneRole, $label.Row.laneRole, 'Ordinal') -and
+          $lane.lane -is [string] -and [string]::Equals($lane.lane, $label.Row.lane, 'Ordinal')) { $issue = $attempt.Issue }
+    }
+    if ($null -eq $issue -and [string]::Equals($lane.laneRole, 'implementation', 'Ordinal')) { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+    if ($null -ne $issue) { [void]$covered.Add($issue) }
+    $mapped.Add([pscustomobject]@{ Label = $lane.label; LaneRole = $lane.laneRole; Issue = $issue })
+  }
+  [pscustomobject]@{ ActiveLanes = $mapped.ToArray(); CoveredIssues = [int[]]@($covered | Sort-Object) }
+}
+
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Get-NextWorkCoveredIssues

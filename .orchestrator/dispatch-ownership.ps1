@@ -1711,6 +1711,7 @@ function Get-LiveDispatchOwnership(
       launcherPid = [long]$record.launcherPid
       launcherStartIdentity = [string]$record.launcherStartIdentity
       lane = [string]$record.lane
+      label = if ($record.PSObject.Properties['label']) { [string]$record.label } else { $null }
       laneRole = [string]$record.laneRole
       worktree = $canonicalWorktree
       branch = $(if ($record.identityMode -ceq "branch" -and
