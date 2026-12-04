@@ -46,9 +46,18 @@ dispatch, release or escaped defect to `state/ledger.jsonl` with `ts`,
 
 ## 4. Capacity: product first
 
-Before dispatching, read `http://127.0.0.1:8318/api/summary`. Run controller
-lanes only on capacity the product loop is not using or cannot use before the
-window resets. Never take the heavy verifier slot (`controller-verify-lock.d`
+Before starting model work, read `GET http://127.0.0.1:8318/api/work` and
+follow the workstation's AgentPools work-advice rules. AgentPools advises;
+the controller decides and keeps product first. For a fresh scaling candidate,
+check `capacity-pacing.ps1` with `-CandidateProject chase-sets-controller`,
+`-CandidateKind controller-lane` and the prepared route's exact
+`-CandidateModel` and `-CandidateEffort`. Reviews and resumes are backfill,
+not fresh-lane scaling. Declare each actual controller lane with
+`POST /api/work` under `chase-sets-controller`, attaching its root session to
+the same ID and ending that ID at terminal. Report declaration failures;
+they do not block the lane. Run controller lanes only on capacity the
+product loop is not using or cannot use before the window resets. Never take
+the heavy verifier slot (`controller-verify-lock.d`
 or `verify-lock.d`) while a product lane holds or is queued for it, never
 reclaim either slot, and never terminate a worker you did not start. A full
 controller battery runs only in a window with no product heavy work queued.

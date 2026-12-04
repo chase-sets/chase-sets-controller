@@ -244,11 +244,17 @@ exit only, never age/prefix sweep. Salvage/transcripts stay outside skills.
 
 ## 10. Scaling
 
-Run `capacity-pacing.ps1` once with cycle `-NowUtc` before adding lanes.
-Provider `newLaneAllowance` bounds fresh lanes; unknown status/census means zero.
-Positive allowance and ready work calls for dispatch. Require live unambiguous
-ownership, safe memory/verifier capacity, healthy queue/deploy. Product/reviews/
-repairs first; backfill before scaling. Model-routing owns quotas.
+Evaluate each prepared fresh-lane route with `capacity-pacing.ps1` and
+`-CandidateProject chase-sets -CandidateKind product-lane`, passing its
+exact `-CandidateModel` and `-CandidateEffort`. It reads fresh
+`GET http://127.0.0.1:8318/api/work`: burn permits ready work subject to
+existing gates, pace needs measured exact-cohort fit, idle admits no fresh work.
+Unknown advice or census means zero. No local burn or headroom math.
+Provider `newLaneAllowance` is for this candidate only; reread before another
+start or after a route change. Positive allowance and ready work calls for
+dispatch. Require live unambiguous ownership, safe memory/verifier capacity,
+healthy queue/deploy. Product/reviews/repairs first; backfill before scaling.
+Model-routing owns quotas.
 
 ## 11. Todd decisions and operator actions
 

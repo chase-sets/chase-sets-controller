@@ -394,39 +394,34 @@ Assert-Mutant 'fable-row-restriction-restored' {Test-OrdinaryModelPolicy ($routi
 Assert-Mutant 'third-model-authorship-restored' {Test-OrdinaryModelPolicy ($routingSkill + ' Authorship must use a third model.')}
 Assert-Mutant 'off-slot-reason-omitted' {Test-CapacityPolicy $milestoneText ([regex]::Replace($routingSkill,'Any lane\s+routed off its slot','A lane follows its slot'))}
 Assert-Mutant 'capacity-strict-prelog-restored' {Test-CapacityPolicy ($milestoneText + ' prepared, prelogged, then launched') $routingSkill}
+$pacingRules = @(
+  'Evaluate each prepared fresh-lane route with `capacity-pacing.ps1`',
+  'Unknown advice or census means zero. No local burn or headroom math.',
+  'Provider `newLaneAllowance` is for this candidate only',
+  'Positive allowance and ready work calls for dispatch.',
+  'Require live unambiguous ownership, safe memory/verifier capacity, healthy queue/deploy.'
+)
 function Test-PacingPolicy([string]$Skill,[string]$Reducer) {
-  # #9316: section 10 states the pacing condition; capacity-pacing.ps1 is its runtime counterpart.
   $section=[regex]::Match($Skill,'(?ms)^## 10\.[^\r\n]*\r?\n(.*?)(?=^## \d+\.|\z)')
   Assert-Enforced $section.Success 'skill section 10 present'
   $text=Compact-Text $section.Value
-  foreach($rule in @(
-'Run `capacity-pacing.ps1` once with cycle `-NowUtc` before adding lanes.',
-'Provider `newLaneAllowance` bounds fresh lanes; unknown status/census means zero.',
-'Positive allowance and ready work calls for dispatch.',
-'Require live unambiguous ownership, safe memory/verifier capacity, healthy queue/deploy.'
-  )) { Assert-Enforced ($text.Contains($rule,[StringComparison]::Ordinal)) "pacing rule missing: $rule" }
-  foreach($needle in @("'capacity-pacing/v1'",'reserve = 0.10','claude = 0.015; codex = 0.009','minLaneHours = 24','windowHours = 168')) {
+  foreach($rule in $pacingRules) { Assert-Enforced ($text.Contains($rule,[StringComparison]::Ordinal)) "pacing rule missing: $rule" }
+  foreach($needle in @("'capacity-pacing/v1'",'/api/work','Get-AgentPoolsCandidateAdvice','Get-PacingCensus')) {
     Assert-Enforced ($Reducer.Contains($needle,[StringComparison]::Ordinal)) "capacity-pacing.ps1 lacks runtime counterpart: $needle"
   }
-  Assert-Enforced (-not $Reducer.Contains('[Math]::Floor($laneBudget / 2)',[StringComparison]::Ordinal)) 'Fable pacing reports only provider-window capacity'
-  Assert-Enforced ($Reducer.Contains('[Math]::Min($pace.paceBudget, $liveLanes + 2)')) 'pace raise remains bounded by two lanes'
+  Assert-Enforced ($Reducer -notmatch '/api/(?:status|summary)|Get-PacingBurn|Get-PacingAccountBudget|FableLaneBudget') 'pacing does not size lanes from local provider budgets'
 }
 $pacingReducer=Read-Strict 'capacity-pacing.ps1'
 Assert-Enforced ((Compact-Text (Read-Strict 'docs/archive/milestone-orchestrator/rule-provenance-v2.24.md')).Contains('supersedes 4388/6101785942',[StringComparison]::Ordinal)) 'release note names 4388/6101785942 as superseded for the rule-change row'
 Test-PacingPolicy $milestoneText $pacingReducer
-foreach ($rule in @(
-'Run `capacity-pacing.ps1` once with cycle `-NowUtc` before adding lanes.',
-'Provider `newLaneAllowance` bounds fresh lanes; unknown status/census means zero.',
-'Positive allowance and ready work calls for dispatch.',
-'Require live unambiguous ownership, safe memory/verifier capacity, healthy queue/deploy.'
-)) {
+foreach ($rule in $pacingRules) {
   $pattern = ([regex]::Escape($rule)).Replace('\ ', '\s+')
   $mutated = [regex]::Replace($milestoneText,$pattern,'MUTANT_REMOVED')
   Assert-Enforced ($mutated -cne $milestoneText) 'pacing mutant changes its boundary'
   Assert-Mutant "pacing:$rule" { Test-PacingPolicy $mutated $pacingReducer }
 }
-Assert-Mutant 'pacing-reserve-drifted' {Test-PacingPolicy $milestoneText ($pacingReducer.Replace('reserve = 0.10','reserve = 0.05'))}
-Assert-Mutant 'pacing-credit-raise-omitted' {Test-PacingPolicy $milestoneText ($pacingReducer.Replace('[Math]::Min($pace.paceBudget, $liveLanes + 2)', '$pace.paceBudget'))}
+Assert-Mutant 'pacing-status-fallback-restored' {Test-PacingPolicy $milestoneText ($pacingReducer + ' /api/status')}
+Assert-Mutant 'pacing-census-omitted' {Test-PacingPolicy $milestoneText ($pacingReducer.Replace('Get-PacingCensus','MUTANT_OMITTED'))}
 # --- checkout identity and container bootstrap --------------------------------
 # One AGENTS.md serves both the product container (tag install target) and every
 # controller development checkout, so it must open by telling them apart.
@@ -805,7 +800,7 @@ Assert-Mutant 'controller-shared-pointer-deleted' { Test-SharedPointers $milesto
 Assert-Mutant 'milestone-product-only-deleted' { Test-SharedPointers ($milestoneText.Replace('Product loop only (Chase Sets delivery from the product container): ', '')) $controllerSkill }
 Assert-Mutant 'controller-loads-milestone' { Test-SharedPointers $milestoneText ($controllerSkill.Replace('Never load milestone-orchestrator; it is the product loop''s skill. ', '')) }
 
-Write-Output 'PASS 9737 AC5 pace-raise-pin=PASS dispatch-duty-pin=PASS mutants=2 survivors=0'
+Write-Output 'PASS work-advice pacing contract, fresh-lane dispatch duty and no local sizing fallback'
 Write-Output "PASS platform-supervision boundaries=$($platformRules.Count) whitespace-control=PASS"
 Write-Output "PASS platform-handoff shared-rules=$($handoffRules.Count) take-back-reasons=$($takeBackReasons.Count) supervision-rules=$($supervisionRules.Count) skill-files=$($skillFiles.Count) mutants=$handoffMutants survivors=0"
 Write-Output "PASS contract-enforcement files=$($hygieneFiles.Count) assertions=$($script:assertions) mutants=$($script:mutants) survivors=0"

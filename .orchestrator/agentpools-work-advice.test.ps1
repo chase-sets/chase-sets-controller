@@ -61,8 +61,12 @@ Assert-AdviceCase 'rolling natural pace' {
   $a.source = 'natural'; $a.from = $null; $a.until = $null; $c.fitsInSpare = $null
 } WORK_ADVICE_PACE_FITS $true
 Assert-AdviceCase 'burn has no measured cost prerequisite' {
-  $a.mode = 'burn'; $a.spareUnitsPerHour = $null; $a.pendingUnknown = 2; $p.costs = @()
+  $a.mode = 'burn'; $a.ceilingUnitsPerHour = 47.6; $a.spareUnitsPerHour = $null; $a.pendingUnknown = 2; $p.costs = @()
 } WORK_ADVICE_BURN $true
+Assert-AdviceCase 'burn with missing ceiling' { $a.mode = 'burn' } WORK_ADVICE_INVALID
+Assert-AdviceCase 'burn with non-scalar ceiling' {
+  $a.mode = 'burn'; $a.ceilingUnitsPerHour = @(47.6)
+} WORK_ADVICE_INVALID
 Assert-AdviceCase 'idle' { $a.mode = 'idle' } WORK_ADVICE_IDLE
 Assert-AdviceCase 'native unknown' { $a.mode = 'unknown' } WORK_ADVICE_UNKNOWN
 Assert-AdviceCase 'missing provider' {} WORK_ADVICE_UNKNOWN -Provider 'claude'

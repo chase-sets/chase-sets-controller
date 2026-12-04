@@ -76,7 +76,11 @@ function Get-AgentPoolsCandidateAdvice {
         $null -ne $fromRaw -or $null -ne $untilRaw) { return 'WORK_ADVICE_INVALID' }
 
     if ($ordinal.Equals($nativeMode, 'idle')) { return 'WORK_ADVICE_IDLE' }
-    if ($ordinal.Equals($nativeMode, 'burn')) { return 'WORK_ADVICE_BURN' }
+    if ($ordinal.Equals($nativeMode, 'burn')) {
+      $ceiling = Get-AgentPoolsAdviceField $advice 'ceilingUnitsPerHour'
+      if (-not (Test-AgentPoolsAdviceNumber $ceiling) -or $ceiling -le 0) { return 'WORK_ADVICE_INVALID' }
+      return 'WORK_ADVICE_BURN'
+    }
     if (-not $ordinal.Equals($nativeMode, 'pace')) { return 'WORK_ADVICE_UNKNOWN' }
 
     $spare = Get-AgentPoolsAdviceField $advice 'spareUnitsPerHour'
