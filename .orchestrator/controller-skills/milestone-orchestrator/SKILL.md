@@ -250,11 +250,19 @@ exact `-CandidateModel` and `-CandidateEffort`. It reads fresh
 `GET http://127.0.0.1:8318/api/work`: burn permits ready work subject to
 existing gates, pace needs measured exact-cohort fit, idle admits no fresh work.
 Unknown advice or census means zero. No local burn or headroom math.
-Provider `newLaneAllowance` is for this candidate only; reread before another
-start or after a route change. Positive allowance and ready work calls for
-dispatch. Require live unambiguous ownership, safe memory/verifier capacity,
-healthy queue/deploy. Product/reviews/repairs first; backfill before scaling.
-Model-routing owns quotas.
+Provider `newLaneAllowance` is for this candidate only. Require the pacing
+result's candidate provider/model/effort and
+`registryAuthorityDigest` to match `-PrepareRoute` (the digest is under
+`routing`). Positive allowance and ready work calls for dispatch. Launch with
+the same request plus `-ExpectedPacedRoute` set to its `pacedRouteIdentity`.
+On `PACED_ROUTE_CHANGED`, prepare and pace again before retrying. Prepare and
+pace separately for each fresh start. Require live unambiguous ownership,
+safe memory/verifier capacity, healthy queue/deploy. Product/reviews/repairs
+first; backfill before scaling. Model-routing owns quotas.
+
+`dispatch-lane.ps1` declares each acknowledged model child under `chase-sets`,
+attaches the root session and ends the same launch ID. Do not post a second
+declaration for a dispatched lane. Declaration failures warn, never block.
 
 ## 11. Todd decisions and operator actions
 

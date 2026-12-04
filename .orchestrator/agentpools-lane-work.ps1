@@ -65,20 +65,28 @@ function Start-AgentPoolsLaneWork([string]$Id, [bool]$Controller, [string]$Provi
 }
 
 function Wait-AgentPoolsLaneRoot($Work, $Process) {
-  if ($Work.rootSid) { return }
-  # Reuse the launcher's existing child wait. Only poll for an initial root,
-  # without delaying the child, aborting it, or imposing a lane timeout.
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  do {
-    $root = Get-AgentPoolsLaneRootSid $Work.body.provider $Work.path
-    if ($root) {
-      $Work.rootSid = $root
-      $Work.body.rootSid = $root
-      $Work.rootAccepted = Send-AgentPoolsLaneWork $Work.body 'root'
-      $Work.accepted = $Work.accepted -or $Work.rootAccepted
-      return
+  if ($Work.rootAccepted) { return }
+  # The foreground child owns its lifetime. Back off observability work on
+  # that same process until the complete declaration is accepted or it exits.
+  $delayMs = 1000
+  while (-not $Process.WaitForExit($delayMs)) {
+    if (-not $Work.rootSid) {
+      $root = Get-AgentPoolsLaneRootSid $Work.body.provider $Work.path
+      if ($root) {
+        $Work.rootSid = $root
+        $Work.body.rootSid = $root
+      }
     }
-  } while ($clock.Elapsed.TotalSeconds -lt 60 -and -not $Process.WaitForExit(1000))
+    if (-not $Work.accepted -or $Work.rootSid) {
+      $phase = if ($Work.accepted) { 'root' } else { 'start-retry' }
+      if (Send-AgentPoolsLaneWork $Work.body $phase) {
+        $Work.accepted = $true
+        $Work.rootAccepted = [bool]$Work.rootSid
+        if ($Work.rootAccepted) { return }
+      }
+    }
+    $delayMs = [Math]::Min(30000, $delayMs * 2)
+  }
 }
 
 function Complete-AgentPoolsLaneWork($Work) {

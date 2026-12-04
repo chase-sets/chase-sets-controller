@@ -51,11 +51,16 @@ follow the workstation's AgentPools work-advice rules. AgentPools advises;
 the controller decides and keeps product first. For a fresh scaling candidate,
 check `capacity-pacing.ps1` with `-CandidateProject chase-sets-controller`,
 `-CandidateKind controller-lane` and the prepared route's exact
-`-CandidateModel` and `-CandidateEffort`. Reviews and resumes are backfill,
-not fresh-lane scaling. Declare each actual controller lane with
-`POST /api/work` under `chase-sets-controller`, attaching its root session to
-the same ID and ending that ID at terminal. Report declaration failures;
-they do not block the lane. Run controller lanes only on capacity the
+`-CandidateModel` and `-CandidateEffort`. Require its candidate
+provider/model/effort and `registryAuthorityDigest` to match `-PrepareRoute`
+(digest under `routing`), and that provider's `newLaneAllowance` to be positive.
+Launch the same request with `-ExpectedPacedRoute` set to the prepared
+`pacedRouteIdentity`; on `PACED_ROUTE_CHANGED`, prepare and pace again before
+retrying. Reviews and resumes are backfill, not fresh-lane scaling.
+`dispatch-lane.ps1` declares each acknowledged model child under
+`chase-sets-controller`, attaches the root session and ends the same launch
+ID. Do not post a second declaration for a dispatched lane. Declaration
+failures warn, never block. Run controller lanes only on capacity the
 product loop is not using or cannot use before the window resets. Never take
 the heavy verifier slot (`controller-verify-lock.d`
 or `verify-lock.d`) while a product lane holds or is queued for it, never

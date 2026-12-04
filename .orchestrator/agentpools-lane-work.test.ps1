@@ -9,6 +9,7 @@ $id = '20000000-0000-4000-8000-000000000001'
 $script:requests = [Collections.Generic.List[object]]::new()
 $script:fail = [Collections.Generic.Queue[bool]]::new()
 $script:assertions = 0
+$script:lifecycleProcess = $null
 
 function Assert-LaneWork([bool]$Condition, [string]$Message) {
   $script:assertions++
@@ -23,7 +24,15 @@ function Invoke-WebRequest {
   Assert-LaneWork ($Uri -ceq 'http://127.0.0.1:8318/api/work' -and $Method -ceq 'Post' -and $NoProxy) 'fixed local POST transport'
   Assert-LaneWork ($ContentType -ceq 'application/json' -and $Headers.Origin -ceq 'http://127.0.0.1:8318') 'same-origin JSON'
   Assert-LaneWork ($MaximumRedirection -eq 0 -and $ConnectionTimeoutSeconds -eq 2 -and $OperationTimeoutSeconds -eq 2) 'bounded non-redirecting write'
-  $script:requests.Add((ConvertFrom-Json -InputObject $Body -AsHashtable))
+  $request = ConvertFrom-Json -InputObject $Body -AsHashtable
+  if ($script:lifecycleProcess) {
+    if ($request.ended) {
+      Assert-LaneWork ($script:lifecycleProcess.exited -and $script:lifecycleProcess.receipt) 'terminal transport follows verified wait and terminal watchdog receipt'
+    } else {
+      Assert-LaneWork (-not $script:lifecycleProcess.exited) 'start and root reconciliation precede child exit'
+    }
+  }
+  $script:requests.Add($request)
   if ($script:fail.Count -gt 0 -and $script:fail.Dequeue()) { throw 'mock transport stopped receiving' }
   [pscustomobject]@{StatusCode=200}
 }
@@ -86,6 +95,29 @@ try {
     $script:requests[3].id -ceq $script:requests[4].id) 'terminal retry is the same idempotent event'
   $script:requests.Clear()
 
+  # The same running child can recover a rejected start even if its root was
+  # already visible, or attach a root after more than a minute has elapsed.
+  foreach ($lateRoot in @($false,$true)) {
+    $script:requests.Clear()
+    Set-RootRecord $(if ($lateRoot) { $codex } else { $codex+"`n" })
+    if (-not $lateRoot) { $script:fail.Enqueue($true) }
+    $reconciled = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path 3>$null
+    $running = [pscustomobject]@{path=$path;record=$codex+"`n";waited=0;waits=[Collections.Generic.List[int]]::new();lateRoot=$lateRoot}
+    $running | Add-Member ScriptMethod WaitForExit {
+      param([int]$Milliseconds)
+      $this.waits.Add($Milliseconds)
+      $this.waited += $Milliseconds
+      if ($this.lateRoot -and $this.waited -gt 60000) { [IO.File]::WriteAllText($this.path,$this.record) }
+      return ($this.waits.Count -ge 16)
+    }
+    Wait-AgentPoolsLaneRoot $reconciled $running
+    Assert-LaneWork ($reconciled.accepted -and $reconciled.rootAccepted -and $reconciled.rootSid -ceq $sid -and $script:requests.Count -eq 2 -and
+      $script:requests[1].id -ceq $id -and $script:requests[1].rootSid -ceq $sid -and -not $script:requests[1].ended) 'running child reconciles start and root on the same launch before terminal'
+    Assert-LaneWork ($running.waits.Count -gt 0 -and ($running.waits | Measure-Object -Maximum).Maximum -le 30000 -and
+      (-not $lateRoot -or $running.waited -gt 60000)) 'bounded retry intervals do not impose a 60-second root deadline'
+  }
+  $script:requests.Clear()
+
   # Transport unavailable throughout. Callers still receive scoped local state
   # and terminal retry stays bounded with enough identity for a fresh upsert.
   foreach ($n in 1..3) { $script:fail.Enqueue($true) }
@@ -103,20 +135,64 @@ try {
     $n.Clauses[0].Item2.Extent.Text.Contains('Start-AgentPoolsLaneWork') -and
     $n.Clauses[0].Item1.Extent.Text.Contains('$ownershipRecord.state')}, $true)
   Assert-LaneWork ($null -ne $startHook) 'canonical launcher contains a verified start hook'
-  $before = $script:requests.Count
+  $terminalHook = $ast.Find({param($n) $n -is [Management.Automation.Language.TryStatementAst] -and
+    $n.Body.Extent.Text.Contains("Write-WatchdogSpec 'exited'") -and
+    $n.Finally -and $n.Finally.Extent.Text.Contains('Complete-AgentPoolsLaneWork')}, $true)
+  Assert-LaneWork ($null -ne $terminalHook -and $terminalHook.Parent -eq $startHook.Parent) 'canonical start, foreground wait and terminal proof share the lifecycle'
+  $source = [IO.File]::ReadAllText($launcher)
+  $lifecycle = $source.Substring($startHook.Extent.StartOffset, $terminalHook.Extent.EndOffset - $startHook.Extent.StartOffset)
+  $guard = $startHook.Clauses[0].Item1.Extent.Text
+  $fixture = Join-Path $root 'lifecycle.ps1'
+  $mutant = Join-Path $root 'unconditional-start.ps1'
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1') -Destination $root
+  [IO.File]::WriteAllText($fixture, $lifecycle)
+  [IO.File]::WriteAllText($mutant, $lifecycle.Replace($guard, '$true'))
+
+  function Invoke-LifecycleFixture($Variant, [string]$Script = $fixture) {
+    $ownershipRecord = @{state=$Variant.state}
+    $ExecutablePath = if ($Variant.fake) { 'fake.exe' }
+    $LongProductGate = $Variant.verifier
+    $launchId=$id; $ReviewTarget='controller'; $LaneRole='review'
+    $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $stdoutPath=$path
+    $agentPoolsWork=$null; $startedRecord=@{childStartIdentity='inert-child'}
+    $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
+    $process | Add-Member ScriptMethod WaitForExit {
+      if ($args.Count -eq 0) { $this.exited=$true; return }
+      $this.waited += $args[0]
+      if ($this.lateRoot -and $this.waited -ge 60000) { [IO.File]::WriteAllText($this.path,$this.record) }
+      return $this.waited -gt 120000
+    }
+    function Write-WatchdogSpec($Status,$PidValue,$Identity,$Code) {
+      $process.receipt = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq 42 -and $Identity -ceq 'inert-child' -and $Code -eq 17
+    }
+    $script:requests.Clear()
+    Set-RootRecord $(if ($Variant.lateRoot) { $codex } else { $codex+"`n" })
+    if ($Variant.failStart) { $script:fail.Enqueue($true) }
+    $script:lifecycleProcess=$process
+    try { $messages = @(. $Script 3>&1) }
+    finally { $script:lifecycleProcess=$null }
+    Assert-LaneWork (-not ($messages -match 'declaration observation failed|terminal declaration failed')) "isolated lifecycle must not swallow a hook error: $messages"
+    Assert-LaneWork ($process.receipt) 'canonical terminal seam runs after foreground wait with the exact child exit code'
+  }
+
+  foreach ($case in @(@{}, @{failStart=$true}, @{lateRoot=$true})) {
+    $case.state='started'
+    Invoke-LifecycleFixture $case
+    $count = if ($case.failStart -or $case.lateRoot) { 3 } else { 2 }
+    Assert-LaneWork ($script:requests.Count -eq $count -and $script:requests[$count-2].rootSid -ceq $sid -and
+      -not $script:requests[$count-2].ended -and $script:requests[$count-1].ended -and
+      @($script:requests | Where-Object { $_.id -cne $id }).Count -eq 0) "canonical verified launch sends same-ID start, reconciles while running when needed, then ends (expected $count calls, got $($script:requests.Count))"
+  }
   foreach ($variant in @(
     @{state='launching';fake=$false;verifier=$false},
     @{state='started';fake=$true;verifier=$false},
     @{state='started';fake=$false;verifier=$true}
   )) {
-    & {
-      $ownershipRecord = @{state=$variant.state}
-      $ExecutablePath = if ($variant.fake) { 'fake.exe' }
-      $LongProductGate = $variant.verifier
-      & ([scriptblock]::Create($startHook.Extent.Text))
-    }
+    Invoke-LifecycleFixture $variant
+    Assert-LaneWork ($script:requests.Count -eq 0) 'unacknowledged start, fake harness and non-model verifier do not declare'
+    Invoke-LifecycleFixture $variant $mutant
+    Assert-LaneWork ($script:requests.Count -eq 2 -and $script:requests[1].ended) 'removing the start guard violates the zero-request control'
   }
-  Assert-LaneWork ($script:requests.Count -eq $before) 'unacknowledged start, fake harness and non-model verifier do not declare'
   "AgentPools lane work: $script:assertions assertions passed."
 } finally {
   $resolved = [IO.Path]::GetFullPath($root)
