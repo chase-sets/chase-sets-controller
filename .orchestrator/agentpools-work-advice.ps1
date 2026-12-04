@@ -1,5 +1,17 @@
 # Pure interpretation of one work-advice/v1 snapshot for one candidate.
 # This does not reserve work or replace registry, ownership, or host admission.
+function Assert-AgentPoolsAdviceJsonMembers($Element) {
+  if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($member in $Element.EnumerateObject()) {
+      if (-not $seen.Add($member.Name)) { throw 'Duplicate work-advice member' }
+      Assert-AgentPoolsAdviceJsonMembers $member.Value
+    }
+  } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+    foreach ($item in $Element.EnumerateArray()) { Assert-AgentPoolsAdviceJsonMembers $item }
+  }
+}
+
 function Get-AgentPoolsAdviceField($Object, [string]$Name) {
   if ($Object -is [Collections.IDictionary]) {
     foreach ($key in $Object.Keys) {
@@ -107,10 +119,10 @@ function Get-AgentPoolsCandidateAdvice {
     $fit = Get-AgentPoolsAdviceField $matched[0] 'fitsInSpare'
     if (-not (Test-AgentPoolsAdviceNumber $cost) -or $cost -le 0 -or
         ($samples -isnot [int] -and $samples -isnot [long]) -or $samples -le 0 -or
-        ($null -ne $fit -and (($fit -isnot [int] -and $fit -isnot [long]) -or $fit -lt 0))) {
+        ($fit -isnot [int] -and $fit -isnot [long]) -or $fit -lt 0) {
       return 'WORK_ADVICE_COST_UNKNOWN'
     }
-    if ($cost -gt $spare -or ($null -ne $fit -and $fit -lt 1)) { return 'WORK_ADVICE_NO_SPARE' }
+    if ($cost -gt $spare -or $fit -lt 1) { return 'WORK_ADVICE_NO_SPARE' }
     return 'WORK_ADVICE_PACE_FITS'
   }
   switch -CaseSensitive ($reason) {

@@ -23,7 +23,8 @@ function New-WorkAdvice {
 }
 
 function Assert-Decision {
-  param([string]$Name, [scriptblock]$Change, [string]$Expected, [int]$Codex = 0, [int]$Claude = 0)
+  param([string]$Name, [scriptblock]$Change, [string]$Expected, [int]$Codex = 0, [int]$Claude = 0,
+    [scriptblock]$RawAdvice)
   $argsForRun = @{
     CandidateProject='chase-sets';CandidateKind='product-lane';CandidateModel='gpt-6.2-sol';CandidateEffort='high'
     StateRoot=$fixture.stateRoot;LkgPath=$fixture.lkgPath;NowUtc=$now.ToString('o')
@@ -32,7 +33,10 @@ function Assert-Decision {
   $advice = New-WorkAdvice
   $census = @{activeLanes=@(@{family='sol'},@{slot='claude.fallback'});health=@{status='ok'}}
   & $Change
-  Write-FixtureJson $advicePath $advice
+  if ($RawAdvice) {
+    $serialized = ConvertTo-Json -InputObject $advice -Depth 20 -Compress
+    [IO.File]::WriteAllText($advicePath, (& $RawAdvice $serialized))
+  } else { Write-FixtureJson $advicePath $advice }
   Write-FixtureJson $censusPath $census
   $raw = & $reducer @argsForRun
   $result = ConvertFrom-Json -InputObject $raw -AsHashtable
@@ -93,6 +97,13 @@ try {
     $argsForRun.CandidateProject='chase-sets-controller'; $argsForRun.CandidateKind='controller-lane'
   } WORK_ADVICE_BURN 1
   $null = Assert-Decision 'pace exact fit' { $argsForRun.CandidateModel='claude-opus' } WORK_ADVICE_PACE_FITS 0 1
+  $null = Assert-Decision 'pace with null fit' {
+    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.costs[0].fitsInSpare=$null
+  } WORK_ADVICE_COST_UNKNOWN
+  $null = Assert-Decision 'duplicate mode cannot turn idle into burn' {} WORK_ADVICE_INVALID -RawAdvice {
+    param($Json)
+    $Json.Replace('"mode":"burn"','"mode":"idle","mo\u0064e":"burn"')
+  }
   $null = Assert-Decision 'pace wrong cost cohort' {
     $argsForRun.CandidateModel='claude-opus'; $argsForRun.CandidateEffort='medium'
   } WORK_ADVICE_COST_UNKNOWN

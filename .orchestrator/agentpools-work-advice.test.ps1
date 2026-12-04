@@ -58,7 +58,7 @@ function Assert-AdviceCase {
 
 Assert-AdviceCase 'pace threshold is inclusive' {} WORK_ADVICE_PACE_FITS $true
 Assert-AdviceCase 'rolling natural pace' {
-  $a.source = 'natural'; $a.from = $null; $a.until = $null; $c.fitsInSpare = $null
+  $a.source = 'natural'; $a.from = $null; $a.until = $null
 } WORK_ADVICE_PACE_FITS $true
 Assert-AdviceCase 'burn has no measured cost prerequisite' {
   $a.mode = 'burn'; $a.ceilingUnitsPerHour = 47.6; $a.spareUnitsPerHour = $null; $a.pendingUnknown = 2; $p.costs = @()
@@ -99,6 +99,8 @@ Assert-AdviceCase 'no costs' { $p.costs = @() } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'duplicate exact cohort' { $p.costs = @($c, $c) } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'cost is not a number' { $c.unitsPerHour = '2.25' } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'non-scalar fit' { $c.fitsInSpare = @(1) } WORK_ADVICE_COST_UNKNOWN
+Assert-AdviceCase 'null producer fit' { $c.fitsInSpare = $null } WORK_ADVICE_COST_UNKNOWN
+Assert-AdviceCase 'missing producer fit' { $c.Remove('fitsInSpare') } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'negative fit' { $c.fitsInSpare = -1 } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'unmeasured cohort' { $c.samples = 0 } WORK_ADVICE_COST_UNKNOWN
 

@@ -41,6 +41,8 @@ function Read-PacingAdvice([string]$Path) {
     }
   } catch { $result.reason = 'WORK_ADVICE_UNREACHABLE'; return $result }
   try {
+    $document = [Text.Json.JsonDocument]::Parse($body)
+    try { Assert-AgentPoolsAdviceJsonMembers $document.RootElement } finally { $document.Dispose() }
     $result.snapshot = ConvertFrom-Json -InputObject $body -AsHashtable -Depth 30 -DateKind String -NoEnumerate -ErrorAction Stop
   } catch { $result.reason = 'WORK_ADVICE_INVALID' }
   return $result
