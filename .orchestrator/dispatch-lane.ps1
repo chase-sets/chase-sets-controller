@@ -1436,9 +1436,32 @@ try {
     $resumeAdmission = $null
   }
   Write-Output "dispatch-lane: pid $($process.Id)"
+  $agentPoolsWork = $null
+  if ($ownershipRecord.state -ceq 'started' -and -not $ExecutablePath -and -not $LongProductGate) {
+    try {
+      . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+      $controllerLane = $ReviewTarget -ceq 'controller'
+      if ($LaneRole -cne 'review') {
+        $controllerMarker = @(& git -C $worktreeResolved ls-tree --name-only $admissionHead -- '.orchestrator/controller-release-battery.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'AgentPools work project could not be identified' }
+        $controllerLane = $controllerMarker.Count -gt 0
+      }
+      $agentPoolsWork = Start-AgentPoolsLaneWork $launchId $controllerLane $Harness $Model $Effort $stdoutPath
+      Wait-AgentPoolsLaneRoot $agentPoolsWork $process
+    } catch {
+      Write-Warning "AgentPools declaration observation failed (launch $launchId); continuing the lane." -WarningAction Continue
+    }
+  }
   $process.WaitForExit()
   $childExitCode = $process.ExitCode
-  Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
+  try {
+    Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
+  } finally {
+    if ($agentPoolsWork) {
+      try { Complete-AgentPoolsLaneWork $agentPoolsWork }
+      catch { Write-Warning "AgentPools terminal declaration failed (launch $launchId)." -WarningAction Continue }
+    }
+  }
   if ($Harness -eq "claude" -and $childExitCode -eq 0) {
     $audit = Test-ClaudeStreamJsonCompletion $stdoutPath
     if (-not $audit.accepted) {
