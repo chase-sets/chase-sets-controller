@@ -50,8 +50,26 @@ function Send-AgentPoolsLaneWork($Body, [string]$Phase) {
   return $false
 }
 
+function Get-AgentPoolsEndReceipt([string]$RuntimeRoot, $Anchor, [string]$Provider, [string]$Model, [string]$Effort, [string]$Path) {
+  $id = [string]$Anchor.launchId
+  if ($id -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' -or $id -ceq [guid]::Empty.ToString()) {
+    throw 'AgentPools launch ID is invalid'
+  }
+  # The writer has a verified started owner; recovery has the matching native
+  # watchdog spec. Bind both ends, not the reusable label or PID alone.
+  $identity = [ordered]@{
+    id=$id; label=[string]$Anchor.label; head=[string]$Anchor.head; branch=[string]$Anchor.branch
+    worktree=[string]$Anchor.worktree; transcript=$Path
+    launcherPid=[long]$Anchor.launcherPid; launcherStart=[string]$Anchor.launcherStartIdentity
+    childPid=[long]$Anchor.childPid; childStart=[string]$Anchor.childStartIdentity
+    provider=$Provider; model=$Model; effort=$Effort
+  }
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($identity | ConvertTo-Json -Compress))
+  @{path=(Join-Path $RuntimeRoot "agentpools-lane-end-$id.receipt"); binding=([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)))}
+}
+
 function Start-AgentPoolsLaneWork([string]$Id, [bool]$Controller, [string]$Provider, [string]$Model,
-    [string]$Effort, [string]$Path) {
+    [string]$Effort, [string]$Path, [string]$RuntimeRoot, $Owner) {
   $body = [ordered]@{
     id=$Id
     project=$(if ($Controller) { 'chase-sets-controller' } else { 'chase-sets' })
@@ -60,8 +78,18 @@ function Start-AgentPoolsLaneWork([string]$Id, [bool]$Controller, [string]$Provi
   }
   $root = Get-AgentPoolsLaneRootSid $Provider $Path
   if ($root) { $body.rootSid = $root }
+  $receipt = $null
+  if ($RuntimeRoot) {
+    if ($null -eq $Owner -or $Owner.state -cne 'started' -or $Owner.launchId -cne $Id -or $Owner.transcriptPath -cne $Path) {
+      throw 'AgentPools declaration has no exact started owner'
+    }
+    $receipt = Get-AgentPoolsEndReceipt $RuntimeRoot $Owner $Provider $Model $Effort $Path
+    $bytes = [Text.Encoding]::ASCII.GetBytes("agentpools-lane-end/v1 $($receipt.binding) $($body.project)`n")
+    $stream = [IO.File]::Open($receipt.path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }
+  }
   $accepted = Send-AgentPoolsLaneWork $body 'start'
-  [ordered]@{body=$body;accepted=$accepted;rootSid=$root;rootAccepted=($accepted -and [bool]$root);path=$Path}
+  [ordered]@{body=$body;accepted=$accepted;rootSid=$root;rootAccepted=($accepted -and [bool]$root);path=$Path;receipt=$receipt}
 }
 
 function Wait-AgentPoolsLaneRoot($Work, $Process) {
@@ -89,6 +117,39 @@ function Wait-AgentPoolsLaneRoot($Work, $Process) {
   }
 }
 
+function Send-AgentPoolsLaneEnd($Receipt, $Body, [int]$Attempts) {
+  $stream = $null
+  try {
+    if ($Receipt) {
+      # A bounded, per-launch exclusive handle serializes delivery and its
+      # acknowledgement. An empty receipt means the endpoint accepted end.
+      $stream = [IO.File]::Open($Receipt.path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      if ($stream.Length -eq 0) { return }
+      if ($stream.Length -gt 160) { throw 'AgentPools end receipt size is invalid' }
+      $bytes = [byte[]]::new($stream.Length)
+      $stream.ReadExactly($bytes)
+      $value = [Text.Encoding]::ASCII.GetString($bytes)
+      $project = @('chase-sets','chase-sets-controller') | Where-Object { $value -ceq "agentpools-lane-end/v1 $($Receipt.binding) $_`n" }
+      if (-not $project -or ($Body.project -and $Body.project -cne $project)) { throw 'AgentPools end receipt identity mismatch' }
+      if ($Body.provider) {
+        $Body.project = $project
+        $Body.kind = if ($project -ceq 'chase-sets-controller') { 'controller-lane' } else { 'product-lane' }
+      }
+    }
+    for ($i = 0; $i -lt $Attempts; $i++) {
+      $phase = if ($i -eq 0) { 'end' } else { 'end-retry' }
+      if (Send-AgentPoolsLaneWork $Body $phase) {
+        if ($stream) { $stream.SetLength(0); $stream.Flush($true) }
+        return
+      }
+    }
+  } catch {
+    Write-Warning "AgentPools terminal receipt unavailable (launch $($Body.id)); delivery remains unconfirmed." -WarningAction Continue
+  } finally {
+    if ($stream) { $stream.Dispose() }
+  }
+}
+
 function Complete-AgentPoolsLaneWork($Work) {
   $root = if ($Work.rootSid) { $Work.rootSid } else { Get-AgentPoolsLaneRootSid $Work.body.provider $Work.path }
   if ($root -and -not $Work.rootAccepted) { $Work.body.rootSid = $root }
@@ -101,7 +162,15 @@ function Complete-AgentPoolsLaneWork($Work) {
   if (-not $Work.accepted -or ($root -and -not $Work.rootAccepted)) {
     foreach ($entry in $Work.body.GetEnumerator()) { $end[$entry.Key] = $entry.Value }
   }
-  if (-not (Send-AgentPoolsLaneWork $end 'end')) {
-    $null = Send-AgentPoolsLaneWork $end 'end-retry'
-  }
+  Send-AgentPoolsLaneEnd $Work.receipt $end 2
+}
+
+function Repair-AgentPoolsLaneEnd([string]$RuntimeRoot, $Spec, [string]$RootSid) {
+  # Caller supplies the complete current watchdog spec only after it proved
+  # exact launcher/child death and no remaining descendants.
+  $receipt = Get-AgentPoolsEndReceipt $RuntimeRoot $Spec $Spec.harness $Spec.model $Spec.effort $Spec.partialReportPath
+  if (-not [IO.File]::Exists($receipt.path)) { return }
+  $end = [ordered]@{id=$Spec.launchId; ended=$true; provider=$Spec.harness; model=$Spec.model; effort=$Spec.effort}
+  if ($RootSid) { $end.rootSid = $RootSid }
+  Send-AgentPoolsLaneEnd $receipt $end 1
 }

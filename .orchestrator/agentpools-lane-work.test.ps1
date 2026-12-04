@@ -10,6 +10,7 @@ $script:requests = [Collections.Generic.List[object]]::new()
 $script:fail = [Collections.Generic.Queue[bool]]::new()
 $script:assertions = 0
 $script:lifecycleProcess = $null
+$script:endFailures = 0
 
 function Assert-LaneWork([bool]$Condition, [string]$Message) {
   $script:assertions++
@@ -33,6 +34,7 @@ function Invoke-WebRequest {
     }
   }
   $script:requests.Add($request)
+  if ($request.ended -and $script:endFailures -gt 0) { $script:endFailures--; throw 'mock terminal transport failed' }
   if ($script:fail.Count -gt 0 -and $script:fail.Dequeue()) { throw 'mock transport stopped receiving' }
   [pscustomobject]@{StatusCode=200}
 }
@@ -143,18 +145,25 @@ try {
   $lifecycle = $source.Substring($startHook.Extent.StartOffset, $terminalHook.Extent.EndOffset - $startHook.Extent.StartOffset)
   $guard = $startHook.Clauses[0].Item1.Extent.Text
   $fixture = Join-Path $root 'lifecycle.ps1'
+  $startOnly = Join-Path $root 'start-only.ps1'
   $mutant = Join-Path $root 'unconditional-start.ps1'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1') -Destination $root
   [IO.File]::WriteAllText($fixture, $lifecycle)
+  [IO.File]::WriteAllText($startOnly, $startHook.Extent.Text)
   [IO.File]::WriteAllText($mutant, $lifecycle.Replace($guard, '$true'))
 
+  $proofPath = Join-Path $root "agentpools-lane-end-$id.receipt"
+  function New-LifecycleOwner([string]$State) {
+    @{state=$State; launchId=$id; label='test-lane'; head=('a'*40); branch='test-branch'; worktree=$root; transcriptPath=$path
+      launcherPid=21; launcherStartIdentity='2026-12-04T20:00:00Z'; childPid=42; childStartIdentity='2026-12-04T20:00:01Z'}
+  }
   function Invoke-LifecycleFixture($Variant, [string]$Script = $fixture) {
-    $ownershipRecord = @{state=$Variant.state}
+    $ownershipRecord = New-LifecycleOwner $Variant.state
     $ExecutablePath = if ($Variant.fake) { 'fake.exe' }
     $LongProductGate = $Variant.verifier
     $launchId=$id; $ReviewTarget='controller'; $LaneRole='review'
-    $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $stdoutPath=$path
-    $agentPoolsWork=$null; $startedRecord=@{childStartIdentity='inert-child'}
+    $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $stdoutPath=$path; $runtimeRoot=$root
+    $agentPoolsWork=$null; $startedRecord=$ownershipRecord
     $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
     $process | Add-Member ScriptMethod WaitForExit {
       if ($args.Count -eq 0) { $this.exited=$true; return }
@@ -163,16 +172,18 @@ try {
       return $this.waited -gt 120000
     }
     function Write-WatchdogSpec($Status,$PidValue,$Identity,$Code) {
-      $process.receipt = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq 42 -and $Identity -ceq 'inert-child' -and $Code -eq 17
+      $process.receipt = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq 42 -and $Identity -ceq $ownershipRecord.childStartIdentity -and $Code -eq 17
     }
     $script:requests.Clear()
+    [IO.File]::Delete($proofPath)
     Set-RootRecord $(if ($Variant.lateRoot) { $codex } else { $codex+"`n" })
     if ($Variant.failStart) { $script:fail.Enqueue($true) }
     $script:lifecycleProcess=$process
     try { $messages = @(. $Script 3>&1) }
     finally { $script:lifecycleProcess=$null }
-    Assert-LaneWork (-not ($messages -match 'declaration observation failed|terminal declaration failed')) "isolated lifecycle must not swallow a hook error: $messages"
-    Assert-LaneWork ($process.receipt) 'canonical terminal seam runs after foreground wait with the exact child exit code'
+    $hookFailure = [bool]($messages -match 'declaration observation failed|terminal declaration failed')
+    Assert-LaneWork ($hookFailure -eq ($Script -ceq $mutant -and $Variant.state -cne 'started')) "isolated lifecycle must not swallow an unexpected hook error: $messages"
+    if ($Script -cne $startOnly) { Assert-LaneWork ($process.receipt) 'canonical terminal seam runs after foreground wait with the exact child exit code' }
   }
 
   foreach ($case in @(@{}, @{failStart=$true}, @{lateRoot=$true})) {
@@ -191,8 +202,60 @@ try {
     Invoke-LifecycleFixture $variant
     Assert-LaneWork ($script:requests.Count -eq 0) 'unacknowledged start, fake harness and non-model verifier do not declare'
     Invoke-LifecycleFixture $variant $mutant
-    Assert-LaneWork ($script:requests.Count -eq 2 -and $script:requests[1].ended) 'removing the start guard violates the zero-request control'
+    if ($variant.state -ceq 'started') {
+      Assert-LaneWork ($script:requests.Count -eq 2 -and $script:requests[1].ended) 'removing the start guard violates the zero-request control'
+    } else {
+      Assert-LaneWork ($script:requests.Count -eq 0 -and -not [IO.File]::Exists($proofPath)) 'receipt writer provides a second refusal for an unverified owner'
+    }
   }
+
+  $watchdog = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1'), [ref]$null, [ref]$parseErrors)
+  $adoptGuard = $watchdog.Find({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$pendingAgentPoolsEnd'}, $false)
+  $adoptHook = $watchdog.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -ceq '$pendingAgentPoolsEnd'}, $false)
+  Assert-LaneWork ($parseErrors.Count -eq 0 -and $adoptGuard -and $adoptHook) 'watchdog contains the real guarded terminal reconciliation hook'
+  $adoption = Join-Path $root 'watchdog-adoption.ps1'
+  [IO.File]::WriteAllText($adoption, ("$($adoptGuard.Extent.Text)`n$($adoptHook.Extent.Text)"))
+
+  function Invoke-WatchdogEndFixture($Variant) {
+    $spec = New-LifecycleOwner $(if ($Variant.state) { $Variant.state } else { 'exited' })
+    $spec.harness='codex'; $spec.model='gpt-6.2-sol'; $spec.effort='high'; $spec.partialReportPath=$path
+    if ($Variant.otherChild) { $spec.childStartIdentity='2026-12-04T20:00:02Z' }
+    if ($Variant.otherRoute) { $spec.effort='medium' }
+    $runtimeFull=$root; $partial=$path; $fixture=$Variant.fixture
+    $ownerState=if ($Variant.owner) { $Variant.owner } else { 'dead' }
+    $descendantState=if ($Variant.descendant) { $Variant.descendant } else { 'none' }
+    $stopped=-not $Variant.transcriptMoving
+    $specPath=Join-Path $root 'watchdog-test-lane.json'
+    $specBytes=$spec | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($specPath, $(if ($Variant.staleRead) { $specBytes+' ' } else { $specBytes }))
+    $script:requests.Clear()
+    . $adoption 3>$null
+  }
+
+  $script:endFailures=2
+  Invoke-LifecycleFixture @{state='started'}
+  $pendingBytes = [IO.File]::ReadAllText($proofPath)
+  Assert-LaneWork ($script:requests.Count -eq 3 -and $script:requests[1].ended -and $script:requests[2].ended -and $pendingBytes.StartsWith('agentpools-lane-end/v1 ')) 'both terminal failures retain exact pending receipt'
+  foreach ($refusal in @(@{owner='live'}, @{owner='reused'}, @{owner='ambiguous'}, @{descendant='possible'}, @{transcriptMoving=$true},
+      @{state='launching'}, @{fixture=@{ownerState='dead'}}, @{otherChild=$true}, @{otherRoute=$true}, @{staleRead=$true})) {
+    Invoke-WatchdogEndFixture $refusal
+    Assert-LaneWork ($script:requests.Count -eq 0 -and [IO.File]::ReadAllText($proofPath) -ceq $pendingBytes) 'uncertain, changed or synthetic observations cannot send end or consume its receipt'
+  }
+  Invoke-WatchdogEndFixture @{}
+  Assert-LaneWork ($script:requests.Count -eq 1 -and $script:requests[0].ended -and $script:requests[0].id -ceq $id -and
+    $script:requests[0].rootSid -ceq $sid -and $script:requests[0].project -ceq 'chase-sets-controller' -and
+    [IO.File]::ReadAllText($proofPath) -ceq '') 'verified exit replays the original exact terminal identity and acknowledges it durably'
+  Invoke-WatchdogEndFixture @{}
+  Assert-LaneWork ($script:requests.Count -eq 0) 'later observation does not repeat acknowledged delivery'
+
+  Invoke-LifecycleFixture @{state='started'} $startOnly
+  Assert-LaneWork ($script:requests.Count -eq 1 -and -not $script:requests[0].ended) 'interrupted launcher leaves durable start but no terminal send'
+  Invoke-WatchdogEndFixture @{state='running'}
+  Assert-LaneWork ($script:requests.Count -eq 1 -and $script:requests[0].ended -and $script:requests[0].id -ceq $id) 'matching running spec can reconcile a dead exact child after wrapper interruption'
+  [IO.File]::Delete($proofPath)
+  Invoke-WatchdogEndFixture @{}
+  Assert-LaneWork ($script:requests.Count -eq 0) 'missing start receipt never supplies end authority'
+
   "AgentPools lane work: $script:assertions assertions passed."
 } finally {
   $resolved = [IO.Path]::GetFullPath($root)
