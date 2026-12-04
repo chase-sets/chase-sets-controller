@@ -3,7 +3,7 @@ name: model-routing
 description: Route a task to the cheapest registry-admitted family configuration and reasoning effort that clears its quality bar. Use when orchestrating chase-sets lanes, dispatching work to Codex/Claude lanes, choosing a model or effort, escalating a failed worker, or onboarding a newly released model.
 ---
 
-# Model Routing (v4.27, 2026-10-19)
+# Model Routing (v4.28, 2026-11-17)
 
 The row's policy slot is the measured default. Astra and Fable are ordinary
 candidates that route wherever they are the best model for the job. Any lane
@@ -28,6 +28,19 @@ a data change. Release notes for v4.26 and earlier are in the controller reposit
 `.orchestrator/docs/archive/milestone-orchestrator/rule-provenance-v2.24.md`.
 
 ### Data-bound selection
+
+Todd's November 17 cutover replaces the preceding Sol and Astra versions
+with `gpt-6.2-sol` and `gpt-6.2-astra`. Policy slots, row placements,
+efforts and fallbacks are unchanged. Resolve each family through the current
+registry and require exact-effort admission at dispatch; neither this note nor
+an old row example admits a model or effort. In the historical examples below,
+Sol 6.1 and Astra 6 identify the sources of the examples, not selectors for
+new work. Use the current family configuration only if it independently
+qualifies for the row. Predecessor benchmarks, prices, scores, vetoes and
+observations remain attributed to the predecessor; successor outcome and quota
+counts start at zero. Pinned work and historical records stay unchanged.
+The compatibility launch arms `sol61-high` and `astra-high` resolve by
+family, not by a fixed model version. This does not authorize host rotation.
 
 The routing-policy generation is the row authority: each row names a harness
 slot (`codex.primary`, `codex.fallback`, `claude.primary`, or
@@ -60,9 +73,10 @@ readable without relabeling. Dead retired workers require fresh dispatch,
 not automatic recovery. The registered host arm is now `sonnet55-high`;
 this does not change the default host or authorize rotation.
 
-Todd ruled on September 29 that new model versions are always more capable at
-the same cost, or equally capable at lower cost, so a clean in-place swap goes
-first and benchmark recalibration follows. Sol means `gpt-6.1-sol`: it takes
+Historically, Todd ruled on September 29 that new model versions are always
+more capable at the same cost, or equally capable at lower cost, so a clean
+in-place swap goes first and benchmark recalibration follows. In that ruling,
+Sol means `gpt-6.1-sol`: it takes
 every Sol 6 row placement, effort, quota, fallback, watchdog route, vendor
 fallback and the default Codex host arm (`sol61-high`), with placement
 `provisional` as before. Sol quotas and n restart at zero; no Sol 6 score, veto,
@@ -70,8 +84,8 @@ cost, benchmark, sample count or verdict transfers. `gpt-6-sol` is
 historicalOnly: pinned in-flight workers finish, receipts stay readable, dead
 workers need a fresh dispatch, and host records cannot acquire or renew with it.
 Prices match Sol 6 (2/10, long 4/15) with $0.10/M cached input; OpenAI lists
-low through max efforts (no none/minimal). The live pool lists `gpt-6.1-sol`
-on 3 of 4 Codex accounts and routes it only there. The authored
+low through max efforts (no none/minimal). At that cutover, the pool listed
+`gpt-6.1-sol` on 3 of 4 Codex accounts and routed it only there. The authored
 `benchmarkRebalance20260929` snapshot is historical policy-prior evidence.
 The October 6 rebalance below is the later Todd ruling, not local measurement.
 
@@ -96,7 +110,7 @@ Route to the cheapest configuration that clears the quality bar. Premium
 configurations must cite a routing row.
 
 The routing unit is a configuration: one exact model version at one exact
-effort, such as `claude-opus-5-5/medium` or `gpt-6-astra/high`. Model and
+effort, such as `claude-opus-5-5/medium` or `gpt-6.2-astra/high`. Model and
 effort are never chosen separately. A model sets the capability ceiling and
 the per-step reliability
 at a fixed price per token; effort buys more inference-time search and agentic
@@ -130,13 +144,13 @@ Load references only when needed:
 
 Normal dispatch does not load the matrix or experiment history.
 
-## Successor cutover
+## Prior successor cutover
 
-After independently reviewed installation, new launches use `gpt-6.1-sol`,
+After that independently reviewed installation, new launches used `gpt-6.1-sol`,
 `gpt-6-luna`, and `claude-opus-5-5`. GPT-5.6 Sol/Terra/Luna and Opus 5 are
-historical only. There is no Terra successor: Sol 6.1 medium absorbs its routine
-implementation role. Below, Sol/Luna/Opus mean the successors; dispatch pins
-the exact selector. Existing pinned workers may finish. Do not relabel their
+historical only. There was no Terra successor: Sol 6.1 medium absorbed its
+routine implementation role at that cutover. Its examples record the exact
+selectors used then. Existing pinned workers may finish. Do not relabel their
 receipts, terminate workers, or rotate the host for migration. A dead retired
 worker requires a fresh attributed dispatch, not an automatic version-changing
 mechanical retry. Historical host identity records remain readable but cannot
@@ -208,15 +222,19 @@ identity mismatch is a same-config mechanical retry; Fable 5's
 classifier-vocabulary and retention vetoes do not apply to 5.1 without
 version-specific evidence.
 
-Astra uses exact selector `gpt-6-astra`; supported task efforts are low, medium,
-high, xhigh, and max (never minimal/none). Choose the configuration best suited
-to the task and record the reason when off-slot. Availability does not
-establish quality or change any default. Host selection uses
+Astra resolves through the current family registry entry (`gpt-6.2-astra`
+at the November 17 cutover). Use the row's effort only if it is admitted
+and has usable accounts. Otherwise use an already-qualified fallback or
+refuse. Record the reason when off-slot. Availability does not establish
+quality or change any default. Host selection uses
 `start-host-trial.ps1 -Arm astra-high -Register` with a new `-Holder` at high
-effort, one active host only, under the row-9 rotation rule. End transcript
-labels at exact `gpt-6-astra` / `astra6`, or follow that selector with the
-unambiguous double-hyphen delimiter (for example `gpt-6-astra--high`), so cost
-attribution preserves the exact version. Sources:
+effort, one active host only, under the row-9 rotation rule. A new transcript
+label uses the exact dispatched model; if the label encodes effort, use the
+double-hyphen delimiter (for example `gpt-6.2-astra--high` or
+`gpt-6.2-sol--high` for those exact configurations). Historical labels such
+as `gpt-6-astra--high` and `astra6--high` still identify Astra 6. Do not
+relabel an old transcript or treat a host-arm name as a model identity.
+Historical Astra 6 sources:
 https://developers.openai.com/api/docs/models/gpt-6-astra and
 https://developers.openai.com/api/docs/pricing (checked 2026-09-04).
 
@@ -224,6 +242,10 @@ Caching rewards stable prefixes. Successor token use, delegation, latency,
 and artifact cost must be measured anew; predecessor behavior does not transfer.
 
 ## Routing table
+
+The table records continuity placements and their governing evidence. For a
+Codex slot, the live policy and registry supply the eligible exact model and
+effort. A historical version or benchmark in the table cannot override them.
 
 | # | Task | Default config | Qualified fallback config | Governing benchmark / constraint |
 |---:|---|---|---|---|
@@ -418,6 +440,10 @@ not an inferred cross-model continuation. See the recalibration reference for li
 
 ### Benchmark placement safeguards
 
+The Sol 6.1 vendor-recovery example below documents the older selector, not
+permission to launch it or to translate a frozen transcript to a new model.
+For fresh dispatch resolve the current family at the existing row effort.
+
 An Opus low/medium placement requires admission for that exact effort on its
 actual harness. If unavailable, use the row's admitted Sol alternative or
 existing Opus high placement, without treating catalog presence as a smoke.
@@ -461,8 +487,10 @@ contracts and execution authority such as retries, idempotency, concurrency,
 deployment or merge authorization. Classify by the responsibility changed,
 not file count or apparent difficulty; split mixed tasks accordingly.
 
-Keep row 1 on Luna 6 and row 2 on Sol 6.1 medium. Terra retirement consolidates
-roles, not capability evidence: Luna 6 is not a blanket Terra replacement.
+Keep row 1 on Luna 6. Resolve row 2 through the current Sol family at medium;
+use it only with exact admission and usable accounts. Otherwise use a
+qualified fallback or refuse. Terra retirement consolidates roles, not
+capability evidence: Luna 6 is not a blanket Terra replacement.
 Its former row-2 quota is retired by #8915, not justified by price.
 
 Opus 5.5 serves execution and judgment at the row's exact effort; Sol is the
@@ -539,15 +567,17 @@ retired (v4.12, Todd 2026-09-07). Quota and successor dispatches still require
 the `provisional` evidence label. A challenger is a
 configuration, and a different effort on the incumbent's own model is a
 challenger like any other. A challenger enters a
-row only through a quota rule written in the row table above: the share of
+row only through a current written quota rule: the share of
 dispatches it takes, the n at which the quota ends, and the threshold it must
 meet, all written before any of its scores exist. A quota dispatch logs
 `placement: provisional` with the row; the incumbent keeps the default until
 the rebalance reads the cells. No challenger reuses the incumbent's evidence.
-The remaining successor quota is the row-4 share above; its n starts at zero. Retain
-Astra's own accumulated evidence. Its historical comparator is frozen `gpt-5.6-sol/high`
-row 4: 107/227, not stale prose 0.42; compare same-row current-price `usdPerRun`
-without substituting Sol 6.1 prices. Luna's comparator is frozen
+The row-4 Astra/Sol 6.1 sequence and thresholds above are dated history;
+that quota does not schedule 6.2 work. "Retain Astra's own accumulated evidence"
+means keep Astra 6 results at their original configuration, not carry them
+into Astra 6.2. Its comparator was frozen `gpt-5.6-sol/high` row 4: 107/227,
+not stale prose 0.42. For a cost comparison use same-row, exact-configuration
+`usdPerRun` without substituting Sol 6.1 prices. Luna's comparator is frozen
 historical `gpt-5.6-terra/medium` row 2: 14/36, not stale prose 0.35. These are historical
 thresholds, not successor measurements. End an affected quota after two
 consecutive mechanical failures. Review each successor default at n=20
@@ -571,8 +601,10 @@ recompute, read `blockRateByRowConfig` by author configuration and row and
 challenger against its written threshold and each incumbent against its row
 bar, promote or demote by that comparison, and record the decision on the
 #4388 decision registry. A cell whose author effort could not be resolved
-(`measuredAt.effortIdentity`) is not configuration evidence. Between
-rebalances the row table is the only routing authority. A B cell records only
+(`measuredAt.effortIdentity`) is not configuration evidence. The historical
+statement "Between rebalances the row table is the only routing authority"
+refers to documented placements, not live launch admission. Use the current
+row policy and exact-effort registry together to select a lane. A B cell records only
 a same-model, same-effort public result on the dimension's governing benchmark
 with the baseline named; only M cells move a row without Todd's ruling. Host
 choice is operator-controlled (row 9), never an automatic trial.
@@ -610,12 +642,14 @@ verifier, or explicit promotion authority over money/infra/destruction.
 
 Model size is not observable and is never a routing input; measured
 per-configuration cells are.
-Price bands are reporting labels, not capability classes: A $10/M input
-(Astra/Fable), B $4/M (Opus 5.5), C $2/M (Sol 6.1/Sonnet 5.5), D $0.10/M (Luna 6).
+These dated price bands are reporting labels, not capability classes: A $10/M
+input (Astra 6/Fable), B $4/M (Opus 5.5), C $2/M (Sol 6.1/Sonnet 5.5),
+D $0.10/M (Luna 6). They do not establish prices for Sol or Astra 6.2.
 Row-qualified fallback means the named configuration, not a same-price peer.
 
-Routing ladders: Astra, Sol 6.1, Luna 6, Opus 5.5 and Sonnet 5.5 use low, medium,
-high, xhigh, max; Fable uses low, medium, high, max. Low is the pool minimum;
+Dated ladder examples: Astra 6, Sol 6.1, Luna 6, Opus 5.5 and Sonnet 5.5 use
+low, medium, high, xhigh, max; Fable uses low, medium, high, max. These
+examples do not admit any exact configuration. Low is the pool minimum;
 neither none nor minimal is admitted. Sol ultra is pool-runnable but outside
 this routing policy pending separate qualification. Opus 5.5 and Sonnet 5.5
 xhigh are native Claude configurations; the pool Responses translator collapses xhigh/max to
@@ -718,14 +752,15 @@ with empty cells to the matrix, and the quota to the row it should contest;
 then let the rebalance decide.
 A configuration is two-dimensional, an exact model selector and an effort,
 and its id is derived, never named: `<exact selector>/<effort>`, such as
-`gpt-6-astra/high`, `gpt-6.1-sol/high`, or `claude-fable-5-1/high`.
+`gpt-6.2-astra/high`, `gpt-6.2-sol/high`, or `claude-fable-5-1/high`.
 `matrix-refresh.ps1` refuses a matrix whose config id is not exactly its
 canonical model, a slash, and its effort, so an id can never drift from the
 configuration it keys and a successor version can never inherit a
 predecessor's key. Host-arm names in `start-host-trial.ps1` (`sol61-high`,
-`astra-high`, milestone-orchestrator row 9) and transcript-name tokens
-(`sol61--high`, `luna6--medium`, `astra6--high`, `sonnet55--high`; historical `sol6--high`) are not
-configuration ids.
+`astra-high`, milestone-orchestrator row 9) resolve families, not a pinned
+model. Transcript tokens (`sol61--high`, `luna6--medium`, `astra6--high`,
+`sonnet55--high`, `sol6--high`) retain their exact model attribution;
+neither host-arm names nor transcript tokens are configuration ids.
 A new effort on an existing model is onboarded the same way: one
 configuration, empty cells, a quota. `references/experiments.md` is a
 historical record. Read
