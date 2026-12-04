@@ -1693,6 +1693,20 @@ function Test-StandingRepairClearHistory($Breaker, $Boundary, $Incident, $Repair
   return (Test-RequiredCheckInstant $audit.latestTs) -and (ConvertTo-ReviewInstant $audit.latestTs) -lt $cutoff
 }
 
+function Get-LegacyBreakerProjection($Breaker) {
+  if ($null -eq $Breaker.standingClearHistory) { return $Breaker }
+  # Standing-repair evidence binds the one-shot reservation, not legacy dequeue authority.
+  $legacy = [ordered]@{}
+  foreach ($key in (Get-ObjectKeys $Breaker)) {
+    $legacy[$key] = Get-StandingNativeField $Breaker $key
+  }
+  $legacy.standingClearHistory = [ordered]@{
+    olderUnrelated = $Breaker.standingClearHistory.olderUnrelated
+    latestTs = $Breaker.standingClearHistory.latestTs
+  }
+  return $legacy
+}
+
 function Invoke-StandingRepairReservation(
   [int]$MaxRows, [long]$MaxBytes, $BreakerRow, $Candidate, $OriginCompletedAt, $Incident, $ExpectedBreakerEvidence
 ) {
@@ -2934,7 +2948,8 @@ function Get-Decision7643BreakerAuthority($ObservedBreaker) {
   $row = if ($rows.Count -eq 1) { $rows[0] } else { $null }
   [ordered]@{
     complete = $current.complete -eq $true -and $rows.Count -eq 1 -and
-      (Get-CanonicalSha256 $current) -ceq (Get-CanonicalSha256 $ObservedBreaker)
+      (Get-CanonicalSha256 (Get-LegacyBreakerProjection $current)) -ceq
+        (Get-CanonicalSha256 (Get-LegacyBreakerProjection $ObservedBreaker))
     reason = if ($rows.Count -eq 1) { "DECISION_7643_BREAKER_OBSERVED" } else { "DECISION_7643_BREAKER_ROW_UNAVAILABLE" }
     current = $current
     row = if ($null -ne $row) {
@@ -3385,7 +3400,7 @@ function Get-FrontierStableProjection($Snapshot) {
     openPullRequests = $Snapshot.openPullRequests
     collisions = $Snapshot.collisions
     configuration = $Snapshot.configuration
-    breaker = $Snapshot.breaker
+    breaker = Get-LegacyBreakerProjection $Snapshot.breaker
   }
 }
 
@@ -3420,14 +3435,20 @@ function Get-StableEntryConjuncts($MutationResult, $QueueEntry, $Candidate) {
 }
 
 function Get-Decision7643StableProjection($Snapshot) {
+  $authority = $Snapshot.breakerAuthority
   [ordered]@{
     decision = $Snapshot.decision
-    breakerAuthority = $Snapshot.breakerAuthority
+    breakerAuthority = if ($null -ne $authority) {
+      [ordered]@{
+        complete = $authority.complete; reason = $authority.reason; row = $authority.row
+        current = Get-LegacyBreakerProjection $authority.current
+      }
+    }
     candidate = $Snapshot.candidate
     openPullRequests = $Snapshot.openPullRequests
     collisions = $Snapshot.collisions
     configuration = $Snapshot.configuration
-    breaker = $Snapshot.breaker
+    breaker = Get-LegacyBreakerProjection $Snapshot.breaker
   }
 }
 
@@ -3501,7 +3522,8 @@ function Test-Decision7643LandingAdapter($Observation, $ExpectedMutation = $null
     (Test-WholeNumber $rawRow.issue 1) -and [long]$rawRow.issue -eq $decision7643BreakerIssue -and
     (Test-WholeNumber $rawRow.pr 1) -and [long]$rawRow.pr -eq $decision7643BreakerPr -and
     [string]$rawRow.outcome -ceq $decision7643BreakerOutcome -and [string]$rawRow.breakerScope -ceq $decision7643BreakerScope -and
-    (Get-CanonicalSha256 $currentBreaker) -ceq (Get-CanonicalSha256 $snapshot.breaker)
+    (Get-CanonicalSha256 (Get-LegacyBreakerProjection $currentBreaker)) -ceq
+      (Get-CanonicalSha256 (Get-LegacyBreakerProjection $snapshot.breaker))
 
   $candidate = $snapshot.candidate
   $conjuncts.exactCandidate = (Test-ExactKeys $candidate @("id", "number", "headOid", "filesComplete", "files")) -and

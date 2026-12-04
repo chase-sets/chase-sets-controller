@@ -10,6 +10,7 @@ param(
     "BreakerRepairFrontierOnly",
     "RepairQueueTimelineOnly",
     "StandingRepairOnly",
+    "LegacyBreakerEvidenceOnly",
     "Decision7643AdapterOnly",
     "ScopeAwareBreakerOnly",
     "RequiredCheckReducerOnly",
@@ -2395,12 +2396,15 @@ function Test-StandingRepairReservation {
   $legacy = [ordered]@{ kind = 'breaker-clear'; ts = $old }
   $olderOpen = New-BreakerEvent 'breaker-open' 900111 990012 $instant.AddDays(-5)
   $olderClose = New-BreakerEvent 'breaker-clear' 900111 990012 $instant.AddDays(-4)
+  $laterOpen = New-BreakerEvent 'breaker-open' 950111 950112 $instant.AddMinutes(1)
+  $laterClose = New-BreakerEvent 'breaker-clear' 950111 950112 $instant.AddMinutes(2)
   $baseHistory = Read-ExactHeadReviewHistory -Path (New-History @($legacy, $opening, $pass))
   $baseBreaker = Get-PipelineBreakerObservation $baseHistory
   $bookkeeping = [ordered]@{ kind = 'fixture-housekeeping'; ts = $old }
   foreach ($case in @(
       @{ name = 'unrelated legacy clear'; rows = @($legacy, $opening, $pass); allow = $true }
       @{ name = 'well ordered historic paired breaker'; rows = @($legacy, $olderOpen, $olderClose, $opening, $pass); count = 1; allow = $true }
+      @{ name = 'paired breaker appended after closing'; rows = @($legacy, $opening, $pass, $laterOpen, $laterClose); count = 1; compare = $true }
       @{ name = 'physically inverted claimed pair'; rows = @($legacy, $opening, $pass, $olderClose, $olderOpen); count = 1 }
       @{ name = 'related incident with PR omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900113 }, $opening, $pass) }
       @{ name = 'repair PR with issue omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; pr = $target.pr }, $opening, $pass) }
@@ -3088,6 +3092,8 @@ function Test-StandingRepairApply {
   }
   $pairedOpen = New-BreakerEvent 'breaker-open' 900111 990012 $openAt.AddDays(-5)
   $pairedClear = New-BreakerEvent 'breaker-clear' 900111 990012 $openAt.AddDays(-4)
+  $laterOpen = New-BreakerEvent 'breaker-open' 950111 950112 $openAt.AddMinutes(1)
+  $laterClear = New-BreakerEvent 'breaker-clear' 950111 950112 $openAt.AddMinutes(2)
   foreach ($case in @(
       @{ name = 'relatedIncidentClear'; rows = @($olderUnrelated + @(@{ts=$oldAt;kind='breaker-clear';issue=900113}, $opening)) }
       @{ name = 'relatedRepairPrClear'; rows = @($olderUnrelated + @(@{ts=$oldAt;kind='breaker-clear';pr=6254}, $opening)) }
@@ -3095,6 +3101,7 @@ function Test-StandingRepairApply {
       @{ name = 'stableHistoricPair'; rows = @($olderUnrelated + @($pairedOpen, $pairedClear, $opening)); allow = $true }
       @{ name = 'substitutedClosingClear'; rows = @((New-BreakerEvent 'breaker-clear' 930001 940001 $openAt.AddDays(-30))) + $olderUnrelated[1..3] + @($opening); closing = $true }
       @{ name = 'removedClosingClear'; rows = @(@(@{ts=$oldAt;kind='fixture-housekeeping'}) + $olderUnrelated[1..3] + @($opening)); closing = $true }
+      @{ name = 'pairedAppendAtClosing'; rows = @($olderUnrelated + @($opening, $laterOpen, $laterClear)); closing = $true }
     )) {
     $scenario = Copy-TestValue $positive
     $casePath = New-History $case.rows
@@ -3382,7 +3389,60 @@ function Test-StandingRepairApply {
   Write-Output 'PASS real standing reservation call site blocks a repeat after confirmed and unconfirmed submissions'
 }
 
+function Test-LegacyBreakerEvidenceIsolation {
+  $instant = [datetimeoffset]'2026-08-20T12:00:00Z'
+  $olderClear = New-BreakerEvent 'breaker-clear' 900101 900102 $instant.AddDays(-1)
+  $opening = New-BreakerEvent 'breaker-open' 900111 900112 $instant
+  $rows = @($olderClear, $opening, (New-Pass $headA))
+  $before = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path (New-History $rows))
+  $after = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path (New-History ($rows + @(
+          (New-BreakerEvent 'breaker-open' 950111 950112 $instant.AddMinutes(1)),
+          (New-BreakerEvent 'breaker-clear' 950111 950112 $instant.AddMinutes(2))))))
+  Assert-True ($before.standingClearHistory.evidenceSha256 -cne $after.standingClearHistory.evidenceSha256 -and
+    $before.standingClearHistory.latestTs -ceq $after.standingClearHistory.latestTs -and
+    $before.unpairedClears -eq $after.unpairedClears) 'paired append changed standing evidence, not legacy clear history'
+
+  foreach ($route in @(
+      @{ name = 'frontier'; observe = { param($audit) New-FrontierObservation -Audit:$audit }; snapshot = 'admission'; apply = { param($observations) Invoke-FrontierFixture $observations 'Apply' } },
+      @{ name = 'Decision'; observe = { param($audit) New-Decision7643Observation -Audit:$audit }; snapshot = 'decision7643Adapter'; apply = { param($observations) Invoke-Decision7643Fixture $observations 'Apply' } }
+    )) {
+    foreach ($window in @('closing', 'audit', 'inner-read', 'changed-active', 'changed-legacy-clear')) {
+      if ($window -ceq 'inner-read' -and $route.name -cne 'Decision') { continue }
+      $observations = @((& $route.observe $false), (& $route.observe $false), (& $route.observe $true))
+      foreach ($observation in $observations) { $observation.breaker.standingClearHistory = $before.standingClearHistory }
+      switch ($window) {
+        'closing' { foreach ($observation in $observations[1..2]) { $observation.breaker.standingClearHistory = $after.standingClearHistory } }
+        'audit' { $observations[2].breaker.standingClearHistory = $after.standingClearHistory }
+        'inner-read' {
+          $authority = $observations[2][$route.snapshot].breakerAuthority
+          $authority.current = Copy-TestValue $authority.current
+          $authority.current.standingClearHistory = $after.standingClearHistory
+        }
+        'changed-active' { $observations[2].breaker.openRows[0].rowSha256 = 'f' * 64 }
+        'changed-legacy-clear' {
+          $observations[2].breaker.standingClearHistory = Copy-TestValue $before.standingClearHistory
+          $observations[2].breaker.standingClearHistory.latestTs = $instant.AddDays(-2).ToString('o')
+        }
+      }
+      $result = & $route.apply $observations
+      if ($window -cin @('changed-active', 'changed-legacy-clear')) {
+        Assert-True ($result.reason -ceq 'ADMISSION_COMPROMISE_RECOVERED' -and $result.dequeueAttempts -eq 1) `
+          "legacy $($route.name) must still detect $window"
+      } else {
+        Assert-True ($result.reason -ceq 'ENQUEUE_CONFIRMED' -and $result.admission.audit.decision -ceq 'confirmed' -and
+          $result.mutationCount -eq 1 -and $result.enqueueAttempts -eq 1 -and $result.dequeueAttempts -eq 0) `
+          "legacy $($route.name) $window must ignore standing-only evidence drift; got $($result.reason), dequeue=$($result.dequeueAttempts)"
+      }
+    }
+  }
+  Write-Output 'PASS both legacy paths ignore standing-only drift while detecting active breaker changes'
+}
+
 try {
+  if ($RegressionOnly -in @('All', 'LegacyBreakerEvidenceOnly')) {
+    Test-LegacyBreakerEvidenceIsolation
+    if ($RegressionOnly -eq 'LegacyBreakerEvidenceOnly') { return }
+  }
   if ($RegressionOnly -in @('All', 'StandingRepairOnly')) {
     Test-StandingRepairApply
     if ($RegressionOnly -eq 'StandingRepairOnly') {
