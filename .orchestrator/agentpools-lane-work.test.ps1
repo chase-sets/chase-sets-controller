@@ -161,7 +161,7 @@ try {
     $ownershipRecord = New-LifecycleOwner $Variant.state
     $ExecutablePath = if ($Variant.fake) { 'fake.exe' }
     $LongProductGate = $Variant.verifier
-    $launchId=$id; $ReviewTarget='controller'; $LaneRole='review'
+    $launchId=$id; $ReviewTarget=if ($Variant.product) { 'product' } else { 'controller' }; $LaneRole='review'
     $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $stdoutPath=$path; $runtimeRoot=$root
     $agentPoolsWork=$null; $startedRecord=$ownershipRecord
     $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
@@ -215,10 +215,25 @@ try {
   Assert-LaneWork ($parseErrors.Count -eq 0 -and $adoptGuard -and $adoptHook) 'watchdog contains the real guarded terminal reconciliation hook'
   $adoption = Join-Path $root 'watchdog-adoption.ps1'
   [IO.File]::WriteAllText($adoption, ("$($adoptGuard.Extent.Text)`n$($adoptHook.Extent.Text)"))
+  $terminalResult = $watchdog.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and
+    $n.Clauses[0].Item2.Extent.Text.Contains("status='TERMINAL_SUCCESS'")}, $false)
+  Assert-LaneWork ($null -ne $terminalResult) 'watchdog terminal JSON branch available for subprocess transport test'
+  $wireProbe = Join-Path $root 'watchdog-wire.ps1'
+  $wirePreamble = @'
+param($specPath)
+$runtimeFull=$PSScriptRoot
+$specBytes=Get-Content -LiteralPath $specPath -Raw
+$spec=$specBytes|ConvertFrom-Json -DateKind String
+$partial=$spec.partialReportPath
+$ownerState='dead';$descendantState='none';$stopped=$true;$fixture=$null;$interrupted=$false
+function Invoke-WebRequest { throw 'mock subprocess terminal transport unavailable' }
+'@
+  [IO.File]::WriteAllText($wireProbe, ("$wirePreamble`n$($adoptGuard.Extent.Text)`n$($adoptHook.Extent.Text)`n$($terminalResult.Extent.Text)"))
 
   function Invoke-WatchdogEndFixture($Variant) {
     $spec = New-LifecycleOwner $(if ($Variant.state) { $Variant.state } else { 'exited' })
     $spec.harness='codex'; $spec.model='gpt-6.2-sol'; $spec.effort='high'; $spec.partialReportPath=$path
+    if ($spec.state -ceq 'exited') { $spec.exitCode=0 }
     if ($Variant.otherChild) { $spec.childStartIdentity='2026-12-04T20:00:02Z' }
     if ($Variant.otherRoute) { $spec.effort='medium' }
     $runtimeFull=$root; $partial=$path; $fixture=$Variant.fixture
@@ -229,7 +244,15 @@ try {
     $specBytes=$spec | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($specPath, $(if ($Variant.staleRead) { $specBytes+' ' } else { $specBytes }))
     $script:requests.Clear()
-    . $adoption 3>$null
+    if ($Variant.nativeWire) {
+      $stderr=Join-Path $root 'watchdog-wire.stderr'
+      $stdout=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $wireProbe $specPath 2> $stderr) -join "`n"
+      $code=$LASTEXITCODE
+      $parsed=$null
+      try { $parsed=ConvertFrom-Json -InputObject $stdout -DateKind String -ErrorAction Stop } catch { }
+      Assert-LaneWork ($code -eq 0 -and $parsed.status -ceq 'TERMINAL_SUCCESS' -and -not $parsed.relaunch -and
+        [IO.File]::ReadAllText($stderr).Contains('AgentPools work declaration failed')) 'declaration failure uses stderr and leaves one valid watchdog JSON value'
+    } else { . $adoption 3>$null }
   }
 
   $script:endFailures=2
@@ -241,6 +264,13 @@ try {
     Invoke-WatchdogEndFixture $refusal
     Assert-LaneWork ($script:requests.Count -eq 0 -and [IO.File]::ReadAllText($proofPath) -ceq $pendingBytes) 'uncertain, changed or synthetic observations cannot send end or consume its receipt'
   }
+  $crossedProject=$pendingBytes.Replace('chase-sets-controller','chase-sets')
+  [IO.File]::WriteAllText($proofPath, $crossedProject)
+  Invoke-WatchdogEndFixture @{}
+  Assert-LaneWork ($script:requests.Count -eq 0 -and [IO.File]::ReadAllText($proofPath) -ceq $crossedProject) 'project and kind cannot change between start and terminal replay'
+  [IO.File]::WriteAllText($proofPath, $pendingBytes)
+  Invoke-WatchdogEndFixture @{nativeWire=$true}
+  Assert-LaneWork ([IO.File]::ReadAllText($proofPath) -ceq $pendingBytes) 'subprocess transport failure retains the pending receipt'
   Invoke-WatchdogEndFixture @{}
   Assert-LaneWork ($script:requests.Count -eq 1 -and $script:requests[0].ended -and $script:requests[0].id -ceq $id -and
     $script:requests[0].rootSid -ceq $sid -and $script:requests[0].project -ceq 'chase-sets-controller' -and
@@ -252,6 +282,10 @@ try {
   Assert-LaneWork ($script:requests.Count -eq 1 -and -not $script:requests[0].ended) 'interrupted launcher leaves durable start but no terminal send'
   Invoke-WatchdogEndFixture @{state='running'}
   Assert-LaneWork ($script:requests.Count -eq 1 -and $script:requests[0].ended -and $script:requests[0].id -ceq $id) 'matching running spec can reconcile a dead exact child after wrapper interruption'
+  Invoke-LifecycleFixture @{state='started';product=$true} $startOnly
+  Invoke-WatchdogEndFixture @{state='running'}
+  Assert-LaneWork ($script:requests.Count -eq 1 -and $script:requests[0].ended -and $script:requests[0].project -ceq 'chase-sets' -and
+    $script:requests[0].kind -ceq 'product-lane') 'exact product receipt also retains its project and kind through replay'
   [IO.File]::Delete($proofPath)
   Invoke-WatchdogEndFixture @{}
   Assert-LaneWork ($script:requests.Count -eq 0) 'missing start receipt never supplies end authority'

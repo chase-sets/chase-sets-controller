@@ -682,10 +682,14 @@ if ($pendingAgentPoolsEnd) {
     . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
     $agentPoolsRoot = Get-AgentPoolsLaneRootSid $spec.harness $partial
     if ((Get-Content -LiteralPath $specPath -Raw) -ceq $specBytes) {
-      Repair-AgentPoolsLaneEnd $runtimeFull $spec $agentPoolsRoot
+      # The batch reads stdout as exactly one JSON observation. The native
+      # pwsh -File host otherwise renders Write-Warning there as well.
+      Repair-AgentPoolsLaneEnd $runtimeFull $spec $agentPoolsRoot 3>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.WarningRecord]) { [Console]::Error.WriteLine("WARNING: $($_.Message)") }
+      }
     }
   } catch {
-    Write-Warning "AgentPools end reconciliation unavailable (launch $($spec.launchId)); continuing watchdog observation." -WarningAction Continue
+    [Console]::Error.WriteLine("WARNING: AgentPools end reconciliation unavailable (launch $($spec.launchId)); continuing watchdog observation.")
   }
 }
 $observed=if($fixture){[datetimeoffset]::Parse([string]$fixture.observedAt).ToUniversalTime()}else{[datetimeoffset]::Parse($ObservedAt).ToUniversalTime()}

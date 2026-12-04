@@ -68,12 +68,25 @@ function Get-AgentPoolsEndReceipt([string]$RuntimeRoot, $Anchor, [string]$Provid
   @{path=(Join-Path $RuntimeRoot "agentpools-lane-end-$id.receipt"); binding=([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)))}
 }
 
+function Get-AgentPoolsWorkKind([string]$Project) {
+  if ($Project -ceq 'chase-sets-controller') { return 'controller-lane' }
+  if ($Project -ceq 'chase-sets') { return 'product-lane' }
+  throw 'AgentPools declaration project is invalid'
+}
+
+function Get-AgentPoolsEndReceiptLine([string]$Binding, [string]$Project) {
+  $kind = Get-AgentPoolsWorkKind $Project
+  $bytes = [Text.Encoding]::ASCII.GetBytes("$Binding $Project $kind")
+  $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+  "agentpools-lane-end/v1 $digest $Project`n"
+}
+
 function Start-AgentPoolsLaneWork([string]$Id, [bool]$Controller, [string]$Provider, [string]$Model,
     [string]$Effort, [string]$Path, [string]$RuntimeRoot, $Owner) {
+  $project = if ($Controller) { 'chase-sets-controller' } else { 'chase-sets' }
   $body = [ordered]@{
     id=$Id
-    project=$(if ($Controller) { 'chase-sets-controller' } else { 'chase-sets' })
-    kind=$(if ($Controller) { 'controller-lane' } else { 'product-lane' })
+    project=$project; kind=(Get-AgentPoolsWorkKind $project)
     provider=$Provider; model=$Model; effort=$Effort
   }
   $root = Get-AgentPoolsLaneRootSid $Provider $Path
@@ -84,7 +97,7 @@ function Start-AgentPoolsLaneWork([string]$Id, [bool]$Controller, [string]$Provi
       throw 'AgentPools declaration has no exact started owner'
     }
     $receipt = Get-AgentPoolsEndReceipt $RuntimeRoot $Owner $Provider $Model $Effort $Path
-    $bytes = [Text.Encoding]::ASCII.GetBytes("agentpools-lane-end/v1 $($receipt.binding) $($body.project)`n")
+    $bytes = [Text.Encoding]::ASCII.GetBytes((Get-AgentPoolsEndReceiptLine $receipt.binding $project))
     $stream = [IO.File]::Open($receipt.path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }
   }
@@ -129,11 +142,11 @@ function Send-AgentPoolsLaneEnd($Receipt, $Body, [int]$Attempts) {
       $bytes = [byte[]]::new($stream.Length)
       $stream.ReadExactly($bytes)
       $value = [Text.Encoding]::ASCII.GetString($bytes)
-      $project = @('chase-sets','chase-sets-controller') | Where-Object { $value -ceq "agentpools-lane-end/v1 $($Receipt.binding) $_`n" }
+      $project = @('chase-sets','chase-sets-controller') | Where-Object { $value -ceq (Get-AgentPoolsEndReceiptLine $Receipt.binding $_) }
       if (-not $project -or ($Body.project -and $Body.project -cne $project)) { throw 'AgentPools end receipt identity mismatch' }
       if ($Body.provider) {
         $Body.project = $project
-        $Body.kind = if ($project -ceq 'chase-sets-controller') { 'controller-lane' } else { 'product-lane' }
+        $Body.kind = Get-AgentPoolsWorkKind $project
       }
     }
     for ($i = 0; $i -lt $Attempts; $i++) {
