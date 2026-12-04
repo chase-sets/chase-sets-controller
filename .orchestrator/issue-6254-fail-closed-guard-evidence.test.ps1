@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$expectedLandingPreflightBlob = "1ef9420cc043c1ea33dcc91a69e50e4267a9ffd2"
 $controller = [IO.Path]::GetFullPath($ControllerRoot)
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("issue-6254-guard-evidence-" + [guid]::NewGuid().ToString("N"))
 $cloneRoot = Join-Path $testRoot "controller"
@@ -166,7 +167,7 @@ function New-ProductionClaim($Mutation) {
     controllerRoot = "."
     fixtureSet = "installed-final-16-control-sensitivity"
     parallelism = 1
-    productionBlob = "3cf2824ca386245b5309f6981b75b245ec979175"
+    productionBlob = $expectedLandingPreflightBlob
   }
   $signature = if ($Mutation.mutantId -ceq "D15") {
     "ASSERTION FAILED: a nonzero gh run list exit with valid runs JSON is terminal unreadable with no jobs query"
@@ -233,7 +234,7 @@ try {
   # 3f89a50 added exact-head check-suite identity and changed the production
   # blob; the same 16-mutation manifest remains the guard against regressions.
   Assert-6254Evidence ($LASTEXITCODE -eq 0 -and
-    $candidateBlob -ceq "ad64f4780ac2c4bb1c19218a4d37290ec56da33f") `
+    $candidateBlob -ceq $expectedLandingPreflightBlob) `
     "production landing-preflight blob changed (observed=$candidateBlob)"
 
   $applied = 0
