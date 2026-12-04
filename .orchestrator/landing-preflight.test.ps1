@@ -2296,9 +2296,9 @@ function Test-RepairQueueHistoricalSourceCases {
   Write-Output 'PASS historical repair groups require exact retained live source bindings'
 }
 
-function Invoke-TestStandingRepairReservation([string]$Ledger, [int]$MaxRows, [long]$MaxBytes, $Breaker, $Target, $Origin = $Breaker.openTs) {
+function Invoke-TestStandingRepairReservation([string]$Ledger, [int]$MaxRows, [long]$MaxBytes, $Breaker, $Target, $Origin = $Breaker.openRows[0].openTs) {
   $standingRepairLedgerPath = $Ledger
-  Invoke-StandingRepairReservation $MaxRows $MaxBytes $Breaker $Target $Origin
+  Invoke-StandingRepairReservation $MaxRows $MaxBytes $Breaker.openRows[0] $Target $Origin 900113 $Breaker.standingClearHistory.evidenceSha256
 }
 
 function Test-StandingRepairReservation {
@@ -2307,7 +2307,7 @@ function Test-StandingRepairReservation {
   $pass = New-Pass $headA
   $target = @{ pr = $pass.pr; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = $headA }
   $ledger = New-History @($opening, $pass)
-  $observed = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $ledger)).openRows[0]
+  $observed = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $ledger)
   $Action = 'Report'
   $MutationDisabled = $false
   $report = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
@@ -2331,7 +2331,7 @@ function Test-StandingRepairReservation {
   $after = Read-ExactHeadReviewHistory -Path $ledger
   Assert-True ($first.reserved -eq $true -and $first.reason -ceq 'STANDING_CIRCUIT_REPAIR' -and
     $after.complete -and $after.rows.Count -eq 3 -and $after.rows[-1].value.head -ceq $target.headOid -and
-    $after.rows[-1].value.breakerRowSha256 -ceq $observed.rowSha256) "reservation did not persist one exact row: $($first.reason)"
+    $after.rows[-1].value.breakerRowSha256 -ceq $observed.openRows[0].rowSha256) "reservation did not persist one exact row: $($first.reason)"
 
   $before = [IO.File]::ReadAllText($ledger)
   $differentHead = $target + @{}; $differentHead.headOid = $headB
@@ -2361,7 +2361,7 @@ function Test-StandingRepairReservation {
   Assert-True ($confirmed.reserved -and (Read-ExactHeadReviewHistory -Path $reviewLedger).rows.Count -eq 3) 'unchanged exact review consumes once'
   $reopened = New-BreakerEvent 'breaker-open' 900111 900112 ($instant.AddMinutes(1))
   $repeat = New-History @($opening, $pass, $after.rows[-1].raw, $reopened)
-  $replacement = (Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $repeat)).openRows[0]
+  $replacement = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $repeat)
   $repeatResult = Invoke-TestStandingRepairReservation $repeat 100 1048576 $replacement $target
   Assert-True (-not $repeatResult.reserved -and $repeatResult.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') 'a repeated open cannot reset a circuit'
 
@@ -2393,8 +2393,20 @@ function Test-StandingRepairReservation {
   $origin = $instant.AddMinutes(-1).ToString('o')
   $old = $instant.AddDays(-10).ToString('o')
   $legacy = [ordered]@{ kind = 'breaker-clear'; ts = $old }
+  $olderOpen = New-BreakerEvent 'breaker-open' 900111 990012 $instant.AddDays(-5)
+  $olderClose = New-BreakerEvent 'breaker-clear' 900111 990012 $instant.AddDays(-4)
+  $baseHistory = Read-ExactHeadReviewHistory -Path (New-History @($legacy, $opening, $pass))
+  $baseBreaker = Get-PipelineBreakerObservation $baseHistory
+  $bookkeeping = [ordered]@{ kind = 'fixture-housekeeping'; ts = $old }
   foreach ($case in @(
       @{ name = 'unrelated legacy clear'; rows = @($legacy, $opening, $pass); allow = $true }
+      @{ name = 'well ordered historic paired breaker'; rows = @($legacy, $olderOpen, $olderClose, $opening, $pass); count = 1; allow = $true }
+      @{ name = 'physically inverted claimed pair'; rows = @($legacy, $opening, $pass, $olderClose, $olderOpen); count = 1 }
+      @{ name = 'related incident with PR omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900113 }, $opening, $pass) }
+      @{ name = 'repair PR with issue omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; pr = $target.pr }, $opening, $pass) }
+      @{ name = 'substitution after closing'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900132 }, $opening, $pass); compare = $true }
+      @{ name = 'removal after closing'; rows = @($bookkeeping, $opening, $pass); compare = $true }
+      @{ name = 'non-breaker appended after closing'; rows = @($legacy, $opening, $pass, $bookkeeping); compare = $true; allow = $true }
       @{ name = 'same circuit'; rows = @((New-BreakerEvent 'breaker-clear' 900111 900112 $instant.AddDays(-10)), $opening, $pass) }
       @{ name = 'same PR with issue omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; pr = 900112 }, $opening, $pass) }
       @{ name = 'same issue with PR omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900111 }, $opening, $pass) }
@@ -2408,10 +2420,14 @@ function Test-StandingRepairReservation {
     $casePath = New-History $case.rows
     $caseBefore = Read-ExactHeadReviewHistory -Path $casePath
     $caseBreaker = Get-PipelineBreakerObservation $caseBefore
+    if ($case.ContainsKey('count')) {
+      Assert-True ($caseBreaker.openRows.Count -eq 1 -and $caseBreaker.unpairedClears -eq $case.count) "ordinary breaker counts unchanged: $($case.name)"
+    }
     $caseTarget = $target + @{}
     $caseTarget.receiptIdentity = (Reduce-ExactHeadReview -Pr $target.pr -CurrentHead $target.headOid -History $caseBefore).latest.receiptIdentity
     $beforeBytes = (Get-FileHash -LiteralPath $casePath).Hash
-    $result = Invoke-TestStandingRepairReservation $casePath 100 1048576 $caseBreaker.openRows[0] $caseTarget $origin
+    $expectedBreaker = if ($case.compare) { $baseBreaker } else { $caseBreaker }
+    $result = Invoke-TestStandingRepairReservation $casePath 100 1048576 $expectedBreaker $caseTarget $origin
     if ($case.allow) {
       $afterRows = (Read-ExactHeadReviewHistory -Path $casePath).rows
       Assert-True ($result.reserved -eq $true -and $afterRows.Count -eq $caseBefore.rows.Count + 1 -and
@@ -3069,6 +3085,28 @@ function Test-StandingRepairApply {
     $scenarios[$clearCase.name] = $clearScenario
     $cases += @{ name = $clearCase.name; action = 'Report'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = $clearCase.denied }
     $cases += @{ name = $clearCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = $clearCase.denied }
+  }
+  $pairedOpen = New-BreakerEvent 'breaker-open' 900111 990012 $openAt.AddDays(-5)
+  $pairedClear = New-BreakerEvent 'breaker-clear' 900111 990012 $openAt.AddDays(-4)
+  foreach ($case in @(
+      @{ name = 'relatedIncidentClear'; rows = @($olderUnrelated + @(@{ts=$oldAt;kind='breaker-clear';issue=900113}, $opening)) }
+      @{ name = 'relatedRepairPrClear'; rows = @($olderUnrelated + @(@{ts=$oldAt;kind='breaker-clear';pr=6254}, $opening)) }
+      @{ name = 'invertedHistoricPair'; rows = @($olderUnrelated + @($opening, $pairedClear, $pairedOpen)) }
+      @{ name = 'stableHistoricPair'; rows = @($olderUnrelated + @($pairedOpen, $pairedClear, $opening)); allow = $true }
+      @{ name = 'substitutedClosingClear'; rows = @((New-BreakerEvent 'breaker-clear' 930001 940001 $openAt.AddDays(-30))) + $olderUnrelated[1..3] + @($opening); closing = $true }
+      @{ name = 'removedClosingClear'; rows = @(@(@{ts=$oldAt;kind='fixture-housekeeping'}) + $olderUnrelated[1..3] + @($opening)); closing = $true }
+    )) {
+    $scenario = Copy-TestValue $positive
+    $casePath = New-History $case.rows
+    $breaker = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $casePath)
+    if ($case.closing) { $scenario.observations[1].breaker = $breaker }
+    else { foreach ($snapshot in $scenario.observations) { $snapshot.breaker = $breaker } }
+    $scenarios[$case.name] = $scenario
+    $cases += @{
+      name = $case.name; action = if ($case.allow) { 'Report' } else { 'Apply' }; mutations = 0
+      reason = if ($case.allow) { 'REPORT_ONLY_ELIGIBLE' } else { 'PIPELINE_BREAKER_OPEN' }
+      decision = if ($case.closing) { 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' }
+    }
   }
   foreach ($configurationCase in @(
       @{ name = 'queueTimeoutMismatch'; edit = { param($v) $v.mergeQueue.checkResponseTimeout = 3600 } },
