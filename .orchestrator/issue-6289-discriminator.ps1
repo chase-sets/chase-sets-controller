@@ -153,8 +153,10 @@ Write-Utf8 $predecessor (Get-GitText $PredecessorCommit ".orchestrator/dispatch-
 $mutants = @{}
 $mutants["mutant-drop-start-identity-comparison"] = New-Mutant `
   "mutant-drop-start-identity-comparison" `
-  'return $(if ($actual -eq $expected) { "live" } else { "dead" })' `
-  'return "live"'
+  '$actual = $process[0].StartTime.ToUniversalTime().Ticks
+    return $(if ($actual -eq $expected) { "live" } else { "dead" })' `
+  '$actual = $process[0].StartTime.ToUniversalTime().Ticks
+    return "live"'
 $mutants["mutant-remove-final-row-parse-check"] = New-Mutant `
   "mutant-remove-final-row-parse-check" `
   'return New-DispatchAttemptState "unknown" "final-row-malformed" `' `

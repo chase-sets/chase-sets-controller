@@ -8,6 +8,9 @@ param(
     "ExecutedUnrecognizedStaging",
     "SensitivityRequired",
     "BreakerRepairFrontierOnly",
+    "RepairQueueTimelineOnly",
+    "StandingRepairOnly",
+    "LegacyBreakerEvidenceOnly",
     "Decision7643AdapterOnly",
     "ScopeAwareBreakerOnly",
     "RequiredCheckReducerOnly",
@@ -22,6 +25,7 @@ $ErrorActionPreference = "Stop"
 $routingTestScope=Enter-RoutingDataTestScope
 
 $preflight = Join-Path $PSScriptRoot "landing-preflight.ps1"
+$standingRepairLogLockPath = Join-Path $PSScriptRoot "orchestration-log-lock.psm1"
 $fixture = Join-Path $PSScriptRoot "landing-preflight.fixture.json"
 Import-Module (Join-Path $PSScriptRoot "review-head-contract.psm1") -Force -DisableNameChecking
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("landing-preflight-test-" + [guid]::NewGuid().ToString("N"))
@@ -1229,17 +1233,18 @@ function Invoke-ScopeBreakerFixture(
   Invoke-Preflight "scope" $History -Action $Action -FixturePath $scopeFixture
 }
 
-function New-FrontierConfiguration {
+function New-FrontierConfiguration([switch]$StandingRepair) {
+  $timeoutMinutes = if ($StandingRepair) { 120 } else { 60 }
   $value = [ordered]@{
     schemaVersion = "admission-configuration/v1"
     repository = [ordered]@{ autoMergeAllowed = $false; mergeCommitAllowed = $true; rebaseMergeAllowed = $true; squashMergeAllowed = $true; viewerPermission = "ADMIN" }
-    mergeQueue = [ordered]@{ mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitTime = 0; checkResponseTimeout = 3600; mergingStrategy = "ALLGREEN" }
+    mergeQueue = [ordered]@{ mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitTime = 0; checkResponseTimeout = $timeoutMinutes * 60; mergingStrategy = "ALLGREEN" }
     applicableRulesetCount = 1
     applicableRulesets = @([ordered]@{
         id = 17097957; name = "SYNTHETIC exact main queue"; target = "branch"; enforcement = "active"
         include = @("refs/heads/main"); exclude = @(); bypassActors = @()
         rules = @(
-          [ordered]@{ type = "merge_queue"; mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitMinutes = 0; groupingStrategy = "ALLGREEN"; checkResponseTimeoutMinutes = 60 },
+          [ordered]@{ type = "merge_queue"; mergeMethod = "SQUASH"; maximumEntriesToBuild = 2; maximumEntriesToMerge = 2; minimumEntriesToMerge = 1; minimumEntriesToMergeWaitMinutes = 0; groupingStrategy = "ALLGREEN"; checkResponseTimeoutMinutes = $timeoutMinutes },
           [ordered]@{ type = "non_fast_forward" },
           [ordered]@{ type = "required_linear_history" },
           [ordered]@{ type = "required_status_checks"; strict = $true; doNotEnforceOnCreate = $false; checks = @([ordered]@{ context = "PR Required"; integrationId = 15368 }) }
@@ -1510,7 +1515,16 @@ foreach ($functionName in @(
     "Invoke-RetryConsumptionProtocol", "Get-ConfigurationSha256",
     "Invoke-GhRestJson", "Get-RestCollection", "Get-PagedGraphConnection",
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
-    "Get-FrontierPullRequestFiles", "Get-FrontierConfiguration"
+    "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-StandingNativeField", "Get-FrontierConfiguration",
+    "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
+    "Save-ConfirmedQueueSource", "Test-ExactHistoryTail",
+    "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedStepWindow", "Get-RepairFailedJobInventory",
+    "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
+    "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Test-StandingRepairClearHistory",
+    "Invoke-StandingRepairReservation", "Test-StandingRepairReview",
+    "Get-CanonicalSha256", "Get-StandingRepairProviderObservation", "Test-StandingRepairOrigin", "Test-StandingRepairReference",
+  "Test-StandingComparePath", "Test-StandingRepairCompareCapped", "Invoke-StandingRepairGitRead", "Get-StandingRepairLocalPaths",
+  "Get-StandingRepairCompareEvidence", "Get-StandingRepairPeerEvidence", "Test-StandingRosterBase", "Get-StandingRepairCollisions"
   )) {
   $definitions = @($productionAst.FindAll({
         param($node)
@@ -1794,6 +1808,92 @@ function Test-FrontierCollectionBoundaries {
   }
   Write-Output "PASS candidate files construct an ordinal typed set for live seven-file and synthetic single-file controls"
 
+  $lead = [ordered]@{ id = "PR_SYNTHETIC_900010"; number = 900010; state = "OPEN"; isDraft = $false; headRefOid = "a" * 40; autoMergeRequest = $null }
+  $other = [ordered]@{ id = "PR_SYNTHETIC_900011"; number = 900011; state = "OPEN"; isDraft = $true; headRefOid = "b" * 40; autoMergeRequest = [ordered]@{ enabledAt = '2026-12-02T12:17:00Z' } }
+  $fileResult = New-SyntheticGraphResult "files" (New-SyntheticConnection @([ordered]@{ path = "synthetic/control/one-file.txt" }))
+  $frontierCases = @(
+    @{ name = "unique"; rows = @($other, $lead); complete = $true },
+    @{ name = "duplicate-row"; rows = @($lead, $other, $other); complete = $false },
+    @{ name = "duplicate-id"; field = "id"; value = $lead.id },
+    @{ name = "duplicate-number"; field = "number"; value = $lead.number },
+    @{ name = "missing-id"; field = "id"; remove = $true },
+    @{ name = "invalid-id"; field = "id"; value = "PR_SYNTHETIC_INVALID`n" },
+    @{ name = "string-number"; field = "number"; value = "900011" },
+    @{ name = "nonpositive-number"; field = "number"; value = 0 },
+    @{ name = "out-of-range-number"; field = "number"; value = ([long][int]::MaxValue + 1) },
+    @{ name = "string-draft"; field = "isDraft"; value = "false" },
+    @{ name = "malformed-auto-merge"; field = "autoMergeRequest"; value = @{ enabledAt = $null } }
+  )
+  foreach ($case in $frontierCases) {
+    $rows = $case.rows
+    if ($case.field) {
+      $changed = @{} + $other
+      if ($case.remove) { $changed.Remove($case.field) } else { $changed[$case.field] = $case.value }
+      $rows = @($lead, $changed)
+    }
+    $graphResult = [ordered]@{ complete = $true; payload = [ordered]@{ data = [ordered]@{ repository = [ordered]@{
+      pullRequests = New-SyntheticConnection $rows
+    } } } }
+    $fileCalls = [Collections.Generic.List[int]]::new()
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Query -cmatch 'pullRequests\(first:100') { return $graphResult }
+      if ($Query -cmatch 'pullRequest\(number:\$pr\)\{files') {
+        $fileCalls.Add([int]$Variables.pr)
+        return $fileResult
+      }
+      throw "unexpected frontier provider request"
+    }.GetNewClosure()
+    $frontier = Get-FrontierOpenPullRequests
+    if ($case.complete) {
+      $ids = @($frontier.pullRequests | ForEach-Object { $_.id })
+      Assert-True ($frontier.complete -eq $true -and $ids.Count -eq 2 -and
+        $lead.id -cin $ids -and $other.id -cin $ids -and
+        @($frontier.pullRequests | Where-Object { $_.autoMerge -eq $true -and $_.id -ceq $other.id }).Count -eq 1 -and
+        $fileCalls.Count -eq 2) "unique open PRs did not produce a complete frontier"
+    } else {
+      Assert-True ($frontier.complete -eq $false -and $frontier.pullRequests.Count -eq 0 -and
+        $fileCalls.Count -eq 0) "open PR frontier accepted $($case.name) or fetched files before identity validation"
+    }
+  }
+  Write-Output "PASS complete open PR frontier requires unique typed identities before file requests"
+  foreach ($mode in @('stable','changed head on second page','changed base on second page','changed closing roster')) {
+    $revisions = @($lead, $other | ForEach-Object {
+        $revision = Copy-TestValue $_
+        $revision.baseRefName = 'main'
+        $revision.baseRefOid = 'e' * 40
+        $revision
+      })
+    $reads = @{ roster = 0 }
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Query -cmatch 'pullRequests\(first:100') {
+        $reads.roster++
+        $rows = Copy-TestValue $revisions
+        if ($reads.roster -eq 2 -and $mode -ceq 'changed closing roster') { $rows[1].headRefOid = 'f' * 40 }
+        return @{ complete = $true; payload = @{ data = @{ repository = @{ pullRequests = New-SyntheticConnection $rows } } } }
+      }
+      Assert-True ($Query -cmatch 'headRefOid baseRefName baseRefOid files') 'standing file page requests revision identity'
+      $second = $Variables.cursor -ceq 'second'
+      $row = $revisions | Where-Object { $_.number -eq $Variables.pr }
+      $head = if ($second -and $mode -ceq 'changed head on second page') { 'f' * 40 } else { $row.headRefOid }
+      $base = if ($second -and $mode -ceq 'changed base on second page') { 'f' * 40 } else { $row.baseRefOid }
+      $files = @{ totalCount = 2; pageInfo = @{ hasNextPage = -not $second; endCursor = if (-not $second) { 'second' } }
+        nodes = @(@{ path = if ($second) { 'synthetic/final' } else { 'synthetic/first' } }) }
+      @{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = @{
+          id = $row.id; number = $row.number; state = 'OPEN'; headRefOid = $head; baseRefName = 'main'
+          baseRefOid = $base; files = $files
+        } } } } }
+    }.GetNewClosure()
+    $exact = Get-FrontierOpenPullRequests -ExactRevision
+    Assert-True ($exact.complete -eq ($mode -ceq 'stable')) "standing file frontier $mode"
+    if ($mode -ceq 'stable') {
+      Assert-True ($reads.roster -eq 2 -and $exact.pullRequests.Count -eq 2 -and
+        $exact.pullRequests[1].files.Count -eq 2 -and $exact.pullRequests[1].baseOid -ceq ('e' * 40)) 'typed pages are joined to the stable open roster'
+    }
+  }
+  Write-Output 'PASS standing revision-bound file pages reject head/base movement and changing roster'
+
   # Drive the real configuration builder through the synthetic collaborators
   # REST lifecycle so 1-element token preservation is proven at its consumer.
   $rulesetSummary = '[{"id":17097957}]'
@@ -1832,9 +1932,1642 @@ function Test-FrontierCollectionBoundaries {
     [string]$configuration.sha256 -cmatch '^[a-f0-9]{64}$') `
     "collaborators lifecycle did not produce a complete frontier configuration"
   Write-Output "PASS collaborators REST lifecycle reaches complete frontier configuration"
+
+  $endpoint = 'repos/chase-sets/chase-sets/rulesets/17097957'
+  $open = [ordered]@{ complete = $true; pullRequests = @() }
+  $repositoryCore.mergeQueue.checkResponseTimeout = 7200
+  $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', '"check_response_timeout_minutes":120')
+  $current = Get-FrontierConfiguration $repositoryCore $open -StandingRepair
+  Assert-True ($current.complete -and $current.value.mergeQueue.checkResponseTimeout -eq 7200 -and
+    $current.sha256 -ceq (Get-FrontierConfiguration $repositoryCore $open).sha256 -and
+    ($current.value.applicableRulesets[0].rules | Where-Object type -eq 'merge_queue').checkResponseTimeoutMinutes -eq 120) `
+    'the native collector did not preserve the independent timeout observations'
+  foreach ($token in @('"120"', '119.5', '2147483648', 'null')) {
+    $script:collectionRestResponses[$endpoint] = $rulesetDetail.Replace('"check_response_timeout_minutes":60', ('"check_response_timeout_minutes":' + $token))
+    $invalid = Get-FrontierConfiguration $repositoryCore $open -StandingRepair
+    Assert-True (-not $invalid.complete -and $null -eq $invalid.sha256) "collector coerced native timeout token $token"
+  }
+  $typedRuleset = $rulesetDetail.Replace('"check_response_timeout_minutes":60', '"check_response_timeout_minutes":120')
+  $protectionEndpoint = 'repos/chase-sets/chase-sets/branches/main/protection'
+  $collaboratorEndpoint = 'repos/chase-sets/chase-sets/collaborators?affiliation=all&per_page=100&page=1'
+  $typedCollaborators = $script:collectionRestResponses[$collaboratorEndpoint]
+  foreach ($case in @(
+      @{ path = $endpoint; content = $typedRuleset.Replace('"min_entries_to_merge_wait_minutes":0','"min_entries_to_merge_wait_minutes":null') },
+      @{ path = $protectionEndpoint; content = $protection.Replace('"allow_force_pushes":{"enabled":false}', '"allow_force_pushes":{}') },
+      @{ path = $collaboratorEndpoint; content = $typedCollaborators.Replace('"push":true','"push":null') },
+      @{ path = $collaboratorEndpoint; content = $typedCollaborators.Replace('"push":true','"push":[true]') },
+      @{ path = $protectionEndpoint; content = $protection.Replace('"allow_force_pushes":{"enabled":false}', '"allow_force_pushes":[{"enabled":false}]') }
+    )) {
+    $script:collectionRestResponses[$endpoint] = $typedRuleset
+    $script:collectionRestResponses[$protectionEndpoint] = $protection
+    $script:collectionRestResponses[$collaboratorEndpoint] = $typedCollaborators
+    $script:collectionRestResponses[$case.path] = $case.content
+    Assert-True (-not (Get-FrontierConfiguration $repositoryCore $open -StandingRepair).complete) "standing configuration refuses missing native input at $($case.path)"
+  }
+  Write-Output 'PASS native configuration preserves 7200 seconds / 120 minutes and refuses malformed ruleset timeouts'
+}
+
+function Test-RepairQueueSourceBinding {
+  $number = 900200
+  $node = 'PR_SYNTHETIC_REPAIR'
+  $entryId = 'MQE_SYNTHETIC_REPAIR'
+  $source = 'a' * 40
+  $base = 'b' * 40
+  $group = 'c' * 40
+  $when = '2026-12-02T14:08:50Z'
+  $entry = @{
+    id = $entryId; enqueuedAt = $when; jump = $false
+    baseCommit = @{ oid = $base }; headCommit = @{ oid = $group }
+    pullRequest = @{ id = $node; number = $number; headRefOid = $source }
+  }
+  $fixture = @{
+    mergeQueue = @{ entries = @{ totalCount = 1; pageInfo = @{ hasNextPage = $false }; nodes = @($entry) } }
+    pullRequest = @{ id = $node; number = $number; headRefOid = $source; state = 'OPEN'; baseRefName = 'main'; mergeQueueEntry = $entry }
+  } | ConvertTo-Json -Compress -Depth 12
+  $cases = @(
+    @{ name = 'two stable reads'; accepted = $true; reads = 2 },
+    @{ name = 'provider incomplete'; incomplete = $true },
+    @{ name = 'omitted exact entry'; edit = { param($r) $r.pullRequest.mergeQueueEntry = $null } },
+    @{ name = 'partial queue page'; edit = { param($r) $r.mergeQueue.entries.pageInfo.hasNextPage = $true } },
+    @{ name = 'unknown queue count'; edit = { param($r) $r.mergeQueue.entries.totalCount = '1' } },
+    @{ name = 'other entry'; edit = { param($r) $r.mergeQueue.entries.totalCount = 2 } },
+    @{ name = 'head drift'; edit = { param($r) $r.pullRequest.headRefOid = 'd' * 40 } },
+    @{ name = 'closed PR'; edit = { param($r) $r.pullRequest.state = 'CLOSED' } },
+    @{ name = 'other base'; edit = { param($r) $r.pullRequest.mergeQueueEntry.baseCommit.oid = 'd' * 40 } },
+    @{ name = 'group not materialized'; edit = { param($r) $r.pullRequest.mergeQueueEntry.headCommit = $null } },
+    @{ name = 'regrouping'; edit = { param($r) $r.pullRequest.mergeQueueEntry.headCommit.oid = 'd' * 40 } },
+    @{ name = 'changed enqueue time'; edit = { param($r) $r.pullRequest.mergeQueueEntry.enqueuedAt = '2026-12-02T14:08:51Z' } },
+    @{ name = 'replacement queue entry'; edit = { param($r) $r.pullRequest.mergeQueueEntry.id = 'MQE_REPLACEMENT' } },
+    @{ name = 'malformed nested PR shape'; edit = { param($r) $r.pullRequest.mergeQueueEntry.pullRequest.headRefOid = @($r.pullRequest.headRefOid) } },
+    @{ name = 'queue jump'; edit = { param($r) $r.mergeQueue.entries.nodes[0].jump = $true } },
+    @{ name = 'second transport read incomplete'; secondIncomplete = $true; reads = 2 },
+    @{ name = 'truthy completion field is not native success'; completion = 'true' },
+    @{ name = 'entry disappeared between reads'; reads = 2; secondEdit = {
+      param($r)
+      $r.mergeQueue.entries.totalCount = 0
+      $r.mergeQueue.entries.nodes = @()
+      $r.pullRequest.mergeQueueEntry = $null
+    } },
+    @{ name = 'both views regrouped between reads'; reads = 2; secondEdit = {
+      param($r)
+      $r.mergeQueue.entries.nodes[0].headCommit.oid = 'd' * 40
+      $r.pullRequest.mergeQueueEntry.headCommit.oid = 'd' * 40
+    } },
+    @{ name = 'both timestamps changed between reads'; reads = 2; secondEdit = {
+      param($r)
+      $r.mergeQueue.entries.nodes[0].enqueuedAt = '2026-12-02T14:08:51Z'
+      $r.pullRequest.mergeQueueEntry.enqueuedAt = '2026-12-02T14:08:51Z'
+    } }
+  )
+  foreach ($case in $cases) {
+    $repo = $fixture | ConvertFrom-Json -DateKind String -AsHashtable
+    if ($case.edit) { & $case.edit $repo }
+    $later = $fixture | ConvertFrom-Json -DateKind String -AsHashtable
+    if ($case.secondEdit) { & $case.secondEdit $later }
+    $observed = @{ reads = 0 }
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Variables.pr -ne $number -or -not $Query.Contains('mergeQueue(branch:"main")') -or
+          -not $Query.Contains('pullRequest(number:$pr)')) { throw 'repair source proof must observe both native views' }
+      $observed.reads += 1
+      $complete = if ($case.ContainsKey('completion')) { $case.completion }
+        else { -not ($case.incomplete -or ($observed.reads -eq 2 -and $case.secondIncomplete)) }
+      [ordered]@{ complete = $complete; payload = @{ data = @{ repository = if ($observed.reads -eq 1) { $repo } else { $later } } } }
+    }.GetNewClosure()
+    $binding = Get-RepairQueueSourceBinding $number $node $source $entryId $base
+    $expectedReads = if ($case.reads) { $case.reads } else { 1 }
+    Assert-True ($observed.reads -eq $expectedReads) "repair source observation count: $($case.name)"
+    if ($case.accepted) {
+      Assert-True ($binding.pr -eq $number -and $binding.prNodeId -ceq $node -and $binding.queueEntryId -ceq $entryId -and
+        $binding.sourceOid -ceq $source -and $binding.baseOid -ceq $base -and $binding.groupOid -ceq $group -and
+        $binding.enqueuedAt -ceq $when) "repair group preserves exact source, entry and base identity"
+    } else {
+      Assert-True ($null -eq $binding) "repair group source binding failed open: $($case.name)"
+    }
+  }
+  Write-Output 'PASS repair group source binding requires two stable complete native reads'
+}
+
+function Test-SaveConfirmedQueueSource {
+  $Pr = 900200
+  $pull = @{ id = 'PR_SYNTHETIC_REPAIR'; head = 'a' * 40; baseHead = 'b' * 40 }
+  $mutation = @{ complete = $true; entryId = 'MQE_SYNTHETIC_REPAIR' }
+  $when = '2026-12-02T14:08:50Z'
+  $entry = @{
+    id = $mutation.entryId; enqueuedAt = $when; jump = $false
+    baseCommit = @{ oid = $pull.baseHead }; headCommit = @{ oid = 'c' * 40 }
+    pullRequest = @{ id = $pull.id; number = $Pr; headRefOid = $pull.head }
+  }
+  $repo = @{
+    mergeQueue = @{ entries = @{ totalCount = 1; pageInfo = @{ hasNextPage = $false }; nodes = @($entry) } }
+    pullRequest = @{ id = $pull.id; number = $Pr; headRefOid = $pull.head; state = 'OPEN'; baseRefName = 'main'; mergeQueueEntry = $entry }
+  }
+  $original = '{"kind":"test-sentinel"}' + "`n"
+  $standingRepairLedgerPath = Join-Path $testRoot 'queue-source-evidence.jsonl'
+  $standingRepairLogLockPath = Join-Path $PSScriptRoot 'orchestration-log-lock.psm1'
+  $HistoryPath = $standingRepairLedgerPath
+  $GhCommand = 'gh'
+  $Action = 'Apply'
+  $fixtureScenario = $null
+  $ControllerCandidate = $false
+  $MutationDisabled = $false
+  $observed = @{ reads = 0; complete = $true }
+  $script:collectionGraphResponder = {
+    param($Query, $Variables)
+    $observed.reads += 1
+    [ordered]@{ complete = $observed.complete; payload = @{ data = @{ repository = $repo } } }
+  }.GetNewClosure()
+  [IO.File]::WriteAllText($HistoryPath, $original)
+  $Action = 'Report'
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'Report cannot retain enqueue evidence'
+  $Action = 'Apply'
+  $MutationDisabled = $true
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'disabled Apply cannot retain enqueue evidence'
+  $MutationDisabled = $false
+  $GhCommand = 'synthetic-gh-must-not-execute'
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'override provider cannot retain canonical enqueue evidence'
+  $GhCommand = 'gh'
+  $HistoryPath = Join-Path $testRoot 'noncanonical-evidence.jsonl'
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'NOT_APPLICABLE') 'alternate history cannot retain canonical enqueue evidence'
+  $HistoryPath = $standingRepairLedgerPath
+  Assert-True ((Save-ConfirmedQueueSource $pull @{complete=$false}) -ceq 'NOT_APPLICABLE' -and
+    $observed.reads -eq 0 -and [IO.File]::ReadAllText($HistoryPath) -ceq $original) 'unconfirmed mutation and excluded modes read no provider or ledger evidence'
+  $observed.complete = $false
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'UNAVAILABLE' -and
+    $observed.reads -eq 1 -and [IO.File]::ReadAllText($HistoryPath) -ceq $original) 'confirmed enqueue without source evidence does not write'
+  $observed.complete = $true
+  [IO.File]::WriteAllText($HistoryPath, $original.TrimEnd("`n"))
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'UNAVAILABLE' -and
+    [IO.File]::ReadAllText($HistoryPath) -ceq $original.TrimEnd("`n")) 'unterminated ledger is not extended'
+  [IO.File]::WriteAllText($HistoryPath, $original)
+  Assert-True ((Save-ConfirmedQueueSource $pull $mutation) -ceq 'RECORDED' -and $observed.reads -eq 5) 'confirmed queue source was read twice and retained'
+  $rows = @(Get-Content -LiteralPath $HistoryPath)
+  $row = $rows[-1] | ConvertFrom-Json -AsHashtable -DateKind String
+  Assert-True ($rows.Count -eq 2 -and ($rows[0] + "`n") -ceq $original -and
+    $row.kind -ceq 'queue-source-observed' -and $row.schemaVersion -ceq 'queue-source-observed/v1' -and
+    $row.repository -ceq 'chase-sets/chase-sets' -and
+    $row.binding.pr -eq $Pr -and $row.binding.prNodeId -ceq $pull.id -and
+    $row.binding.sourceOid -ceq $pull.head -and $row.binding.baseOid -ceq $pull.baseHead -and
+    $row.binding.groupOid -ceq ('c' * 40) -and $row.binding.enqueuedAt -ceq $when -and
+    $row.binding.queueEntryId -ceq $mutation.entryId) 'receipt keeps exact observed identity without changing the prior row'
+  $decoded = Read-ExactHeadReviewHistory -Path $HistoryPath
+  $recovered = Get-RepairQueueLedgerBindings $decoded $Pr $pull.id $pull.head
+  $group = @{ add = @{ createdAt = $when }; removal = @{ beforeCommitOid = 'c' * 40 }; run = @{ groupOid = 'c' * 40 }; baseOid = $pull.baseHead }
+  Assert-True ($recovered.complete -and
+    (Test-RepairQueueHistorySource @{complete=$true;groups=@($group)} $recovered.bindings $Pr $pull.id $pull.head)) 'canonical writer receipt joins exact native group through the real history decoder'
+  $script:collectionGraphResponder = $null
+  Write-Output 'PASS confirmed queue source evidence append and unavailable-evidence controls'
+}
+
+function Test-RepairQueueLedgerBindings {
+  $number = 900200
+  $node = 'PR_SYNTHETIC_REPAIR'
+  $source = 'a' * 40
+  $canonical = @{
+    ts = '2026-12-02T14:08:53Z'; kind = 'queue-source-observed'
+    schemaVersion = 'queue-source-observed/v1'; repository = 'chase-sets/chase-sets'
+    binding = @{
+      pr = $number; prNodeId = $node; sourceOid = $source; queueEntryId = 'MQE_FIRST'
+      baseOid = 'b' * 40; groupOid = 'c' * 40; enqueuedAt = '2026-12-02T14:08:50Z'
+    }
+  }
+  $cases = @(
+    @{ name = 'typed exact receipt'; complete = $true; count = 1 },
+    @{ name = 'complete older source'; complete = $true; edit = { param($r) $r.binding.sourceOid = 'd' * 40 } },
+    @{ name = 'another exact PR'; complete = $true; edit = { param($r) $r.binding.pr++; $r.binding.prNodeId = 'PR_OTHER' } },
+    @{ name = 'a caller note cannot claim source proof'; complete = $true; edit = { param($r) $r.kind = 'note'; $r.schemaVersion = 'note/v1' } },
+    @{ name = 'schema alias on wrong kind'; edit = { param($r) $r.kind = 'note' } },
+    @{ name = 'case-folded kind'; edit = { param($r) $r.kind = 'QUEUE-SOURCE-OBSERVED' } },
+    @{ name = 'future schema'; edit = { param($r) $r.schemaVersion = 'queue-source-observed/v2' } },
+    @{ name = 'unrelated repository'; edit = { param($r) $r.repository = 'other/repo' } },
+    @{ name = 'source row predates enqueue'; edit = { param($r) $r.ts = '2026-12-02T14:08:49Z' } },
+    @{ name = 'unexpected wrapper key'; edit = { param($r) $r.syntheticProof = $true } },
+    @{ name = 'unexpected binding key'; edit = { param($r) $r.binding.syntheticProof = $true } },
+    @{ name = 'mismatched PR node'; edit = { param($r) $r.binding.prNodeId = 'PR_OTHER' } },
+    @{ name = 'mismatched PR number'; edit = { param($r) $r.binding.pr++ } },
+    @{ name = 'duplicate exact row'; duplicate = $true },
+    @{ name = 'history incomplete'; incomplete = $true }
+  )
+  foreach ($case in $cases) {
+    $row = $canonical | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($case.edit) { & $case.edit $row }
+    $rows = @(@{value=@{kind='enqueue';pr=$number}}, @{value=$row})
+    if ($case.duplicate) { $rows += @{value=$row} }
+    $result = Get-RepairQueueLedgerBindings @{ complete = -not $case.incomplete; rows = $rows } $number $node $source
+    Assert-True ($result.complete -eq [bool]$case.complete -and $result.bindings.Count -eq [int]$case['count']) "queue source ledger reduction: $($case.name)"
+  }
+  Write-Output 'PASS queue source ledger reducer refuses incomplete, ambiguous, and malformed evidence'
+}
+
+function Test-RepairQueueTimeline {
+  $number = 900200
+  $id = 'PR_SYNTHETIC_REPAIR'
+  $head = 'c' * 40
+  $createdAt = '2026-12-01T14:00:00Z'
+  $nodes = @(
+    @{ __typename = 'PullRequestCommit'; id = 'C_SYNTHETIC_REPAIR' },
+    @{ __typename = 'IssueComment'; id = 'IC_SYNTHETIC_REPAIR' },
+    @{ __typename = 'ReadyForReviewEvent'; id = 'RR_SYNTHETIC_REPAIR' },
+    @{ __typename = 'CrossReferencedEvent'; id = 'CR_SYNTHETIC_REPAIR' },
+    @{ __typename = 'DeployedEvent'; id = 'D_SYNTHETIC_REPAIR' }
+  )
+  $events = @(
+    @{ __typename = 'AddedToMergeQueueEvent'; id = 'ADD_SYNTHETIC_REPAIR'; createdAt = '2026-12-01T14:08:08Z' },
+    @{ __typename = 'RemovedFromMergeQueueEvent'; id = 'REMOVE_SYNTHETIC_REPAIR'; createdAt = '2026-12-01T14:28:04Z';
+       beforeCommit = @{ oid = 'e' * 40 }; reason = 'failed_checks' }
+  )
+  $cases = @(
+    @{ name = 'complete no queue events'; first = New-SyntheticConnection $nodes; count = 0 },
+    @{ name = 'complete empty timeline'; first = New-SyntheticConnection @(); count = 0 },
+    @{ name = 'complete paged queue pair'; first = New-SyntheticConnection ($nodes + $events[0]) 7 $true 'next';
+       second = New-SyntheticConnection @($events[1]) 7; count = 2 },
+    @{ name = 'count mismatch'; first = New-SyntheticConnection @() 5 },
+    @{ name = 'missing next cursor'; first = New-SyntheticConnection $nodes 6 $true },
+    @{ name = 'across-page duplicate'; first = New-SyntheticConnection $nodes 6 $true 'next';
+       second = New-SyntheticConnection @($nodes[1]) 6 },
+    @{ name = 'head drift on next page'; first = New-SyntheticConnection $nodes 6 $true 'next';
+       second = New-SyntheticConnection @($events[0]) 6; secondHead = 'd' * 40 },
+    @{ name = 'creation drift on next page'; first = New-SyntheticConnection $nodes 6 $true 'next';
+       second = New-SyntheticConnection @($events[0]) 6; secondCreatedAt = '2026-12-01T14:00:01Z' },
+    @{ name = 'wrong PR node'; first = New-SyntheticConnection $nodes; responseId = 'PR_SYNTHETIC_OTHER' },
+    @{ name = 'missing event id'; first = New-SyntheticConnection @(@{ __typename = 'AddedToMergeQueueEvent' }) },
+    @{ name = 'invalid event timestamp'; first = New-SyntheticConnection @($events[0] + @{} | ForEach-Object { $_.createdAt = 'invalid'; $_ }) },
+    @{ name = 'malformed before commit'; first = New-SyntheticConnection @($events[1] + @{} | ForEach-Object { $_.beforeCommit = @{oid = 'not-an-oid'}; $_ }) },
+    @{ name = 'missing group commit remains absent'; first = New-SyntheticConnection @($events[1] + @{} | ForEach-Object { $_.beforeCommit = $null; $_ }); count = 1 },
+    @{ name = 'unknown queue event'; first = New-SyntheticConnection @(@{ __typename = 'MovedInMergeQueueEvent'; id = 'MQ_SYNTHETIC' }) }
+  )
+  foreach ($case in $cases) {
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Query -cnotmatch 'timelineItems\(first:100,after:\$cursor\)' -or $Query -match 'itemTypes' -or $Variables.pr -ne $number) {
+        throw 'repair history requires the exact PR and an unfiltered timeline'
+      }
+      $secondPage = $Variables.cursor -ceq 'next'
+      $pull = [ordered]@{
+        id = if ($case.responseId) { $case.responseId } else { $id }
+        number = $number
+        headRefOid = if ($secondPage -and $case.secondHead) { $case.secondHead } else { $head }
+        createdAt = if ($secondPage -and $case.secondCreatedAt) { $case.secondCreatedAt } else { $createdAt }
+        timelineItems = if ($secondPage) { $case.second } else { $case.first }
+      }
+      [ordered]@{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = $pull } } } }
+    }.GetNewClosure()
+    $result = Get-RepairQueueTimeline $number $id $head
+    if ($case.ContainsKey('count')) {
+      Assert-True ($result.complete -eq $true -and $result.createdAt -ceq $createdAt -and
+        $result.queueEvents.Count -eq $case.count) "repair queue timeline: $($case.name)"
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.queueEvents.Count -eq 0) "repair queue timeline failed open: $($case.name)"
+    }
+    if ($case.name -ceq 'complete paged queue pair') {
+      Assert-True ($result.queueEvents[0].kind -ceq 'AddedToMergeQueueEvent' -and $result.queueEvents[0].id -ceq $events[0].id -and
+        $result.queueEvents[0].createdAt -ceq $events[0].createdAt -and
+        $result.queueEvents[1].kind -ceq 'RemovedFromMergeQueueEvent' -and $result.queueEvents[1].id -ceq $events[1].id -and
+        $result.queueEvents[1].createdAt -ceq $events[1].createdAt -and
+        $result.queueEvents[1].beforeCommitOid -ceq $events[1].beforeCommit.oid -and $result.queueEvents[1].reason -ceq 'failed_checks') (
+          "repair queue timeline retains ordered event identities (observed=$($result.queueEvents | ConvertTo-Json -Compress))")
+    }
+    if ($case.name -ceq 'missing group commit remains absent') {
+      Assert-True ($null -eq $result.queueEvents[0].beforeCommitOid) 'a native null group commit does not gain an inferred identity'
+    }
+  }
+  Write-Output 'PASS repair queue timeline reconciles unfiltered pages, exact PR identity, and queue event presence'
+}
+
+function Test-RepairMergeGroupRuns {
+  $from = [datetimeoffset]'2026-12-02T14:08:00Z'
+  $through = [datetimeoffset]'2026-12-02T14:12:00Z'
+  $path = 'repos/chase-sets/chase-sets/actions/workflows/platform-pr.yml/runs?event=merge_group&created=2026-12-02T14%3A08%3A00Z..2026-12-02T14%3A12%3A00Z&per_page=100'
+  $run = @{
+    id = 900101; run_attempt = 1; check_suite_id = 900201; event = 'merge_group'; path = '.github/workflows/platform-pr.yml'
+    head_sha = 'a' * 40; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'
+    status = 'completed'; conclusion = 'success'; pull_requests = @()
+  }
+  $page = @(1..100 | ForEach-Object { $copy = @{} + $run; $copy.id = 900000 + $_; $copy })
+  $cases = @(
+    @{ name = 'empty'; total = 0; rows = @(); expected = 0 },
+    @{ name = 'exact terminal run'; total = 1; rows = @($run); expected = 1 },
+    @{ name = 'two pages'; total = 101; rows = $page; next = @($run); nextTotal = 101; expected = 101 },
+    @{ name = 'missing second page'; total = 101; rows = $page },
+    @{ name = 'moving count'; total = 101; rows = $page; next = @($run); nextTotal = 102 },
+    @{ name = 'duplicate across pages'; total = 101; rows = $page; next = @($page[0]); nextTotal = 101 },
+    @{ name = 'count mismatch'; total = 2; rows = @($run) },
+    @{ name = 'provider window limit'; total = 1000; rows = $page },
+    @{ name = 'wrong event'; key = 'event'; value = 'pull_request' },
+    @{ name = 'wrong workflow path'; key = 'path'; value = '.github/workflows/other.yml' },
+    @{ name = 'created outside the bound'; key = 'created_at'; value = '2026-12-02T14:12:01Z' },
+    @{ name = 'malformed attempt'; key = 'run_attempt'; value = '1' },
+    @{ name = 'terminal without conclusion'; key = 'conclusion'; value = $null }
+  )
+  foreach ($case in $cases) {
+    $rows = $case.rows
+    $total = $case.total
+    if ($case.key) {
+      $changed = @{} + $run
+      $changed[$case.key] = $case.value
+      $rows = @($changed)
+      $total = 1
+    }
+    $script:collectionRestResponses = @{
+      "$path&page=1" = (@{ total_count = $total; workflow_runs = $rows } | ConvertTo-Json -Compress -Depth 8)
+    }
+    if ($case.next) {
+      $script:collectionRestResponses["$path&page=2"] = (
+        @{ total_count = $case.nextTotal; workflow_runs = $case.next } | ConvertTo-Json -Compress -Depth 8)
+    }
+    $result = Get-RepairMergeGroupRuns $from $through
+    if ($case.ContainsKey('expected')) {
+      Assert-True ($result.complete -eq $true -and $result.runs.Count -eq $case.expected) "repair workflow history: $($case.name)"
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.runs.Count -eq 0) "repair workflow history failed open: $($case.name)"
+    }
+    if ($case.name -ceq 'exact terminal run') {
+      Assert-True ($result.runs[0].id -eq $run.id -and $result.runs[0].attempt -eq $run.run_attempt -and
+        $result.runs[0].checkSuiteId -eq $run.check_suite_id -and $result.runs[0].groupOid -ceq $run.head_sha -and
+        $result.runs[0].conclusion -ceq 'success') 'repair workflow history preserves exact group/run/attempt/suite identity'
+    }
+  }
+  Write-Output 'PASS repair workflow history reconciles bounded complete pages and exact run identity'
+}
+
+function Test-RepairQueueWorkflowJoin {
+  $group = 'e' * 40
+  $add = @{ id = 'ADD_1'; kind = 'AddedToMergeQueueEvent'; createdAt = '2026-12-02T14:08:50Z' }
+  $remove = @{ id = 'REMOVE_1'; kind = 'RemovedFromMergeQueueEvent'; createdAt = '2026-12-02T14:36:40Z';
+    reason = 'merged'; beforeCommitOid = $group }
+  $run = @{ id = 900101; attempt = 1; checkSuiteId = 900201; groupOid = $group; status = 'completed';
+    conclusion = 'success'; createdAt = '2026-12-02T14:09:09Z'; updatedAt = '2026-12-02T14:36:23Z' }
+  $pair = @($add, $remove)
+  $cases = @(
+    @{ name = 'empty timeline with unrelated run'; events = @(); runs = @($run); expected = 0 },
+    @{ name = 'exact terminal group'; events = $pair; runs = @($run); expected = 1 },
+    @{ name = 'incomplete timeline'; events = $pair; runs = @($run); timelineUnknown = $true },
+    @{ name = 'incomplete workflow'; events = $pair; runs = @($run); workflowUnknown = $true },
+    @{ name = 'orphan removal'; events = @($remove); runs = @($run) },
+    @{ name = 'open queue event'; events = @($add); runs = @($run) },
+    @{ name = 'duplicate group'; events = @($add, $remove, (@{} + $add), (@{} + $remove)); runs = @($run) },
+    @{ name = 'no native run'; events = $pair; runs = @() },
+    @{ name = 'ambiguous group'; events = $pair; runs = @($run, (@{} + $run)) },
+    @{ name = 'wrong group'; events = $pair; field = 'groupOid'; value = 'f' * 40 },
+    @{ name = 'unfinished run'; events = $pair; field = 'status'; value = 'in_progress' },
+    @{ name = 'before enqueue'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:08:49Z' },
+    @{ name = 'after removal'; events = $pair; field = 'createdAt'; value = '2026-12-02T14:36:41Z' },
+    @{ name = 'single failed first attempt remains visible'; events = $pair; field = 'conclusion'; value = 'failure'; expected = 1 },
+    @{ name = 'successful rerun masks the first attempt'; events = $pair; field = 'attempt'; value = 2 },
+    @{ name = 'another group while queued cannot be excluded'; events = $pair;
+       runs = @($run, ($run + @{} | ForEach-Object { $_.id = 900102; $_.groupOid = 'f' * 40; $_.conclusion = 'failure'; $_ })) },
+    @{ name = 'another group at the removal second is ambiguous'; events = $pair;
+       runs = @($run, ($run + @{} | ForEach-Object { $_.id = 900102; $_.groupOid = 'f' * 40; $_.createdAt = $remove.createdAt; $_ })) },
+    @{ name = 'another group outside the interval does not create ambiguity'; events = $pair; expected = 1;
+       runs = @($run, ($run + @{} | ForEach-Object { $_.id = 900102; $_.groupOid = 'f' * 40; $_.createdAt = '2026-12-02T14:36:41Z'; $_ })) }
+  )
+  $cases[6].events[2].createdAt = '2026-12-02T14:37:00Z'
+  $cases[6].events[3].createdAt = '2026-12-02T14:38:00Z'
+  $cases[8].runs[1].id = 900102
+  foreach ($case in $cases) {
+    $runs = $case.runs
+    if ($case.field) {
+      $changed = @{} + $run
+      $changed[$case.field] = $case.value
+      $runs = @($changed)
+    }
+    $result = Join-RepairQueueWorkflowHistory @{complete = -not $case.timelineUnknown; queueEvents = $case.events} (
+      @{complete = -not $case.workflowUnknown; runs = $runs})
+    if ($case.ContainsKey('expected')) {
+      Assert-True ($result.complete -eq $true -and $result.groups.Count -eq $case.expected) "repair queue/run join: $($case.name)"
+      if ($case.expected -eq 1) {
+        Assert-True ($result.groups[0].run.id -eq $run.id -and $result.groups[0].run.attempt -eq $run.attempt -and
+          $result.groups[0].removal.beforeCommitOid -ceq $group -and $result.groups[0].add.id -ceq $add.id) 'joined group preserves exact add/removal/run facts'
+        Assert-True ($result.groups[0].run.conclusion -ceq $runs[0].conclusion) 'joined group preserves the terminal conclusion'
+      }
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.groups.Count -eq 0) "repair queue/run join failed open: $($case.name)"
+    }
+  }
+  Write-Output 'PASS repair queue workflow join refuses missing, ambiguous, rerun, and nonterminal group evidence'
+}
+
+function Test-RepairQueueHistoricalSourceCases {
+  $number = 900200
+  $node = 'PR_SYNTHETIC_REPAIR'
+  $source = 'a' * 40
+  $firstOid = 'e' * 40
+  $secondOid = 'f' * 40
+  $first = @{
+    pr = $number; prNodeId = $node; sourceOid = $source; queueEntryId = 'MQE_FIRST'; baseOid = ('b' * 40);
+    groupOid = $firstOid; enqueuedAt = '2026-12-02T14:08:50Z'
+  }
+  $second = $first + @{}
+  $second.queueEntryId = 'MQE_SECOND'
+  $second.baseOid = 'c' * 40
+  $second.groupOid = $secondOid
+  $second.enqueuedAt = '2026-12-02T14:38:00Z'
+  $group1 = @{ add = @{ createdAt = $first.enqueuedAt }; removal = @{ beforeCommitOid = $firstOid }; run = @{ groupOid = $firstOid }; baseOid = $first.baseOid }
+  $group2 = @{ add = @{ createdAt = $second.enqueuedAt }; removal = @{ beforeCommitOid = $secondOid }; run = @{ groupOid = $secondOid }; baseOid = $second.baseOid }
+  $noBase = $group2 + @{}
+  $noBase.Remove('baseOid')
+  $complete = @{ complete = $true; groups = @($group1, $group2) }
+  $cases = @(
+    @{name='complete empty history'; history=@{complete=$true;groups=@()}; bindings=@(); accept=$true},
+    @{name='unavailable history'; history=@{complete=$false;groups=@()}; bindings=@()},
+    @{name='two proved groups, different bases or order permitted'; bindings=@($second, $first); accept=$true},
+    @{name='one historical group lacks live evidence'; bindings=@($first)},
+    @{name='duplicate group'; bindings=@($first,$first)},
+    @{name='duplicate queue entry'; field='queueEntryId'; value='MQE_FIRST'},
+    @{name='older source head'; field='sourceOid'; value=('d' * 40)},
+    @{name='different PR node'; field='prNodeId'; value='PR_WRONG'},
+    @{name='number is a string'; field='pr'; value='900200'},
+    @{name='different merge group'; field='groupOid'; value=('7' * 40)},
+    @{name='retained base differs from exact group parent'; field='baseOid'; value=('7' * 40)},
+    @{name='no native base proof'; history=@{complete=$true;groups=@($group1,$noBase)}; bindings=@($first,$second)},
+    @{name='unmaterialized group'; field='groupOid'; value=$source},
+    @{name='enqueue timestamp differs'; field='enqueuedAt'; value='2026-12-02T14:38:01Z'},
+    @{name='equivalent UTC instant'; field='enqueuedAt'; value='2026-12-02T08:38:00-06:00'; accept=$true},
+    @{name='repeated group in apparent native history'; history=@{complete=$true;groups=@($group1,$group1)}; bindings=@($first,$second)},
+    @{name='unknown history shape'; history=@{complete=$true;groups=$group1}; bindings=@($first)},
+    @{name='extra unsupported field on observed binding'; field='proof'; value=$true}
+  )
+  foreach ($case in $cases) {
+    $history = if ($case.ContainsKey('history')) { $case.history } else { $complete }
+    $bindings = @()
+    if ($case.ContainsKey('bindings')) { $bindings = $case.bindings }
+    else {
+      $changed = $second + @{}
+      $changed[$case.field] = $case.value
+      $bindings = @($first, $changed)
+    }
+    $actual = Test-RepairQueueHistorySource $history $bindings $number $node $source
+    Assert-True ($actual -eq [bool]$case.accept) "repair historical source: $($case.name)"
+  }
+  Write-Output 'PASS historical repair groups require exact retained live source bindings'
+}
+
+function Invoke-TestStandingRepairReservation([string]$Ledger, [int]$MaxRows, [long]$MaxBytes, $Breaker, $Target, $Origin = $Breaker.openRows[0].openTs) {
+  $standingRepairLedgerPath = $Ledger
+  Invoke-StandingRepairReservation $MaxRows $MaxBytes $Breaker.openRows[0] $Target $Origin 900113 $Breaker.standingClearHistory.evidenceSha256
+}
+
+function Test-StandingRepairReservation {
+  $instant = [DateTimeOffset]::Parse('2030-05-09T01:02:03Z')
+  $opening = New-BreakerEvent 'breaker-open' 900111 900112 $instant
+  $pass = New-Pass $headA
+  $target = @{ pr = $pass.pr; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = $headA }
+  $ledger = New-History @($opening, $pass)
+  $observed = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $ledger)
+  $Action = 'Report'
+  $MutationDisabled = $false
+  $report = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  $Action = 'Apply'
+  $MutationDisabled = $true
+  $disabledApply = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  Assert-True (-not $report.reserved -and $report.reason -ceq 'REPAIR_RESERVATION_MUTATION_DISABLED' -and
+    -not $disabledApply.reserved -and $disabledApply.reason -ceq 'REPAIR_RESERVATION_MUTATION_DISABLED' -and
+    (Read-ExactHeadReviewHistory -Path $ledger).rows.Count -eq 2) 'Report and mutation-disabled Apply must not consume'
+  $MutationDisabled = $false
+  $unreserved = [IO.File]::ReadAllText($ledger)
+  foreach ($receipt in @($null, '', 'not-a-fingerprint')) {
+    $unbound = $target + @{}
+    if ($null -ne $receipt) { $unbound.receiptIdentity = $receipt }
+    $refused = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $unbound
+    Assert-True (-not $refused.reserved -and $refused.reason -ceq 'REPAIR_RESERVATION_INVALID_IDENTITY' -and
+      [IO.File]::ReadAllText($ledger) -ceq $unreserved) "reservation must require an exact review fingerprint: $($refused.reason)"
+  }
+  $target.receiptIdentity = (Reduce-ExactHeadReview -Pr $target.pr -CurrentHead $target.headOid -History (Read-ExactHeadReviewHistory -Path $ledger)).latest.receiptIdentity
+  $first = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  $after = Read-ExactHeadReviewHistory -Path $ledger
+  Assert-True ($first.reserved -eq $true -and $first.reason -ceq 'STANDING_CIRCUIT_REPAIR' -and
+    $after.complete -and $after.rows.Count -eq 3 -and $after.rows[-1].value.head -ceq $target.headOid -and
+    $after.rows[-1].value.breakerRowSha256 -ceq $observed.openRows[0].rowSha256) "reservation did not persist one exact row: $($first.reason)"
+
+  $before = [IO.File]::ReadAllText($ledger)
+  $differentHead = $target + @{}; $differentHead.headOid = $headB
+  $differentPr = $target + @{}; $differentPr.pr = 900201; $differentPr.prNodeId = 'PR_SYNTHETIC_OTHER'
+  $retry = Invoke-TestStandingRepairReservation $ledger 100 1048576 $observed $target
+  Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') "reservation replay did not fail closed: $($retry.reason)"
+  foreach ($candidate in @($differentHead, $differentPr)) {
+    $candidatePass = New-Pass $candidate.headOid
+    $candidatePass.pr = $candidate.pr
+    $candidatePass.reviewerAttempt = "review-replacement-$($candidate.pr)"
+    $candidatePass.authorAttempt = "author-replacement-$($candidate.pr)"
+    $replayLedger = New-History @($opening, $pass, $after.rows[-1].raw, $candidatePass)
+    $candidate.receiptIdentity = (Reduce-ExactHeadReview -Pr $candidate.pr -CurrentHead $candidate.headOid -History (Read-ExactHeadReviewHistory -Path $replayLedger)).latest.receiptIdentity
+    $replayBytes = [IO.File]::ReadAllText($replayLedger)
+    $retry = Invoke-TestStandingRepairReservation $replayLedger 100 1048576 $observed $candidate
+    Assert-True (-not $retry.reserved -and $retry.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED' -and
+      [IO.File]::ReadAllText($replayLedger) -ceq $replayBytes) "reviewed replacement cannot reset the circuit: $($retry.reason)"
+  }
+  Assert-True ([IO.File]::ReadAllText($ledger) -ceq $before) 'replays may not append or rewrite the ledger'
+  $reviewLedger = New-History @($opening, (New-Pass $headA))
+  $expected = @{ pr = 6254; prNodeId = 'PR_SYNTHETIC_REPAIR_RESERVATION'; headOid = $headA; receiptIdentity = ('b' * 64) }
+  $reviewMoved = Invoke-TestStandingRepairReservation $reviewLedger 100 1048576 $observed $expected
+  Assert-True ($reviewMoved.reason -ceq 'REPAIR_RESERVATION_REVIEW_MOVED' -and
+    (Read-ExactHeadReviewHistory -Path $reviewLedger).rows.Count -eq 2) 'reservation must recheck exact review under lock'
+  $expected.receiptIdentity = (Reduce-ExactHeadReview -Pr 6254 -CurrentHead $headA -History (Read-ExactHeadReviewHistory -Path $reviewLedger)).latest.receiptIdentity
+  $confirmed = Invoke-TestStandingRepairReservation $reviewLedger 100 1048576 $observed $expected
+  Assert-True ($confirmed.reserved -and (Read-ExactHeadReviewHistory -Path $reviewLedger).rows.Count -eq 3) 'unchanged exact review consumes once'
+  $reopened = New-BreakerEvent 'breaker-open' 900111 900112 ($instant.AddMinutes(1))
+  $repeat = New-History @($opening, $pass, $after.rows[-1].raw, $reopened)
+  $replacement = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $repeat)
+  $repeatResult = Invoke-TestStandingRepairReservation $repeat 100 1048576 $replacement $target
+  Assert-True (-not $repeatResult.reserved -and $repeatResult.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED') 'a repeated open cannot reset a circuit'
+
+  $cleared = New-BreakerEvent 'breaker-clear' 900111 900112 ($instant.AddMinutes(1))
+  $another = New-BreakerEvent 'breaker-open' 900113 900114 ($instant.AddMinutes(1))
+  $torn = New-History @($opening, $pass)
+  [IO.File]::WriteAllText($torn, [IO.File]::ReadAllText($torn).TrimEnd("`r", "`n"))
+  $blank = New-History @($opening, $pass, '')
+  $known = New-History @($opening, $pass)
+  $malformed = New-History @($opening, $pass, '{"kind":"repair-attempt-consumed"}')
+  $cases = @(
+    @{ path = (New-History @($opening, $cleared)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
+    @{ path = (New-History @($opening, $another)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
+    @{ path = (New-History @($reopened)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
+    @{ path = $torn; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $blank; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $malformed; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $known; maxBytes = (Get-Item -LiteralPath $known).Length; reason = 'HISTORY_TRUNCATED' },
+    @{ path = $known; maxRows = 2; reason = 'HISTORY_TRUNCATED' }
+  )
+  foreach ($case in $cases) {
+    $unchanged = [IO.File]::ReadAllText($case.path)
+    $rows = if ($case.maxRows) { $case.maxRows } else { 100 }
+    $bytes = if ($case.maxBytes) { $case.maxBytes } else { 1048576 }
+    $refusal = Invoke-TestStandingRepairReservation $case.path $rows $bytes $observed $target
+    Assert-True (-not $refusal.reserved -and $refusal.reason -ceq $case.reason -and
+      [IO.File]::ReadAllText($case.path) -ceq $unchanged) "repair reservation expected $($case.reason); got $($refusal.reason)"
+  }
+  $origin = $instant.AddMinutes(-1).ToString('o')
+  $old = $instant.AddDays(-10).ToString('o')
+  $legacy = [ordered]@{ kind = 'breaker-clear'; ts = $old }
+  $olderOpen = New-BreakerEvent 'breaker-open' 900111 990012 $instant.AddDays(-5)
+  $olderClose = New-BreakerEvent 'breaker-clear' 900111 990012 $instant.AddDays(-4)
+  $laterOpen = New-BreakerEvent 'breaker-open' 950111 950112 $instant.AddMinutes(1)
+  $laterClose = New-BreakerEvent 'breaker-clear' 950111 950112 $instant.AddMinutes(2)
+  $baseHistory = Read-ExactHeadReviewHistory -Path (New-History @($legacy, $opening, $pass))
+  $baseBreaker = Get-PipelineBreakerObservation $baseHistory
+  $bookkeeping = [ordered]@{ kind = 'fixture-housekeeping'; ts = $old }
+  foreach ($case in @(
+      @{ name = 'unrelated legacy clear'; rows = @($legacy, $opening, $pass); allow = $true }
+      @{ name = 'well ordered historic paired breaker'; rows = @($legacy, $olderOpen, $olderClose, $opening, $pass); count = 1; allow = $true }
+      @{ name = 'paired breaker appended after closing'; rows = @($legacy, $opening, $pass, $laterOpen, $laterClose); count = 1; compare = $true }
+      @{ name = 'physically inverted claimed pair'; rows = @($legacy, $opening, $pass, $olderClose, $olderOpen); count = 1 }
+      @{ name = 'related incident with PR omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900113 }, $opening, $pass) }
+      @{ name = 'repair PR with issue omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; pr = $target.pr }, $opening, $pass) }
+      @{ name = 'substitution after closing'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900132 }, $opening, $pass); compare = $true }
+      @{ name = 'removal after closing'; rows = @($bookkeeping, $opening, $pass); compare = $true }
+      @{ name = 'non-breaker appended after closing'; rows = @($legacy, $opening, $pass, $bookkeeping); compare = $true; allow = $true }
+      @{ name = 'same circuit'; rows = @((New-BreakerEvent 'breaker-clear' 900111 900112 $instant.AddDays(-10)), $opening, $pass) }
+      @{ name = 'same PR with issue omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; pr = 900112 }, $opening, $pass) }
+      @{ name = 'same issue with PR omitted'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = 900111 }, $opening, $pass) }
+      @{ name = 'typed identity ambiguity'; rows = @(@{ kind = 'breaker-clear'; ts = $old; issue = '900132' }, $opening, $pass) }
+      @{ name = 'same instant as origin'; rows = @(@{ kind = 'breaker-clear'; ts = $origin }, $opening, $pass) }
+      @{ name = 'after origin before opening'; rows = @((New-BreakerEvent 'breaker-clear' 900132 900133 $instant.AddSeconds(-15)), $opening, $pass) }
+      @{ name = 'same instant as opening'; rows = @((New-BreakerEvent 'breaker-clear' 900132 900133 $instant), $opening, $pass) }
+      @{ name = 'backdated append after opening'; rows = @($opening, $legacy, $pass) }
+      @{ name = 'unrelated after opening'; rows = @($opening, $pass, (New-BreakerEvent 'breaker-clear' 900132 900133 $instant.AddMinutes(1))) }
+    )) {
+    $casePath = New-History $case.rows
+    $caseBefore = Read-ExactHeadReviewHistory -Path $casePath
+    $caseBreaker = Get-PipelineBreakerObservation $caseBefore
+    if ($case.ContainsKey('count')) {
+      Assert-True ($caseBreaker.openRows.Count -eq 1 -and $caseBreaker.unpairedClears -eq $case.count) "ordinary breaker counts unchanged: $($case.name)"
+    }
+    $caseTarget = $target + @{}
+    $caseTarget.receiptIdentity = (Reduce-ExactHeadReview -Pr $target.pr -CurrentHead $target.headOid -History $caseBefore).latest.receiptIdentity
+    $beforeBytes = (Get-FileHash -LiteralPath $casePath).Hash
+    $expectedBreaker = if ($case.compare) { $baseBreaker } else { $caseBreaker }
+    $result = Invoke-TestStandingRepairReservation $casePath 100 1048576 $expectedBreaker $caseTarget $origin
+    if ($case.allow) {
+      $afterRows = (Read-ExactHeadReviewHistory -Path $casePath).rows
+      Assert-True ($result.reserved -eq $true -and $afterRows.Count -eq $caseBefore.rows.Count + 1 -and
+        $afterRows[-1].value.kind -ceq 'repair-attempt-consumed') "expected one exact reservation for $($case.name): $($result.reason)"
+    } else {
+      Assert-True ($result.reserved -eq $false -and $result.reason -ceq 'REPAIR_RESERVATION_BREAKER_MOVED' -and
+        (Get-FileHash -LiteralPath $casePath).Hash -ceq $beforeBytes) "late, relevant or ambiguous history must not append: $($case.name)"
+    }
+  }
+  Write-Output 'PASS standing circuit repair persists one exact reservation and refuses replay or moved/incomplete history'
+}
+
+function Test-RepairFailedStepWindow {
+  $step = @{
+    name = 'Exact failed step'; number = 3; status = 'completed'; conclusion = 'failure'
+    started_at = '2026-12-02T14:09:25Z'; completed_at = '2026-12-02T14:09:42Z'
+  }
+  $job = @{
+    id = 900301; name = 'Exact failed job'; started_at = '2026-12-02T14:09:18Z'
+    completed_at = '2026-12-02T14:10:00Z'; steps = @($step)
+  }
+  $cases = @(
+    @{name = 'exact step within native job time'; accept = $true},
+    @{name = 'failed step absent'; edit = {param($j) $j.steps[0].conclusion = 'success'}},
+    @{name = 'array coercion refused'; edit = {param($j) $j.steps[0].conclusion = @('failure')}},
+    @{name = 'two failed steps'; edit = {param($j) $j.steps += (Copy-TestValue $j.steps[0]); $j.steps[1].number = 4}},
+    @{name = 'duplicate native step number'; edit = {param($j) $j.steps += (Copy-TestValue $j.steps[0]); $j.steps[1].conclusion = 'success'}},
+    @{name = 'native step not completed'; edit = {param($j) $j.steps[0].status = 'in_progress'}},
+    @{name = 'failed step start missing'; edit = {param($j) $j.steps[0].started_at = $null}},
+    @{name = 'reversed window'; edit = {param($j) $j.steps[0].completed_at = '2026-12-02T14:09:24Z'}},
+    @{name = 'window begins outside job'; edit = {param($j) $j.steps[0].started_at = '2026-12-02T14:09:17Z'}},
+    @{name = 'window ends outside job'; edit = {param($j) $j.steps[0].completed_at = '2026-12-02T14:10:01Z'}}
+  )
+  foreach ($case in $cases) {
+    $candidate = Copy-TestValue $job
+    if ($case.edit) { & $case.edit $candidate }
+    $window = Get-RepairFailedStepWindow $candidate
+    if ($case.accept) {
+      Assert-True ($window.jobId -eq $job.id -and $window.jobName -ceq $job.name -and $window.stepNumber -eq $step.number -and
+        $window.stepName -ceq $step.name -and $window.startedAt -ceq $step.started_at -and $window.completedAt -ceq $step.completed_at) 'exact job/step window projected without widening timestamps'
+    } else {
+      Assert-True ($null -eq $window) "ambiguous step must not supply a classifier window: $($case.name)"
+    }
+  }
+  Write-Output 'PASS native failed-step window requires unique completed exact evidence'
+}
+
+function Test-RepairQueueWorkflowHistory {
+  $head = 'c' * 40
+  $group = 'e' * 40
+  $base = 'b' * 40
+  $number = 900200
+  $id = 'PR_SYNTHETIC_REPAIR'
+  $createdAt = '2026-12-02T14:00:00Z'
+  $through = [datetimeoffset]'2026-12-02T14:40:00Z'
+  $endpoint = 'repos/chase-sets/chase-sets/actions/workflows/platform-pr.yml/runs?event=merge_group&created=2026-12-02T14%3A00%3A00Z..2026-12-02T14%3A40%3A00Z&per_page=100&page=1'
+  $add = @{ __typename = 'AddedToMergeQueueEvent'; id = 'ADD_1'; createdAt = '2026-12-02T14:08:50Z' }
+  $remove = @{ __typename = 'RemovedFromMergeQueueEvent'; id = 'REMOVE_1'; createdAt = '2026-12-02T14:36:40Z';
+    reason = 'merged'; beforeCommit = @{ oid = $group } }
+  $events = @($add, $remove)
+  $run = @{ id = 900101; run_attempt = 1; check_suite_id = 900201; event = 'merge_group'; path = '.github/workflows/platform-pr.yml';
+    head_sha = $group; created_at = '2026-12-02T14:09:09Z'; updated_at = '2026-12-02T14:36:23Z'; status = 'completed'; conclusion = 'success' }
+  $attemptEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1'
+  $latestEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101'
+  $commitEndpoint = "repos/chase-sets/chase-sets/git/commits/$group"
+  $jobsEndpoint = 'repos/chase-sets/chase-sets/actions/runs/900101/attempts/1/jobs?per_page=100&page=1'
+  $failedJob = @{ id = 900301; run_id = 900101; run_attempt = 1; head_sha = $group; status = 'completed'; conclusion = 'failure' }
+  $requiredJob = ($failedJob + @{}); $requiredJob.id = 900302
+  $jobWithWindow = $failedJob + @{
+    name = 'Synthetic Lint'; started_at = '2026-12-02T14:09:18Z'; completed_at = '2026-12-02T14:10:00Z'
+    steps = @(@{name='Synthetic failed step';number=3;status='completed';conclusion='failure';
+        started_at='2026-12-02T14:09:25Z';completed_at='2026-12-02T14:09:42Z'})
+  }
+  $firstHundred = @($failedJob) + @(1..99 | ForEach-Object {
+    $job = $failedJob + @{}
+    $job.id = 901000 + $_
+    $job.conclusion = 'success'
+    $job
+  })
+  $cases = @(
+    @{ name = 'stable exact pair'; nodes = $events; expected = 1; reads = 2 },
+    @{ name = 'stable failed attempt retains every failure'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = @($failedJob, $requiredJob); expectedFailedJobs = @(900301, 900302) },
+    @{ name = 'attempt retains native job/step window'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = @($jobWithWindow); expectedFailedJobs = @(900301); windowExpected = $true },
+    @{ name = 'one unavailable step window bars all classifier inputs'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = @($jobWithWindow, $requiredJob); expectedFailedJobs = @(900301, 900302) },
+    @{ name = 'complete failed jobs across two pages'; nodes = $events; conclusion = 'failure'; expected = 1; reads = 2;
+       jobs = $firstHundred; nextPageJobs = @($requiredJob); totalJobs = 101; expectedFailedJobs = @(900301, 900302) },
+    @{ name = 'missing job page after a full page'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = $firstHundred; totalJobs = 101 },
+    @{ name = 'missing failed attempt jobs'; nodes = $events; conclusion = 'failure'; reads = 1 },
+    @{ name = 'incomplete failed attempt jobs'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @($failedJob); totalJobs = 2 },
+    @{ name = 'duplicate failed attempt job'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @($failedJob, $failedJob) },
+    @{ name = 'job from rerun'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @(($failedJob + @{}) | ForEach-Object { $_.run_attempt = 2; $_ }) },
+    @{ name = 'job from different merge group'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @(($failedJob + @{}) | ForEach-Object { $_.head_sha = ('f' * 40); $_ }) },
+    @{ name = 'no exact failed job'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @(($failedJob + @{}) | ForEach-Object { $_.conclusion = 'success'; $_ }) },
+    @{ name = 'another job has indeterminate failure class'; nodes = $events; conclusion = 'failure'; reads = 1;
+       jobs = @($failedJob, (($requiredJob + @{}) | ForEach-Object { $_.conclusion = 'timed_out'; $_ })) },
+    @{ name = 'stable empty history'; nodes = @(); expected = 0; reads = 2 },
+    @{ name = 'head changed after workflow read'; nodes = $events; afterHead = ('d' * 40); reads = 2 },
+    @{ name = 'timeline changed at same count'; nodes = $events; afterNodes = @($add, ($remove + @{} | ForEach-Object {
+          $_.beforeCommit = @{ oid = 'f' * 40 }; $_ })); reads = 2 },
+    @{ name = 'late removal'; nodes = @($add, ($remove + @{} | ForEach-Object { $_.createdAt = '2026-12-02T14:41:00Z'; $_ })); reads = 1 },
+    @{ name = 'event before PR creation'; nodes = @(($add + @{} | ForEach-Object { $_.createdAt = '2026-12-02T13:59:00Z'; $_ }), $remove); reads = 1 },
+    @{ name = 'workflow history unavailable'; nodes = $events; missingWorkflow = $true; reads = 1 },
+    @{ name = 'attempt unavailable'; nodes = $events; missingAttempt = $true; reads = 1 },
+    @{ name = 'group commit unavailable'; nodes = $events; missingCommit = $true; reads = 1 },
+    @{ name = 'different group commit'; nodes = $events; otherCommit = $true; reads = 1 },
+    @{ name = 'non-squash group topology'; nodes = $events; otherParents = @(@{sha = $base}, @{sha = $head}); reads = 1 },
+    @{ name = 'self parent is invalid'; nodes = $events; otherParents = @(@{sha = $group}); reads = 1 },
+    @{ name = 'attempt from different repository'; nodes = $events; field = 'repository'; value = @{ full_name = 'other/repo' }; reads = 1 },
+    @{ name = 'attempt number differs'; nodes = $events; field = 'run_attempt'; value = 2; reads = 1 },
+    @{ name = 'attempt group differs'; nodes = $events; field = 'head_sha'; value = ('f' * 40); reads = 1 },
+    @{ name = 'attempt check suite differs'; nodes = $events; field = 'check_suite_id'; value = 900202; reads = 1 },
+    @{ name = 'attempt disagrees on conclusion'; nodes = $events; field = 'conclusion'; value = 'failure'; reads = 1 },
+    @{ name = 'latest run unavailable'; nodes = $events; missingLatest = $true; reads = 2 },
+    @{ name = 'rerun started after the listing'; nodes = $events; conclusion = 'failure';
+       jobs = @($failedJob); latestOverrides = @{ run_attempt = 2; status = 'in_progress'; conclusion = $null }; reads = 2 },
+    @{ name = 'latest run from different repository'; nodes = $events;
+       latestOverrides = @{ repository = @{ full_name = 'other/repo' } }; reads = 2 },
+    @{ name = 'latest run changed otherwise at same attempt'; nodes = $events;
+       latestOverrides = @{ updated_at = '2026-12-02T14:36:30Z' }; reads = 2 }
+  )
+  foreach ($case in $cases) {
+    $observed = @{ reads = 0 }
+    $first = New-SyntheticConnection $case.nodes
+    $second = if ($case.ContainsKey('afterNodes')) { New-SyntheticConnection $case.afterNodes } else { $first }
+    $script:collectionGraphResponder = {
+      param($Query, $Variables)
+      if ($Variables.pr -ne $number) { throw 'unexpected repair history target' }
+      $observed.reads++
+      $pull = @{
+        id = $id; number = $number; createdAt = $createdAt
+        headRefOid = if ($observed.reads -eq 2 -and $case.afterHead) { $case.afterHead } else { $head }
+        timelineItems = if ($observed.reads -eq 2) { $second } else { $first }
+      }
+      [ordered]@{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = $pull } } } }
+    }.GetNewClosure()
+    $script:collectionRestResponses = @{}
+    $listedRun = @{} + $run
+    if ($case.conclusion) { $listedRun.conclusion = $case.conclusion }
+    if (-not $case.missingWorkflow) {
+      $script:collectionRestResponses[$endpoint] = @{ total_count = 1; workflow_runs = @($listedRun) } | ConvertTo-Json -Compress
+    }
+    if (-not $case.missingAttempt -and $case.nodes.Count -gt 0) {
+      $detail = $listedRun + @{ repository = @{ full_name = 'chase-sets/chase-sets' } }
+      if ($case.field) { $detail[$case.field] = $case.value }
+      $script:collectionRestResponses[$attemptEndpoint] = $detail | ConvertTo-Json -Compress
+    }
+    if (-not $case.missingCommit -and $case.nodes.Count -gt 0) {
+      $commit = @{ sha = $group; parents = @(@{sha = $base}) }
+      if ($case.otherCommit) { $commit.sha = 'f' * 40 }
+      if ($case.ContainsKey('otherParents')) { $commit.parents = $case.otherParents }
+      $script:collectionRestResponses[$commitEndpoint] = $commit | ConvertTo-Json -Depth 5 -Compress
+    }
+    if (-not $case.missingLatest -and $case.nodes.Count -gt 0) {
+      $latest = $listedRun + @{ repository = @{ full_name = 'chase-sets/chase-sets' } }
+      if ($case.latestOverrides) {
+        foreach ($key in $case.latestOverrides.Keys) { $latest[$key] = $case.latestOverrides[$key] }
+      }
+      $script:collectionRestResponses[$latestEndpoint] = $latest | ConvertTo-Json -Compress
+    }
+    if ($case.ContainsKey('jobs')) {
+      $totalJobs = if ($case.ContainsKey('totalJobs')) { $case.totalJobs } else { $case.jobs.Count }
+      $script:collectionRestResponses[$jobsEndpoint] = @{ total_count = $totalJobs; jobs = $case.jobs } | ConvertTo-Json -Compress -Depth 6
+      if ($case.ContainsKey('nextPageJobs')) {
+        $script:collectionRestResponses[($jobsEndpoint -replace 'page=1$', 'page=2')] = @{ total_count = $totalJobs; jobs = $case.nextPageJobs } | ConvertTo-Json -Compress -Depth 6
+      }
+    }
+    $result = Get-RepairQueueWorkflowHistory $number $id $head $through
+    Assert-True ($observed.reads -eq $case.reads) "repair history graph reads: $($case.name)"
+    if ($case.ContainsKey('expected')) {
+      Assert-True ($result.complete -eq $true -and $result.groups.Count -eq $case.expected) "repair history: $($case.name)"
+      if ($case.expected -eq 1) {
+        Assert-True ($result.groups[0].run.groupOid -ceq $group -and $result.groups[0].run.id -eq $run.id -and
+          $result.groups[0].run.conclusion -ceq $listedRun.conclusion -and
+          $result.groups[0].baseOid -ceq $base) 'repair history retains exact group, native base, run and conclusion'
+        if ($case.ContainsKey('expectedFailedJobs')) {
+          $preserved = ($result.groups[0].failedJobIds -join ',') -ceq ($case.expectedFailedJobs -join ',')
+          Assert-True $preserved 'repair history retains all exact failed jobs instead of selecting a signature early'
+          $windows = $result.groups[0].failedStepWindows
+          if ($case.windowExpected) {
+            Assert-True ($windows -is [Array] -and $windows.Count -eq 1 -and $windows[0].jobId -eq 900301 -and
+              $windows[0].stepName -ceq 'Synthetic failed step') 'repair history binds the native failed-step window under the same attempt'
+          } else {
+            Assert-True ($null -eq $windows) 'missing window for a failed job does not supply a partial classifier roster'
+          }
+        }
+      }
+    } else {
+      Assert-True ($result.complete -eq $false -and $result.groups.Count -eq 0) "repair history failed open: $($case.name)"
+    }
+  }
+  Write-Output 'PASS repair history confirms exact workflow attempts and rejects changed timeline or attempt evidence'
+}
+
+function New-StandingPeerRenameCompare($Peer, [string]$Source) {
+  @{
+    base_commit = @{ sha = $Peer.baseOid }; merge_base_commit = @{ sha = '2' * 40 }
+    status = 'diverged'; ahead_by = 1; behind_by = 1; total_commits = 1; commits = @(@{ sha = $Peer.headOid })
+    files = @(@{ sha = '3' * 40; filename = $Peer.files[0]; status = 'renamed'; previous_filename = $Source
+                 additions = 1; deletions = 1; changes = 2; blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture' })
+  }
+}
+
+function Test-StandingRepairLocalGit {
+  $root = Join-Path $testRoot 'standing-git-object-proof'
+  [void][IO.Directory]::CreateDirectory($root)
+  function Invoke-StandingScratchGit([string[]]$GitArgs) {
+    $out = & git -C $root @GitArgs
+    Assert-True ($LASTEXITCODE -eq 0) "standing scratch Git: $($GitArgs[0])"
+    $out
+  }
+  $null = Invoke-StandingScratchGit @('init','-q')
+  $old = "before $([char]0x00e9).txt"
+  $new = "after $([char]0x00e9).txt"
+  [IO.File]::WriteAllText((Join-Path $root $old), 'rename fixture')
+  $null = Invoke-StandingScratchGit @('add','--',$old)
+  $identity = @('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false')
+  $null = Invoke-StandingScratchGit ($identity + @('commit','-qm','base'))
+  $base = Invoke-StandingScratchGit @('rev-parse','HEAD')
+  $null = Invoke-StandingScratchGit @('mv','--',$old,$new)
+  $null = Invoke-StandingScratchGit ($identity + @('commit','-qm','rename'))
+  $tip = Invoke-StandingScratchGit @('rev-parse','HEAD')
+  $null = Invoke-StandingScratchGit @('config','--local','diff.external','missing-fixture-diff-must-not-run')
+  $null = Invoke-StandingScratchGit @('replace',$tip,$base)
+  $proof = Get-StandingRepairLocalPaths $root $base $tip $base
+  Assert-True ($proof.base -ceq $base -and $proof.head -ceq $tip -and $proof.paths.Count -eq 2 -and
+    $old -cin $proof.paths -and $new -cin $proof.paths) 'local exact Git proof keeps both UTF-8 rename paths and ignores replace refs and external diff'
+  Assert-True ($null -eq (Get-StandingRepairLocalPaths $root $base ('f' * 40) $base) -and
+    $null -eq (Get-StandingRepairLocalPaths $root $base $tip $tip) -and
+    $null -eq (Get-StandingRepairLocalPaths (Join-Path $root 'absent') $base $tip $base)) 'local Git proof refuses missing objects, wrong native merge base and absent object root'
+  Write-Output 'PASS standing local Git object proof, UTF-8 rename pair and fail-closed object/base controls'
+}
+
+function Test-StandingRepairNativeCollector($Observation, $Circuit, [hashtable]$ClosingReads) {
+  $Pr = $Circuit.repairPr
+  $data = $Observation.standingRepair
+  $compareEndpoint = "repos/$Repository/compare/$($Observation.pr.baseHead)...$($Circuit.repairHead)"
+  $fixturePeer = $data.open.pullRequests[1]
+  $peerEndpoint = "repos/$Repository/compare/$($fixturePeer.baseOid)...$($fixturePeer.headOid)"
+  $runEndpoint = "repos/$Repository/actions/runs/$($Circuit.originRun)/attempts/$($Circuit.originAttempt)"
+  $jobEndpoint = "repos/$Repository/actions/jobs/$($Circuit.originJob)"
+  $repo = [ordered]@{
+    autoMergeAllowed = $false; mergeCommitAllowed = $true; rebaseMergeAllowed = $true
+    squashMergeAllowed = $true; viewerPermission = 'ADMIN'
+    defaultBranchRef = $data.defaultBranch; pullRequest = $data.pull; incident = $data.incident
+    mergeQueue = @{ configuration = $data.configuration.value.mergeQueue }
+  }
+  $cases = @(
+    @{ name = 'exact'; graphReads = 2; historyReads = 1; accepted = $true },
+    @{ name = 'audit omits prior history only'; graphReads = 2; historyReads = 0; audit = $true; accepted = $true },
+    @{ name = 'peer rename exact compare'; peerRename = $true; graphReads = 2; historyReads = 1; accepted = $true },
+    @{ name = 'peer rename compare transport failure'; peerRename = $true; peerFailure = $true; graphReads = 1; historyReads = 0; stopRoster = $true },
+    @{ name = 'peer untyped change metadata'; missingChangeType = $true; graphReads = 1; historyReads = 0; stopRoster = $true },
+    @{ name = 'candidate compare transport failure'; omit = $compareEndpoint; graphReads = 1; historyReads = 0 },
+    @{ name = 'attempt transport failure'; omit = $runEndpoint; graphReads = 1; historyReads = 0 },
+    @{ name = 'job transport failure'; omit = $jobEndpoint; graphReads = 1; historyReads = 0 },
+    @{ name = 'paired head changed'; changed = 'head'; graphReads = 2; historyReads = 1 },
+    @{ name = 'open incident changed'; changed = 'incident'; graphReads = 2; historyReads = 1 },
+    @{ name = 'different attempt'; wrongAttempt = $true; graphReads = 2; historyReads = 1; originMismatch = $true },
+    @{ name = 'closingBooleanArray'; closingEdit = 'boolean'; graphReads = 2; historyReads = 1 },
+    @{ name = 'closingBaseOidArray'; closingEdit = 'base'; graphReads = 2; historyReads = 1 },
+    @{ name = 'closingRosterBaseOidArray'; closingEdit = 'roster'; graphReads = 1; historyReads = 0 }
+  )
+  function Invoke-GhGraphQl([string]$Query, [hashtable]$Variables) {
+    if ($Query -cmatch 'pullRequests\(first:100') {
+      $calls.roster++
+      $nodes = @($data.open.pullRequests | ForEach-Object {
+        @{ id = $_.id; number = $_.number; state = 'OPEN'; isDraft = $_.isDraft; headRefOid = $_.headOid
+          baseRefName = 'main'; baseRefOid = $_.baseOid ?? $data.pull.baseRefOid; autoMergeRequest = $null }
+      })
+      if ($calls.roster -eq 2 -and $case.closingEdit -ceq 'roster') {
+        $nodes[0].baseRefOid = @($nodes[0].baseRefOid)
+      }
+      $connection = @{ totalCount = $nodes.Count; pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = $nodes }
+      $payload = @{ data = @{ repository = @{ pullRequests = $connection } } } | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+      return @{ complete = $true; payload = $payload }
+    }
+    if ($Query -cmatch 'files\(first:100') {
+      $calls.files++
+      $row = $data.open.pullRequests | Where-Object number -eq $Variables.pr
+      Assert-True ($null -ne $row) 'standing roster reads files only for listed fixture revisions'
+      $files = @($row.files | ForEach-Object { @{path = $_} })
+      $isPeer = $Variables.pr -ne $Pr
+      Assert-True (($Query -cmatch 'nodes\{path changeType\}') -eq $isPeer) 'standing roster asks all peers for revision-bound change metadata'
+      if ($isPeer -and -not $case.missingChangeType) {
+        foreach ($file in $files) { $file.changeType = if ($case.peerRename) { 'RENAMED' } else { 'MODIFIED' } }
+      }
+      $pull = @{ id = $row.id; number = $row.number; state = 'OPEN'; headRefOid = $row.headOid
+        baseRefName = 'main'; baseRefOid = $row.baseOid ?? $data.pull.baseRefOid
+        files = @{ totalCount = $files.Count; pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = $files } }
+      return @{ complete = $true; payload = @{ data = @{ repository = @{ pullRequest = $pull } } } }
+    }
+    $calls.graph++
+    Assert-True ($Query -cmatch 'pullRequest\(number:\$pr\)\{[^}]*headRefOid baseRefName baseRefOid' -and
+      $Query -cmatch 'incident:issue\(number:\$incident\)\{id number state body\}' -and
+      $Query -cnotmatch '\brepair:issue\b|overlapPull|observePeer' -and
+      $Variables.owner -ceq 'chase-sets' -and $Variables.name -ceq 'chase-sets' -and
+      $Variables.pr -eq $Circuit.repairPr -and $Variables.incident -eq $Circuit.incident) 'native collector queries exact PR and incident, not a closing ticket'
+    $snapshot = Copy-TestValue $repo
+    if ($calls.graph -eq 2 -and $case.changed -eq 'head') { $snapshot.pullRequest.headRefOid = $headB }
+    if ($calls.graph -eq 2 -and $case.changed -eq 'incident') { $snapshot.incident.state = 'CLOSED' }
+    if ($calls.graph -eq 2 -and $case.closingEdit -ceq 'boolean') { $snapshot.autoMergeAllowed = @($snapshot.autoMergeAllowed) }
+    if ($calls.graph -eq 2 -and $case.closingEdit -ceq 'base') { $snapshot.pullRequest.baseRefOid = @($snapshot.pullRequest.baseRefOid) }
+    $payload = @{ data = @{ repository = $snapshot } } | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+    @{ complete = $true; payload = $payload }
+  }
+  function Invoke-ExternalProcess([string]$Command, [string[]]$Arguments) {
+    Assert-True ($Command -ceq $GhCommand -and $Arguments.Count -eq 2 -and $Arguments[0] -ceq 'api') 'collector uses read-only exact REST endpoints only'
+    $endpoint = $Arguments[1]
+    $calls.rest.Add($endpoint)
+    if ($endpoint -ceq $case.omit -or ($endpoint -ceq $peerEndpoint -and $case.peerFailure)) { return @{ exitCode = 2; stdout = '' } }
+    $value = switch -CaseSensitive ($endpoint) {
+      $compareEndpoint { $data.compare }
+      $peerEndpoint { New-StandingPeerRenameCompare $fixturePeer 'docs/runbooks/maintenance.md' }
+      $runEndpoint { $data.origin.run }
+      $jobEndpoint {
+        $job = Copy-TestValue $data.origin.job
+        if ($case.wrongAttempt) { $job.run_attempt = 2 }
+        $job
+      }
+      default { throw "unexpected native collector endpoint: $endpoint" }
+    }
+    @{ exitCode = 0; stdout = ($value | ConvertTo-Json -Depth 8 -Compress) }
+  }
+  function Get-FrontierQueue { $data.queue }
+  function Get-FrontierConfiguration($RepoFields, $Open) { $data.configuration }
+  function Get-RepairQueueWorkflowHistory($Number, $NodeId, $Head, $Through) {
+    $calls.history++
+    Assert-True ($Number -eq $Circuit.repairPr -and $NodeId -ceq $Circuit.repairPrNodeId -and
+      $Head -ceq $Circuit.repairHead -and $Through -is [datetimeoffset]) 'collection binds prior-history lookup to exact repair identity'
+    $data.history
+  }
+  foreach ($case in $cases) {
+    $calls = @{ graph = 0; roster = 0; files = 0; rest = [Collections.Generic.List[string]]::new(); history = 0 }
+    $result = Get-StandingRepairProviderObservation $Circuit $Circuit.repairHead ([bool]$case.audit)
+    if ($case.closingEdit) { $ClosingReads[$case.name] = $result }
+    $expectedEndpoints = @($compareEndpoint)
+    if ($case.omit -cne $compareEndpoint) { $expectedEndpoints += @($runEndpoint, $jobEndpoint) }
+    if ($case.peerRename) { $expectedEndpoints += $peerEndpoint }
+    $expectedRoster = if ($case.omit) { 0 } elseif ($case.stopRoster) { 1 } else { 2 }
+    $expectedFiles = if ($case.omit) { 0 } else { $data.open.pullRequests.Count }
+    Assert-True ($calls.graph -eq $case.graphReads -and $calls.history -eq $case.historyReads -and
+      $calls.roster -eq $expectedRoster -and $calls.files -eq $expectedFiles -and
+      ($calls.rest -join '|') -ceq ($expectedEndpoints -join '|')) "standing native collection inputs: $($case.name)"
+    if ($case.accepted -or $case.originMismatch) {
+      $bound = Test-StandingRepairOrigin $Circuit $result.origin $Observation.breaker.openRows[0]
+      $peerEvidence = Get-StandingRepairPeerEvidence $result.open $Pr
+      Assert-True ($result.complete -eq $true -and $bound -eq [bool]$case.accepted -and
+        (Test-StandingRepairReference $Circuit $result.incident $result.pull @()) -and
+        ($null -eq $result.history) -eq [bool]$case.audit -and
+        $null -ne $peerEvidence -and $peerEvidence.rows.Count -eq [int][bool]$case.peerRename -and
+        $null -ne (Get-StandingRepairCompareEvidence $result.compare $Observation.pr.baseHead $Circuit.repairHead)) "standing native collection bound evidence: $($case.name)"
+      if ($case.peerRename) {
+        Assert-True ('docs/runbooks/maintenance.md' -cin $peerEvidence.rows[0].compare.paths -and
+          'scripts/unrelated.mjs' -cin $peerEvidence.rows[0].compare.paths) 'exact peer compare binds both names'
+      }
+    } else {
+      Assert-True ($null -eq $result) "standing native collector failed open: $($case.name)"
+    }
+  }
+  Write-Output "PASS standing repair native origin collection and stability controls: $($cases.Count)"
+}
+
+
+function Test-StandingRepairApply {
+  Test-StandingRepairLocalGit
+  $runtime = Join-Path $testRoot 'standing-fixture-runtime'
+  [void][IO.Directory]::CreateDirectory($runtime)
+  foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $runtime
+  }
+  $path = Join-Path $runtime 'dispatch-log.jsonl'
+  $openAt = [datetimeoffset]::UtcNow.AddHours(-1)
+  $opening = New-BreakerEvent 'breaker-open' 900111 900112 $openAt
+  $oldAt = $openAt.AddDays(-10).ToString('o')
+  $olderUnrelated = @(
+    (New-BreakerEvent 'breaker-clear' 900132 900133 $openAt.AddDays(-30))
+    [ordered]@{ ts = $oldAt; kind = 'breaker-clear'; pr = 900134 }
+    [ordered]@{ ts = $oldAt; kind = 'breaker-clear'; issue = 900135 }
+    [ordered]@{ ts = $oldAt; kind = 'breaker-clear' }
+  )
+  Copy-Item -LiteralPath (New-History ($olderUnrelated + @($opening, (New-Pass $headA)))) -Destination $path
+  $before = (Get-FileHash -LiteralPath $path).Hash
+  $observation = New-ScopeBreakerObservation $null
+  $observation.breaker = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $path)
+  Assert-True ($observation.breaker.unpairedClears -eq 4 -and $observation.breaker.openRows.Count -eq 1) 'legacy clear fixture must reproduce unmatched unrelated clears and one active breaker'
+  $observation.pr.baseHead = $repairBase
+  $observation.pr.closingIssues = @()
+  $observation.pr.checks = @((New-SyntheticRequiredCheckProjection 7000 '2026-12-02T15:00:00Z'))
+  $body = "Synthetic fix`nRefs [Incident [synthetic]](https://github.com/chase-sets/chase-sets/issues/900113)."
+  $originHead = 'e' * 40
+  $originRun = [ordered]@{
+    id = 900116; run_attempt = 1; head_sha = $originHead; path = '.github/workflows/platform-production.yml'
+    event = 'workflow_dispatch'; status = 'completed'; conclusion = 'failure'; repository = @{ full_name = 'chase-sets/chase-sets' }
+  }
+  $originJob = [ordered]@{
+    id = 900117; run_id = $originRun.id; run_attempt = 1; head_sha = $originHead
+    name = 'Deploy Production'; status = 'completed'; conclusion = 'failure'
+    completed_at = ([datetimeoffset]::Parse($opening.ts)).AddMinutes(-1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  }
+  $entry = [ordered]@{
+    id = 'MQE_SYNTHETIC_STANDING'; position = 1; state = 'AWAITING_CHECKS'; solo = $false; jump = $false
+    baseCommit = @{ oid = $repairBase }; headCommit = @{ oid = $repairHead }
+    pullRequest = @{ id = $observation.pr.id; number = 6254; headRefOid = $headA }
+  }
+  $observation.standingRepair = [ordered]@{
+    complete = $true
+    pull = [ordered]@{ id = $observation.pr.id; number = 6254; state = 'OPEN'; isDraft = $false; headRefOid = $headA; baseRefName = 'main'; baseRefOid = $headB; isCrossRepository = $false; mergeable = 'MERGEABLE'; mergeQueueEntry = $null; body = $body }
+    defaultBranch = @{ name = 'main'; target = @{ oid = $repairBase } }
+    compare = @{
+      base_commit = @{ sha = $repairBase }; merge_base_commit = @{ sha = $repairBase }
+      status = 'ahead'; ahead_by = 1; behind_by = 0; total_commits = 1; commits = @(@{ sha = $headA })
+      files = @(@{ sha = 'd' * 40; filename = 'docs/runbooks/maintenance.md'; status = 'modified'
+                   additions = 1; deletions = 1; changes = 2; blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture' })
+    }
+    incident = @{ id = 'I_SYNTHETIC_STANDING_INCIDENT'; number = 900113; state = 'OPEN'; body = 'Origin: https://github.com/chase-sets/chase-sets/actions/runs/900116' }
+    origin = @{ run = $originRun; job = $originJob }
+    open = @{ complete = $true; pullRequests = @(
+        @{ number = 6254; id = $observation.pr.id; headOid = $headA; baseRefName = 'main'; baseOid = $headB; isDraft = $false; autoMerge = $false; files = @('scripts/addons.mjs','scripts/addons.test.mjs') },
+        @{ number = 900115; id = 'PR_SYNTHETIC_STANDING_DRAFT'; headOid = $headB; baseRefName = 'main'; baseOid = '1' * 40
+          isDraft = $true; autoMerge = $false; files = @('scripts/unrelated.mjs'); renamedPaths = @() }
+      ); peerCompares = @() }
+    queue = @{ complete = $true; totalCount = 0; entries = @() }
+    configuration = New-FrontierConfiguration -StandingRepair
+    history = @{ complete = $true; groups = @() }
+  }
+  $record = [ordered]@{
+    schemaVersion = 'standing-circuit-repair-authority/v2'
+    circuits = @([ordered]@{
+        key = $observation.breaker.openRows[0].key; breakerRowSha256 = $observation.breaker.openRows[0].rowSha256
+        incident = 900113; incidentNodeId = 'I_SYNTHETIC_STANDING_INCIDENT'
+        repairPr = 6254; repairPrNodeId = $observation.pr.id; repairHead = $headA
+        originRun = $originRun.id; originAttempt = 1; originJob = $originJob.id; originHead = $originHead
+        configurationSha256 = $observation.standingRepair.configuration.sha256
+      })
+  }
+  $closingReads = @{}
+  Test-StandingRepairNativeCollector $observation $record.circuits[0] $closingReads
+  $originReference = $observation.standingRepair.incident.body
+  foreach ($suffix in @('/attempts/1', '/attempts/2', '/attempts/10', '/artifacts')) {
+    $incident = Copy-TestValue $observation.standingRepair.incident
+    $incident.body = $originReference + $suffix
+    Assert-True ((Test-StandingRepairReference $record.circuits[0] $incident $observation.standingRepair.pull @()) -eq
+      ($suffix -ceq '/attempts/1')) "standing reference must match the exact failed attempt: $suffix"
+  }
+  Write-Output 'PASS standing incident reference accepts the exact origin attempt, not another attempt or artifacts'
+  $audit = Copy-TestValue $observation
+  $audit.pr.mergeQueueEntryId = $entry.id
+  $audit.standingRepair.pull.mergeQueueEntry = @{ id = $entry.id }
+  $audit.standingRepair.queue = @{ complete = $true; totalCount = 1; entries = @((ConvertTo-QueueEntryObservation $entry)) }
+  $positive = @{
+    observations = @($observation, (Copy-TestValue $observation), $audit)
+    standingAuthorityJson = $record | ConvertTo-Json -Depth 8 -Compress
+    standingReservation = @{ reserved = $true }
+    standingQueueSource = @{ pr = $entry.pullRequest.number; prNodeId = $entry.pullRequest.id
+      sourceOid = $headA; queueEntryId = $entry.id; baseOid = $repairBase
+      groupOid = $repairHead; enqueuedAt = ([datetimeoffset]::UtcNow.AddMinutes(-1)).ToString('o') }
+    mutation = @{ enqueue = @{ complete = $true; entry = $entry }; dequeue = @{ complete = $true; entryId = $entry.id } }
+  }
+  $collision = Copy-TestValue $positive
+  $collision.observations[0].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs','scripts/addons.test.mjs')
+  $exactCompareCollision = Copy-TestValue $positive
+  $exactCompareCollision.observations[0].standingRepair.open.pullRequests[1].files = @('docs/runbooks/maintenance.md')
+  $disjointRename = Copy-TestValue $positive
+  foreach ($snapshot in $disjointRename.observations) {
+    $peer = $snapshot.standingRepair.open.pullRequests[1]
+    $peer.renamedPaths = @($peer.files[0])
+    $snapshot.standingRepair.open.peerCompares = @(@{ number = $peer.number
+      compare = New-StandingPeerRenameCompare $peer 'scripts/unrelated-old.mjs' })
+  }
+  $renameAway = Copy-TestValue $disjointRename
+  $renameAway.observations[0].standingRepair.open.peerCompares[0].compare.files[0].previous_filename = 'docs/runbooks/maintenance.md'
+  $missingRenameSource = Copy-TestValue $disjointRename
+  $missingRenameSource.observations[0].standingRepair.open.peerCompares[0].compare.files[0].Remove('previous_filename') | Out-Null
+  $incompletePeerCompare = Copy-TestValue $disjointRename
+  $incompletePeerCompare.observations[0].standingRepair.open.pullRequests[1].files += 'scripts/missing-from-compare.mjs'
+  $movedPeerCompareBase = Copy-TestValue $disjointRename
+  $movedPeerCompareBase.observations[0].standingRepair.open.peerCompares[0].compare.base_commit.sha = 'f' * 40
+  $changedRenameSource = Copy-TestValue $disjointRename
+  $changedRenameSource.observations[1].standingRepair.open.peerCompares[0].compare.files[0].previous_filename = 'scripts/another-unrelated.mjs'
+  $cappedPeer = Copy-TestValue $positive
+  foreach ($snapshot in $cappedPeer.observations) {
+    $peer = $snapshot.standingRepair.open.pullRequests[1]
+    $peer.files = @(1..301 | ForEach-Object { 'scripts/peer-{0:000}.mjs' -f $_ })
+    $peer.renamedPaths = @($peer.files[0], $peer.files[-1])
+    $compare = New-StandingPeerRenameCompare $peer 'scripts/first-rename-source.mjs'
+    $first = $compare.files[0]
+    $compare.files = @($first) + @(1..299 | ForEach-Object {
+      $file = Copy-TestValue $first
+      $file.Remove('previous_filename') | Out-Null
+      $file.filename = $peer.files[$_]
+      $file.status = 'modified'
+      $file
+    })
+    $snapshot.standingRepair.open.peerCompares = @(@{ number = $peer.number; compare = $compare
+      local = @{ base = $peer.baseOid; head = $peer.headOid; mergeBase = $compare.merge_base_commit.sha
+        paths = $peer.files + @('scripts/first-rename-source.mjs','scripts/tail-rename-source.mjs') } })
+  }
+  $cappedOverlap = Copy-TestValue $cappedPeer
+  $cappedOverlap.observations[0].standingRepair.open.peerCompares[0].local.paths[-1] = 'docs/runbooks/maintenance.md/peer-file'
+  $cappedMissingLocal = Copy-TestValue $cappedPeer
+  $cappedMissingLocal.observations[0].standingRepair.open.peerCompares[0].Remove('local') | Out-Null
+  $cappedMissingPrior = Copy-TestValue $cappedPeer
+  $cappedMissingPrior.observations[0].standingRepair.open.peerCompares[0].local.paths[-2] = 'scripts/not-the-native-rename-source.mjs'
+  $cappedWrongBase = Copy-TestValue $cappedPeer
+  $cappedWrongBase.observations[0].standingRepair.open.peerCompares[0].local.mergeBase = 'f' * 40
+  $cappedDrift = Copy-TestValue $cappedPeer
+  $cappedDrift.observations[1].standingRepair.open.peerCompares[0].local.paths[-1] = 'scripts/other-tail-source.mjs'
+  $incompleteRoster = Copy-TestValue $positive
+  $incompleteRoster.observations[0].standingRepair.open.complete = $false
+  $changedCompare = Copy-TestValue $positive
+  $changedCompare.observations[1].standingRepair.compare.files[0].sha = 'f' * 40
+  $nativeConflict = Copy-TestValue $positive
+  $nativeConflict.observations[0].standingRepair.pull.mergeable = 'CONFLICTING'
+  $listedBaseMismatch = Copy-TestValue $positive
+  foreach ($snapshot in $listedBaseMismatch.observations) {
+    $snapshot.standingRepair.open.pullRequests[0].baseOid = $repairBase
+  }
+  $listedBaseNameMismatch = Copy-TestValue $positive
+  foreach ($snapshot in $listedBaseNameMismatch.observations) {
+    $snapshot.standingRepair.open.pullRequests[0].baseRefName = 'different'
+  }
+  $prior = Copy-TestValue $positive
+  $prior.observations[0].standingRepair.history.groups = @(@{run = @{ conclusion = 'failure' }})
+  $boundPrior = Copy-TestValue $positive
+  $boundPriorTime = '2026-12-02T14:08:50Z'
+  $boundPrior.observations[0].standingRepair.history.groups = @(@{
+      add = @{ createdAt = $boundPriorTime }; removal = @{ beforeCommitOid = $repairHead }
+      run = @{ conclusion = 'failure'; groupOid = $repairHead }; baseOid = $repairBase
+    })
+  $boundPrior.observations[0].queueSources = @{ complete = $true; bindings = @(@{
+        pr = 6254; prNodeId = $observation.pr.id; sourceOid = $headA; queueEntryId = 'MQE_SYNTHETIC_PRIOR'
+        baseOid = $repairBase; groupOid = $repairHead; enqueuedAt = $boundPriorTime
+      }) }
+  $wrongBinding = Copy-TestValue $positive
+  $badRecord = Copy-TestValue $record
+  $badRecord.circuits[0].breakerRowSha256 = 'f' * 64
+  $wrongBinding.standingAuthorityJson = $badRecord | ConvertTo-Json -Depth 8 -Compress
+  $moved = Copy-TestValue $positive
+  $moved.observations[1].standingRepair.pull.body = 'Refs changed'
+  $wrongRef = Copy-TestValue $positive
+  $wrongRef.observations[0].standingRepair.pull.body = $body -replace '/900113', '/900119'
+  $closingRef = Copy-TestValue $positive
+  $closingRef.observations[0].pr.closingIssues = @(@{ number = 900113; state = 'OPEN'; blockersComplete = $true; blockers = @() })
+  $duplicateRef = Copy-TestValue $positive
+  $duplicateRef.observations[0].standingRepair.pull.body = "$body`n$body"
+  $wrongAttempt = Copy-TestValue $positive
+  $wrongAttempt.observations[0].standingRepair.origin.job.run_attempt = 2
+  $lateOrigin = Copy-TestValue $positive
+  $lateOrigin.observations[0].standingRepair.origin.job.completed_at = ([datetimeoffset]::Parse($opening.ts)).AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  $malformedOrigin = Copy-TestValue $positive
+  $malformedOrigin.observations[0].standingRepair.origin.run.head_sha = @($originHead)
+  $wrongHead = Copy-TestValue $positive
+  $badHeadRecord = Copy-TestValue $record
+  $badHeadRecord.circuits[0].repairHead = $headB
+  $wrongHead.standingAuthorityJson = $badHeadRecord | ConvertTo-Json -Depth 8 -Compress
+  $closedIncident = Copy-TestValue $positive
+  $closedIncident.observations[0].standingRepair.incident.state = 'CLOSED'
+  $queueOccupied = Copy-TestValue $positive
+  $queueOccupied.observations[0].standingRepair.queue = Copy-TestValue $audit.standingRepair.queue
+  $replay = Copy-TestValue $positive
+  $replay.standingReservation.reserved = $false
+  $unknownEntry = Copy-TestValue $positive
+  $unknownEntry.mutation.enqueue.complete = $false
+  $auditCollision = Copy-TestValue $positive
+  $auditCollision.observations[2].standingRepair.open.pullRequests[1].files = @('scripts/addons.mjs')
+  $auditWrongEntry = Copy-TestValue $auditCollision
+  $auditWrongEntry.observations[2].pr.mergeQueueEntryId = 'MQE_OTHER'
+  $groupMoved = Copy-TestValue $positive
+  $groupMoved.standingImmediateQueue = Copy-TestValue $audit.standingRepair.queue
+  $groupMoved.standingImmediateQueue.entries[0].transient.headOid = 'f' * 40
+  $noMaterializedGroup = Copy-TestValue $positive
+  $noMaterializedGroup.observations[2].standingRepair.queue.entries[0].transient.headOid = $null
+  $missingAcknowledgement = Copy-TestValue $positive
+  $missingAcknowledgement.standingQueueSource = $null
+  $wrongAcknowledgement = Copy-TestValue $positive
+  $wrongAcknowledgement.standingQueueSource.groupOid = 'f' * 40
+  $auditReadFailed = Copy-TestValue $positive
+  $auditReadFailed.standingAuditThrows = $true
+  $scenarios = @{ positive = $positive; collision = $collision; exactCompareCollision = $exactCompareCollision
+    disjointRename = $disjointRename; renameAway = $renameAway; missingRenameSource = $missingRenameSource
+    incompletePeerCompare = $incompletePeerCompare; movedPeerCompareBase = $movedPeerCompareBase; changedRenameSource = $changedRenameSource
+    cappedPeer = $cappedPeer; cappedOverlap = $cappedOverlap; cappedMissingLocal = $cappedMissingLocal
+    cappedMissingPrior = $cappedMissingPrior; cappedWrongBase = $cappedWrongBase; cappedDrift = $cappedDrift
+    incompleteRoster = $incompleteRoster; changedCompare = $changedCompare
+    nativeConflict = $nativeConflict; prior = $prior; boundPrior = $boundPrior
+    listedBaseMismatch = $listedBaseMismatch; listedBaseNameMismatch = $listedBaseNameMismatch
+    wrongBinding = $wrongBinding; moved = $moved; closedIncident = $closedIncident; queueOccupied = $queueOccupied
+    wrongRef = $wrongRef; closingRef = $closingRef; duplicateRef = $duplicateRef
+    wrongAttempt = $wrongAttempt; lateOrigin = $lateOrigin; malformedOrigin = $malformedOrigin; wrongHead = $wrongHead
+    replay = $replay; unknownEntry = $unknownEntry; auditCollision = $auditCollision; auditWrongEntry = $auditWrongEntry
+    groupMoved = $groupMoved; noMaterializedGroup = $noMaterializedGroup
+    missingAcknowledgement = $missingAcknowledgement; wrongAcknowledgement = $wrongAcknowledgement; auditReadFailed = $auditReadFailed }
+  $cases = @(
+    @{ name = 'positive'; action = 'Apply'; reason = 'ENQUEUE_CONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'positive'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
+    @{ name = 'positive'; action = 'Apply'; disabled = $true; reason = 'MUTATION_HARD_DISABLED'; mutations = 0 },
+    @{ name = 'collision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'exactCompareCollision'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'renameAway'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree'; collisionPath = 'docs/runbooks/maintenance.md' },
+    @{ name = 'disjointRename'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
+    @{ name = 'missingRenameSource'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'incompletePeerCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'movedPeerCompareBase'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'changedRenameSource'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
+    @{ name = 'cappedPeer'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 },
+    @{ name = 'cappedOverlap'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree'; collisionPath = 'docs/runbooks/maintenance.md/peer-file' },
+    @{ name = 'cappedMissingLocal'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'cappedMissingPrior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'cappedWrongBase'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'cappedDrift'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
+    @{ name = 'incompleteRoster'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'changedCompare'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; decision = 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' },
+    @{ name = 'nativeConflict'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' },
+    @{ name = 'listedBaseMismatch'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'listedBaseNameMismatch'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'conflictFree' },
+    @{ name = 'prior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved' },
+    @{ name = 'boundPrior'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'noPriorAttemptProved'; bound = $true },
+    @{ name = 'wrongBinding'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+    @{ name = 'moved'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+    @{ name = 'wrongRef'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'closingRef'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'duplicateRef'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'wrongAttempt'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'lateOrigin'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'malformedOrigin'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'wrongHead'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'closedIncident'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'incidentAndRepair' },
+    @{ name = 'queueOccupied'; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'queue' },
+    @{ name = 'replay'; action = 'Apply'; reason = 'REPAIR_RESERVATION_ALREADY_CONSUMED'; mutations = 0 },
+    @{ name = 'unknownEntry'; action = 'Apply'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; mutations = 1; audit = 'unknown' },
+    @{ name = 'auditCollision'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'auditWrongEntry'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'groupMoved'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'noMaterializedGroup'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' },
+    @{ name = 'missingAcknowledgement'; action = 'Apply'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'wrongAcknowledgement'; action = 'Apply'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'auditReadFailed'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1 }
+  )
+  foreach ($clearCase in @(
+      @{ name = 'sameCircuitClear'; clear = (New-BreakerEvent 'breaker-clear' 900111 900112 $openAt.AddDays(-1)); denied = $null }
+      @{ name = 'afterNativeOriginClear'; clear = (New-BreakerEvent 'breaker-clear' 900132 900133 $openAt.AddSeconds(-15)); denied = 'breakerClearHistory' }
+    )) {
+    $clearScenario = Copy-TestValue $positive
+    $clearPath = New-History ($olderUnrelated + @($clearCase.clear, $opening, (New-Pass $headA)))
+    $clearScenario.observations[0].breaker = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $clearPath)
+    $scenarios[$clearCase.name] = $clearScenario
+    $cases += @{ name = $clearCase.name; action = 'Report'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = $clearCase.denied }
+    $cases += @{ name = $clearCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = $clearCase.denied }
+  }
+  $pairedOpen = New-BreakerEvent 'breaker-open' 900111 990012 $openAt.AddDays(-5)
+  $pairedClear = New-BreakerEvent 'breaker-clear' 900111 990012 $openAt.AddDays(-4)
+  $laterOpen = New-BreakerEvent 'breaker-open' 950111 950112 $openAt.AddMinutes(1)
+  $laterClear = New-BreakerEvent 'breaker-clear' 950111 950112 $openAt.AddMinutes(2)
+  foreach ($case in @(
+      @{ name = 'relatedIncidentClear'; rows = @($olderUnrelated + @(@{ts=$oldAt;kind='breaker-clear';issue=900113}, $opening)) }
+      @{ name = 'relatedRepairPrClear'; rows = @($olderUnrelated + @(@{ts=$oldAt;kind='breaker-clear';pr=6254}, $opening)) }
+      @{ name = 'invertedHistoricPair'; rows = @($olderUnrelated + @($opening, $pairedClear, $pairedOpen)) }
+      @{ name = 'stableHistoricPair'; rows = @($olderUnrelated + @($pairedOpen, $pairedClear, $opening)); allow = $true }
+      @{ name = 'substitutedClosingClear'; rows = @((New-BreakerEvent 'breaker-clear' 930001 940001 $openAt.AddDays(-30))) + $olderUnrelated[1..3] + @($opening); closing = $true }
+      @{ name = 'removedClosingClear'; rows = @(@(@{ts=$oldAt;kind='fixture-housekeeping'}) + $olderUnrelated[1..3] + @($opening)); closing = $true }
+      @{ name = 'pairedAppendAtClosing'; rows = @($olderUnrelated + @($opening, $laterOpen, $laterClear)); closing = $true }
+    )) {
+    $scenario = Copy-TestValue $positive
+    $casePath = New-History $case.rows
+    $breaker = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path $casePath)
+    if ($case.closing) { $scenario.observations[1].breaker = $breaker }
+    else { foreach ($snapshot in $scenario.observations) { $snapshot.breaker = $breaker } }
+    $scenarios[$case.name] = $scenario
+    $cases += @{
+      name = $case.name; action = if ($case.allow) { 'Report' } else { 'Apply' }; mutations = 0
+      reason = if ($case.allow) { 'REPORT_ONLY_ELIGIBLE' } else { 'PIPELINE_BREAKER_OPEN' }
+      decision = if ($case.closing) { 'STANDING_REPAIR_AUTHORITY_NOT_STABLE' }
+    }
+  }
+  foreach ($configurationCase in @(
+      @{ name = 'queueTimeoutMismatch'; edit = { param($v) $v.mergeQueue.checkResponseTimeout = 3600 } },
+      @{ name = 'rulesetTimeoutMismatch'; edit = { param($v) $v.applicableRulesets[0].rules[0].checkResponseTimeoutMinutes = 60 } },
+      @{ name = 'queueTimeoutMissing'; edit = { param($v) $v.mergeQueue.Remove('checkResponseTimeout') | Out-Null } },
+      @{ name = 'rulesetTimeoutMissing'; edit = { param($v) $v.applicableRulesets[0].rules[0].Remove('checkResponseTimeoutMinutes') | Out-Null } },
+      @{ name = 'queueTimeoutUntyped'; edit = { param($v) $v.mergeQueue.checkResponseTimeout = '7200' } },
+      @{ name = 'otherQueuePolicyDrift'; edit = { param($v) $v.mergeQueue.maximumEntriesToMerge = 3 } }
+    )) {
+    $scenario = Copy-TestValue $positive
+    $configuration = $scenario.observations[0].standingRepair.configuration
+    & $configurationCase.edit $configuration.value
+    $configuration.sha256 = Get-ConfigurationSha256 $configuration.value
+    $policyRecord = Copy-TestValue $record
+    $policyRecord.circuits[0].configurationSha256 = $configuration.sha256
+    $scenario.standingAuthorityJson = $policyRecord | ConvertTo-Json -Depth 8 -Compress
+    $scenarios[$configurationCase.name] = $scenario
+    $cases += @{ name = $configurationCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'configuration' }
+  }
+  foreach ($compareCase in @(
+      @{ name = 'movedCompareBase'; edit = { param($v) $v.base_commit.sha = 'f' * 40 } },
+      @{ name = 'compareStatusArray'; edit = { param($v) $v.status = @($v.status) } },
+      @{ name = 'divergedCompare'; edit = { param($v) $v.status = 'diverged'; $v.behind_by = 1; $v.merge_base_commit.sha = 'f' * 40 } },
+      @{ name = 'wrongCompareHead'; edit = { param($v) $v.commits[-1].sha = 'f' * 40 } },
+      @{ name = 'truncatedCompare'; edit = { param($v) $v.ahead_by = $v.total_commits = 2 } },
+      @{ name = 'missingCompareFiles'; edit = { param($v) $v.files = @() } },
+      @{ name = 'compareRename'; edit = { param($v) $v.files[0].status = 'renamed'; $v.files[0].previous_filename = 'docs/old.md' } },
+      @{ name = 'unknownCompareFileShape'; edit = { param($v) $v.files[0].mode = '100755' } }
+    )) {
+    $scenario = Copy-TestValue $positive
+    & $compareCase.edit $scenario.observations[0].standingRepair.compare
+    $scenarios[$compareCase.name] = $scenario
+    $cases += @{ name = $compareCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' }
+  }
+  $continuous = Copy-TestValue $positive
+  $oldBase = '1' * 40
+  $intermediate = '2' * 40
+  $testPaths = @('scripts/a.test.mjs', 'scripts/b.test.mjs', 'scripts/c.test.mjs')
+  $pin = @{
+    previewBase = $oldBase; currentBase = $repairBase
+    previewCommit = '3' * 40; previewTree = '4' * 40; combinedTree = '5' * 40
+    previewRun = 900120; previewJob = 900121
+    landedCommits = @($intermediate, $repairBase); testPaths = $testPaths
+    repairCommitCount = 1; repairPathCount = 1
+  }
+  $continuousRecord = Copy-TestValue $record
+  $continuousRecord.circuits[0].previewContinuity = $pin
+  $continuous.standingAuthorityJson = $continuousRecord | ConvertTo-Json -Depth 10 -Compress
+  $baseFiles = @($testPaths | ForEach-Object {
+      @{ sha = '6' * 40; filename = $_; status = 'modified'; additions = 1; deletions = 1; changes = 2
+        blob_url = 'fixture'; raw_url = 'fixture'; contents_url = 'fixture' }
+    })
+  $delta = -join @($testPaths | ForEach-Object { ":100644 100644 $('7' * 40) $('6' * 40) M`0$_`0" })
+  foreach ($snapshot in $continuous.observations) {
+    $s = $snapshot.standingRepair
+    $s.pull.baseRefOid = $oldBase
+    $s.open.pullRequests[0].baseOid = $oldBase
+    $s.compare.status = 'diverged'
+    $s.compare.merge_base_commit.sha = $oldBase
+    $s.compare.behind_by = 2
+    $s.continuity = @{
+      compare = @{
+        base_commit = @{ sha = $oldBase }; merge_base_commit = @{ sha = $oldBase }
+        status = 'ahead'; ahead_by = 2; behind_by = 0; total_commits = 2
+        commits = @(@{ sha = $intermediate; parents = @(@{ sha = $oldBase }) },
+                    @{ sha = $repairBase; parents = @(@{ sha = $intermediate }) })
+        files = $baseFiles
+      }
+      run = @{ id = $pin.previewRun; run_attempt = 1; path = '.github/workflows/platform-pr.yml'
+        event = 'pull_request'; status = 'completed'; conclusion = 'success'; head_sha = $headA
+        repository = @{ full_name = 'chase-sets/chase-sets' }
+        pull_requests = @(@{ number = 6254; head = @{ sha = $headA }; base = @{ sha = $oldBase } }) }
+      job = @{ id = $pin.previewJob; run_id = $pin.previewRun; run_attempt = 1; head_sha = $headA
+        name = 'Deploy Preview and Smoke'; status = 'completed'; conclusion = 'success' }
+      commit = @{ sha = $pin.previewCommit; tree = @{ sha = $pin.previewTree }
+        parents = @(@{ sha = $oldBase }, @{ sha = $headA }) }
+      baseDelta = $delta; previewDelta = $delta; repairTree = $pin.previewTree
+      repairPaths = @($s.compare.files[0].filename)
+    }
+  }
+  $scenarios.continuous = $continuous
+  $cases += @(
+    @{ name = 'continuous'; action = 'Apply'; reason = 'ENQUEUE_CONFIRMED'; mutations = 1; audit = 'confirmed' },
+    @{ name = 'continuous'; action = 'Report'; reason = 'REPORT_ONLY_ELIGIBLE'; mutations = 0 }
+  )
+  $continuousAuditDrift = Copy-TestValue $continuous
+  $continuousAuditDrift.observations[2].standingRepair.continuity.run.run_attempt = 2
+  $scenarios.continuousAuditDrift = $continuousAuditDrift
+  $cases += @{ name = 'continuousAuditDrift'; action = 'Apply'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+  $softHyphen = [string][char]0x00ad
+  $driftedDelta = $delta.Replace($testPaths[0], $testPaths[0].Insert(8, $softHyphen))
+  Assert-True ($delta -ceq $driftedDelta -and
+    -not [string]::Equals($delta, $driftedDelta, [StringComparison]::Ordinal)) 'soft-hyphen fixture reproduces the collation mismatch'
+  foreach ($phase in @(
+      @{ name = 'ordinalOpening'; index = 0; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+      @{ name = 'ordinalClosing'; index = 1; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 },
+      @{ name = 'ordinalAudit'; index = 2; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; mutations = 1; audit = 'compromised' }
+    )) {
+    $scenario = Copy-TestValue $continuous
+    $scenario.observations[$phase.index].standingRepair.continuity.previewDelta = $driftedDelta
+    $scenarios[$phase.name] = $scenario
+    $cases += @{ name = $phase.name; action = 'Apply'; reason = $phase.reason; mutations = $phase.mutations; audit = $phase.audit }
+  }
+  foreach ($continuityCase in @(
+      @{ name = 'unboundDivergence'; edit = { param($v) $v.standingAuthorityJson = $positive.standingAuthorityJson } },
+      @{ name = 'rerunMoved'; edit = { param($v) $v.observations[1].standingRepair.continuity.run.run_attempt = 2 } },
+      @{ name = 'previewDidNotPass'; edit = { param($v) $v.observations[0].standingRepair.continuity.job.conclusion = 'skipped' } },
+      @{ name = 'wrongPreviewParents'; edit = { param($v) $v.observations[0].standingRepair.continuity.commit.parents[0].sha = $repairBase } },
+      @{ name = 'untypedPreviewBase'; edit = {
+          param($v)
+          $row = $v.observations[0].standingRepair.continuity.run.pull_requests[0]
+          $row.base = @($row.base)
+        } },
+      @{ name = 'currentBaseMoved'; edit = { param($v) $v.observations[0].standingRepair.defaultBranch.target.oid = 'f' * 40 } },
+      @{ name = 'landedChainInexact'; edit = { param($v) $v.observations[0].standingRepair.continuity.compare.commits[1].parents[0].sha = $oldBase } },
+      @{ name = 'landedFilesIncomplete'; edit = { param($v) $v.observations[0].standingRepair.continuity.compare.files = @($baseFiles[0]) } },
+      @{ name = 'treeDiffInexact'; edit = { param($v) $v.observations[0].standingRepair.continuity.previewDelta = $delta.Replace('100644', '100755') } },
+      @{ name = 'ordinalRepairPath'; edit = {
+          param($v)
+          $file = $v.observations[0].standingRepair.compare.files[0]
+          $file.filename = $file.filename.Insert(5, $softHyphen)
+        } },
+      @{ name = 'ordinalLandedPath'; edit = {
+          param($v)
+          $file = $v.observations[0].standingRepair.continuity.compare.files[0]
+          $file.filename = $file.filename.Insert(8, $softHyphen)
+        } },
+      @{ name = 'ordinalTestPath'; edit = {
+          param($v)
+          $proof = $v.observations[0].standingRepair.continuity
+          $proof.baseDelta = $proof.previewDelta = $driftedDelta
+          $proof.compare.files[0].filename = $proof.compare.files[0].filename.Insert(8, $softHyphen)
+        } },
+      @{ name = 'ordinalPreviewIdentity'; edit = {
+          param($v)
+          $job = $v.observations[0].standingRepair.continuity.job
+          $job.head_sha = $job.head_sha.Insert(5, $softHyphen)
+        } },
+      @{ name = 'repairOverlap'; edit = {
+          param($v)
+          $s = $v.observations[0].standingRepair
+          $s.compare.files[0].filename = $testPaths[0]
+          $s.continuity.repairPaths = @($testPaths[0])
+        } },
+      @{ name = 'missingLocalTree'; edit = { param($v) $v.observations[0].standingRepair.continuity.repairTree = $null } }
+    )) {
+    $scenario = Copy-TestValue $continuous
+    & $continuityCase.edit $scenario
+    $scenarios[$continuityCase.name] = $scenario
+    $cases += @{ name = $continuityCase.name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0 }
+  }
+  foreach ($name in $closingReads.Keys) {
+    $scenario = Copy-TestValue $positive
+    $scenario.observations[0].standingRepair = $closingReads[$name]
+    $scenarios[$name] = $scenario
+    $cases += @{ name = $name; action = 'Apply'; reason = 'PIPELINE_BREAKER_OPEN'; mutations = 0; denied = 'nativeCandidate' }
+  }
+  $fixturePath = Write-JsonFixture 'standing-repair-apply.json' @{ schema = 'landing-preflight-fixture/v1'; scenarios = $scenarios }
+  foreach ($case in $cases) {
+    $result = & (Join-Path $runtime 'landing-preflight.ps1') -Pr 6254 -Action $case.action -MutationDisabled:([bool]$case.disabled) -AuthorityFixture $fixturePath -AuthorityScenario $case.name -GhCommand (Join-Path $testRoot 'provider-sentinel-must-not-run.exe') |
+      ConvertFrom-Json -AsHashtable -DateKind String
+    Assert-True ($result.reason -ceq $case.reason -and $result.mutationCount -eq $case.mutations) "standing $($case.name)/$($case.action): $($result.reason); count=$($result.mutationCount); decision=$($result.admission.decision); gates=$($result.admission.conjuncts | ConvertTo-Json -Compress)"
+    Assert-True (-not $case.denied -or $result.admission.conjuncts[$case.denied] -eq $false) "standing negative $($case.name) refused at its own gate"
+    Assert-True (-not $case.collisionPath -or ($result.admission.collisions[0].path -ceq $case.collisionPath -and
+      $result.admission.collisions[0].pr -eq 900115 -and $result.admission.reservationSpent -ne $true)) "standing rename source is reported before reservation"
+    Assert-True (-not $case.decision -or $result.admission.decision -ceq $case.decision) "standing negative $($case.name) reports its exact refusal"
+    Assert-True (-not $case.bound -or $result.admission.priorQueueSourceProved -eq $true) 'exact prior source is shown without permitting enqueue'
+    Assert-True (-not $case.audit -or $result.admission.audit.decision -ceq $case.audit) "standing audit $($case.name)"
+    if ($case.mutations -eq 1 -and $case.reason -cne 'ENQUEUE_CONFIRMED') {
+      Assert-True ($result.status -ceq 'unknown' -and $result.dequeueAttempts -eq 0 -and
+        $result.admission.reservationSpent -eq $true -and $result.admission.queueDisposition -ceq 'UNKNOWN' -and
+        $result.admission.nonPass -ceq 'PARK') "post-submit $($case.name) parks, never compensates or reports success"
+    }
+    Assert-True ((Get-FileHash -LiteralPath $path).Hash -ceq $before) 'fixture cannot write attempt to the ledger'
+  }
+  Write-Output "PASS standing circuit repair Apply/Report controls: $($cases.Count)"
+
+  # Exercise the real reservation at its production call site while provider
+  # reads and mutations stay inert. Only the scratch copy omits the fixture
+  # reservation branch; the installed fixture route is still non-writing.
+  $scratchPreflight = Join-Path $runtime 'landing-preflight.ps1'
+  $scratchSource = [IO.File]::ReadAllText($scratchPreflight)
+  $reservationAssignments = @($productionAst.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$reservation' -and
+        $node.Right -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Right.ElseClause.Statements.Count -eq 1 -and
+        $node.Right.ElseClause.Statements[0].Extent.Text.StartsWith('Invoke-StandingRepairReservation ', [StringComparison]::Ordinal)
+    }, $true))
+  Assert-True ($reservationAssignments.Count -eq 1) 'exactly one standing reservation assignment wraps the production call'
+  $assignment = $reservationAssignments[0]
+  $sharedEnqueues = @($productionAst.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$mutationResult' -and
+        $node.Right.Extent.Text.StartsWith('Invoke-EnqueueMutation ', [StringComparison]::Ordinal)
+    }, $true))
+  Assert-True ($sharedEnqueues.Count -eq 1 -and $assignment.Extent.EndOffset -lt $sharedEnqueues[0].Extent.StartOffset) 'reserve durably before the shared enqueue'
+  Assert-True ($scratchSource.Substring($assignment.Extent.StartOffset, $assignment.Extent.Text.Length) -ceq $assignment.Extent.Text) 'scratch reservation call matches parsed production bytes'
+  $productionCall = '$reservation = ' + $assignment.Right.ElseClause.Statements[0].Extent.Text
+  $scratchSource = $scratchSource.Substring(0, $assignment.Extent.StartOffset) + $productionCall +
+    $scratchSource.Substring($assignment.Extent.EndOffset)
+  [IO.File]::WriteAllText($scratchPreflight, $scratchSource, [Text.UTF8Encoding]::new($false))
+  Copy-Item -LiteralPath $standingRepairLogLockPath -Destination $runtime
+
+  $invoke = @{
+    Pr = 6254; AuthorityFixture = $fixturePath; GhCommand = Join-Path $testRoot 'provider-sentinel-must-not-run.exe'
+  }
+  $report = & $scratchPreflight @invoke -AuthorityScenario positive -Action Report | ConvertFrom-Json -AsHashtable -DateKind String
+  $conflicting = & $scratchPreflight @invoke -AuthorityScenario collision -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+  Assert-True ($report.reason -ceq 'REPORT_ONLY_ELIGIBLE' -and $report.mutationCount -eq 0 -and
+    $conflicting.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $conflicting.mutationCount -eq 0 -and
+    (Get-FileHash -LiteralPath $path).Hash -ceq $before) 'report and conflicting Apply must not reach the real reservation'
+  foreach ($name in @('ordinalOpening','ordinalClosing')) {
+    $refused = & $scratchPreflight @invoke -AuthorityScenario $name -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    Assert-True ($refused.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $refused.mutationCount -eq 0 -and
+      $null -eq $refused.admission.reservation -and (Get-FileHash -LiteralPath $path).Hash -ceq $before) "real reservation not reached on $name"
+  }
+
+  $durableCases = @(
+    @{ name = 'confirmed'; scenario = 'positive'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
+    @{ name = 'continuity confirmed'; scenario = 'continuous'; reason = 'ENQUEUE_CONFIRMED'; audit = 'confirmed' },
+    @{ name = 'continuity drift'; scenario = 'continuousAuditDrift'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; audit = 'compromised' },
+    @{ name = 'ordinal audit drift'; scenario = 'ordinalAudit'; reason = 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED'; audit = 'compromised' },
+    @{ name = 'unconfirmed'; scenario = 'unknownEntry'; reason = 'ENQUEUE_ENTRY_ID_UNCONFIRMED'; audit = 'unknown' },
+    @{ name = 'unavailable binding'; scenario = 'missingAcknowledgement'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed' },
+    @{ name = 'row budget'; scenario = 'positive'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed'; rows = 3 },
+    @{ name = 'byte budget'; scenario = 'positive'; reason = 'STANDING_REPAIR_ACKNOWLEDGEMENT_UNCONFIRMED'; audit = 'confirmed'; bytes = $true }
+  )
+  $baseBytes = (Get-Item -LiteralPath $path).Length
+  $baseRows = (Read-ExactHeadReviewHistory -Path $path).rows
+  $breakerIndex = $olderUnrelated.Count
+  $reservationIndex = $baseRows.Count
+  foreach ($case in $durableCases) {
+    $caseRoot = Join-Path $testRoot ('standing-' + $case.name.Replace(' ', '-'))
+    [void][IO.Directory]::CreateDirectory($caseRoot)
+    foreach ($name in @('landing-preflight.ps1','review-head-contract.psm1','routing-data.ps1','dispatch-log.jsonl',(Split-Path -Leaf $standingRepairLogLockPath))) {
+      Copy-Item -LiteralPath (Join-Path $runtime $name) -Destination $caseRoot
+    }
+    $preflight = Join-Path $caseRoot 'landing-preflight.ps1'
+    $ledger = Join-Path $caseRoot 'dispatch-log.jsonl'
+    $caps = @{}
+    if ($case.rows) { $caps.MaxHistoryRows = $breakerIndex + $case.rows }
+    if ($case.bytes) { $caps.MaxHistoryBytes = $baseBytes + $reservationBytes + 8 }
+    $first = & $preflight @invoke @caps -AuthorityScenario $case.scenario -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    $retained = Read-ExactHeadReviewHistory -Path $ledger
+    $confirmed = $case.reason -ceq 'ENQUEUE_CONFIRMED'
+    Assert-True ($first.reason -ceq $case.reason -and $first.mutationCount -eq 1 -and
+      $first.dequeueAttempts -eq 0 -and $first.admission.reservation.fixture -ne $true -and
+      $first.admission.audit.decision -ceq $case.audit -and
+      $retained.complete -and $retained.rows.Count -eq ($reservationIndex + $(if ($confirmed) { 2 } else { 1 })) -and
+      ($retained.rows[0..($reservationIndex - 1)].rawSha256 -join ',') -ceq ($baseRows.rawSha256 -join ',') -and
+      $retained.rows[$reservationIndex].value.kind -ceq 'repair-attempt-consumed' -and
+      $retained.rows[$breakerIndex].value.kind -ceq 'breaker-open' -and $retained.rows[$breakerIndex + 1].value.kind -ceq 'review-complete' -and
+      $retained.rows[$reservationIndex].value.head -ceq $headA -and
+      $retained.rows[$reservationIndex].value.prNodeId -ceq $observation.pr.id -and
+      $retained.rows[$reservationIndex].value.breakerRowSha256 -ceq $retained.rows[$breakerIndex].rawSha256) "real reservation $($case.name) must be durable before the one enqueue: $($first.reason)"
+    if ($confirmed) {
+      $reservationBytes = $retained.rows[$reservationIndex].byteLength + [Environment]::NewLine.Length
+      $bound = Get-RepairQueueLedgerBindings $retained $entry.pullRequest.number $entry.pullRequest.id $headA
+      Assert-True ($first.status -ceq 'enqueued' -and $first.queueSourceEvidence -ceq 'RECORDED' -and
+        $bound.complete -and $bound.bindings.Count -eq 1 -and $bound.bindings[0].groupOid -ceq $repairHead -and
+        $bound.bindings[0].queueEntryId -ceq $entry.id) 'confirmed outcome has a canonically readable materialized-group acknowledgement'
+    } else {
+      Assert-True ($first.status -ceq 'unknown' -and $first.admission.nonPass -ceq 'PARK' -and $first.admission.reservationSpent) 'unconfirmed submission must park and remain spent'
+    }
+    $after = (Get-FileHash -LiteralPath $ledger).Hash
+    $again = & $preflight @invoke -AuthorityScenario positive -Action Apply | ConvertFrom-Json -AsHashtable -DateKind String
+    Assert-True ($again.reason -ceq 'REPAIR_RESERVATION_ALREADY_CONSUMED' -and $again.mutationCount -eq 0 -and
+      (Get-FileHash -LiteralPath $ledger).Hash -ceq $after) "second Apply after $($case.scenario) must stop on the actual persisted attempt: $($again.reason)"
+  }
+  Write-Output 'PASS real standing reservation call site blocks a repeat after confirmed and unconfirmed submissions'
+}
+
+function Test-LegacyBreakerEvidenceIsolation {
+  $instant = [datetimeoffset]'2026-08-20T12:00:00Z'
+  $olderClear = New-BreakerEvent 'breaker-clear' 900101 900102 $instant.AddDays(-1)
+  $opening = New-BreakerEvent 'breaker-open' 900111 900112 $instant
+  $rows = @($olderClear, $opening, (New-Pass $headA))
+  $before = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path (New-History $rows))
+  $after = Get-PipelineBreakerObservation (Read-ExactHeadReviewHistory -Path (New-History ($rows + @(
+          (New-BreakerEvent 'breaker-open' 950111 950112 $instant.AddMinutes(1)),
+          (New-BreakerEvent 'breaker-clear' 950111 950112 $instant.AddMinutes(2))))))
+  Assert-True ($before.standingClearHistory.evidenceSha256 -cne $after.standingClearHistory.evidenceSha256 -and
+    $before.standingClearHistory.latestTs -ceq $after.standingClearHistory.latestTs -and
+    $before.unpairedClears -eq $after.unpairedClears) 'paired append changed standing evidence, not legacy clear history'
+
+  foreach ($route in @(
+      @{ name = 'frontier'; observe = { param($audit) New-FrontierObservation -Audit:$audit }; snapshot = 'admission'; apply = { param($observations) Invoke-FrontierFixture $observations 'Apply' } },
+      @{ name = 'Decision'; observe = { param($audit) New-Decision7643Observation -Audit:$audit }; snapshot = 'decision7643Adapter'; apply = { param($observations) Invoke-Decision7643Fixture $observations 'Apply' } }
+    )) {
+    foreach ($window in @('closing', 'audit', 'inner-read', 'changed-active', 'changed-legacy-clear')) {
+      if ($window -ceq 'inner-read' -and $route.name -cne 'Decision') { continue }
+      $observations = @((& $route.observe $false), (& $route.observe $false), (& $route.observe $true))
+      foreach ($observation in $observations) { $observation.breaker.standingClearHistory = $before.standingClearHistory }
+      switch ($window) {
+        'closing' { foreach ($observation in $observations[1..2]) { $observation.breaker.standingClearHistory = $after.standingClearHistory } }
+        'audit' { $observations[2].breaker.standingClearHistory = $after.standingClearHistory }
+        'inner-read' {
+          $authority = $observations[2][$route.snapshot].breakerAuthority
+          $authority.current = Copy-TestValue $authority.current
+          $authority.current.standingClearHistory = $after.standingClearHistory
+        }
+        'changed-active' { $observations[2].breaker.openRows[0].rowSha256 = 'f' * 64 }
+        'changed-legacy-clear' {
+          $observations[2].breaker.standingClearHistory = Copy-TestValue $before.standingClearHistory
+          $observations[2].breaker.standingClearHistory.latestTs = $instant.AddDays(-2).ToString('o')
+        }
+      }
+      $result = & $route.apply $observations
+      if ($window -cin @('changed-active', 'changed-legacy-clear')) {
+        Assert-True ($result.reason -ceq 'ADMISSION_COMPROMISE_RECOVERED' -and $result.dequeueAttempts -eq 1) `
+          "legacy $($route.name) must still detect $window"
+      } else {
+        Assert-True ($result.reason -ceq 'ENQUEUE_CONFIRMED' -and $result.admission.audit.decision -ceq 'confirmed' -and
+          $result.mutationCount -eq 1 -and $result.enqueueAttempts -eq 1 -and $result.dequeueAttempts -eq 0) `
+          "legacy $($route.name) $window must ignore standing-only evidence drift; got $($result.reason), dequeue=$($result.dequeueAttempts)"
+      }
+    }
+  }
+  Write-Output 'PASS both legacy paths ignore standing-only drift while detecting active breaker changes'
 }
 
 try {
+  if ($RegressionOnly -in @('All', 'LegacyBreakerEvidenceOnly')) {
+    Test-LegacyBreakerEvidenceIsolation
+    if ($RegressionOnly -eq 'LegacyBreakerEvidenceOnly') { return }
+  }
+  if ($RegressionOnly -in @('All', 'StandingRepairOnly')) {
+    Test-StandingRepairApply
+    if ($RegressionOnly -eq 'StandingRepairOnly') {
+      Test-StandingRepairReservation
+      return
+    }
+  }
+  if ($RegressionOnly -in @('All', 'RepairQueueTimelineOnly')) {
+    Test-RepairQueueSourceBinding
+    Test-SaveConfirmedQueueSource
+    Test-RepairQueueLedgerBindings
+    Test-RepairQueueTimeline
+    Test-RepairMergeGroupRuns
+    Test-RepairQueueWorkflowJoin
+    Test-RepairFailedStepWindow
+    Test-RepairQueueWorkflowHistory
+    Test-RepairQueueHistoricalSourceCases
+    Test-StandingRepairReservation
+    if ($RegressionOnly -eq 'RepairQueueTimelineOnly') { return }
+  }
   $mockGh = New-MockGh
   $env:LANDING_PREFLIGHT_MOCK_GRAPH = Write-JsonFixture "graph.json" (New-ProductionGraphFixture)
   $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture "runs.json" (New-RealDeployRunFixture)
@@ -2920,6 +4653,7 @@ if ([string]$staging.status -ceq "in_progress") {
     $mutantPath = Join-Path $testRoot 'landing-preflight-always-healthy-mutant.ps1'
     [IO.File]::WriteAllText($mutantPath, $mutant, [Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Destination $testRoot
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'routing-data.ps1') -Destination $testRoot
     $failedPredecessorRuns = Copy-TestValue $completionRuns
     $failedPredecessorRuns[1].conclusion = 'failure'
     Set-DeployFixtures $failedPredecessorRuns @{
@@ -2932,9 +4666,11 @@ if ([string]$staging.status -ceq "in_progress") {
       $preflight = $mutantPath
       $bypass = Invoke-LoggedProductionPreflight $deployHistory
     } finally { $preflight = $originalPreflight }
+    $mutantPredecessorQueries = Get-JobQueryCount $bypass $previousRun
     Assert-True ($bypass.result.status -ceq 'eligible' -and
       $bypass.result.reason -ceq 'REPORT_ONLY_ELIGIBLE' -and $bypass.result.mutationCount -eq 0 -and
-      (Get-JobQueryCount $bypass $previousRun) -eq 0) 'AC12 always-healthy mutant must expose admission without reading the failed predecessor'
+      $mutantPredecessorQueries -eq 0) ("AC12 always-healthy mutant must expose admission without reading the failed predecessor; " +
+        "observed=$($bypass.result.status)/$($bypass.result.reason), mutations=$($bypass.result.mutationCount), predecessorQueries=$mutantPredecessorQueries")
     Write-Output 'KILLED AC12 mutant=in-progress-always-healthy: failed-predecessor control refuses; isolated mutant admits without predecessor read'
 
     $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture 'runs-completion-restored.json' (New-RealDeployRunFixture)
