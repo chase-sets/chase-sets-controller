@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "suite-parts.ps1")
 Assert-SuiteSelection $Part @('candidate','exact-head','executed-red','focused-mutants') $PSBoundParameters @('SuiteResultOut')
-$expectedLandingPreflightBlob = "1ef9420cc043c1ea33dcc91a69e50e4267a9ffd2"
+$expectedLandingPreflightBlob = "31ebf32951b2a177c327ea6e10919f39e3725efe"
 $controller = [IO.Path]::GetFullPath($ControllerRoot)
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("issue-6254-guard-evidence-" + [guid]::NewGuid().ToString("N"))
 $cloneRoot = Join-Path $testRoot "controller"

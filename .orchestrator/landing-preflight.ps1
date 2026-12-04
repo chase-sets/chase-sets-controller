@@ -1602,19 +1602,44 @@ function Get-PipelineBreakerObservation($History) {
         line = [int]$entry.line
         kind = [string]$row.kind
         key = "$issueKey/$prKey"
+        exactClear = $row.kind -is [string] -and $row.kind -ceq 'breaker-clear' -and
+          $scope -ceq 'pipeline' -and (Test-RequiredCheckInstant $row.ts) -and
+          (-not $row.PSObject.Properties['breakerScope'] -or $row.breakerScope -is [string]) -and
+          (-not $row.PSObject.Properties['issue'] -or (Test-WholeNumber $row.issue 1)) -and
+          (-not $row.PSObject.Properties['pr'] -or (Test-WholeNumber $row.pr 1))
         rowSha256 = [string]$entry.rawSha256
         byteLength = [int]$entry.byteLength
       })
   }
   $open = @{}
-  $unpairedClears = 0
+  $unpairedClears = [Collections.Generic.List[object]]::new()
   foreach ($event in @($events | Sort-Object instant, line)) {
     if ($event.kind -eq "breaker-open") {
       $open[$event.key] = $event
     } elseif ($open.ContainsKey($event.key)) {
       $open.Remove($event.key)
     } else {
-      $unpairedClears += 1
+      $unpairedClears.Add($event)
+    }
+  }
+  $olderUnrelated = $false
+  $latestClearTs = $null
+  if ($open.Count -eq 1) {
+    $active = @($open.Values)[0]
+    if ($active.key -cmatch '\A[1-9][0-9]*/[1-9][0-9]*\z') {
+      $activeParts = $active.key.Split('/')
+      $olderUnrelated = $true
+      foreach ($clear in $unpairedClears) {
+        $clearParts = $clear.key.Split('/')
+        # An omitted legacy field is allowed, but a supplied current issue or
+        # PR is relevant even when the other field did not match.
+        if (-not $clear.exactClear -or $clear.line -ge $active.line -or $clear.instant -ge $active.instant -or
+            $clearParts[0] -ceq $activeParts[0] -or $clearParts[1] -ceq $activeParts[1]) {
+          $olderUnrelated = $false
+          break
+        }
+        $latestClearTs = $clear.openTs
+      }
     }
   }
   [pscustomobject][ordered]@{
@@ -1631,12 +1656,27 @@ function Get-PipelineBreakerObservation($History) {
           byteLength = $_.byteLength
         }
       })
-    unpairedClears = $unpairedClears
+    unpairedClears = $unpairedClears.Count
+    standingClearHistory = [ordered]@{ olderUnrelated = $olderUnrelated; latestTs = $latestClearTs }
   }
 }
 
+function Test-StandingRepairClearHistory($Breaker, $Boundary) {
+  $audit = $Breaker.standingClearHistory
+  if ($Breaker.complete -ne $true -or @($Breaker.openRows).Count -ne 1 -or
+      -not (Test-WholeNumber $Breaker.unpairedClears) -or
+      -not (Test-ExactKeys $audit @('olderUnrelated','latestTs')) -or
+      $audit.olderUnrelated -isnot [bool] -or -not $audit.olderUnrelated -or
+      -not (Test-RequiredCheckInstant $Boundary) -or
+      -not (Test-RequiredCheckInstant $Breaker.openRows[0].openTs)) { return $false }
+  $cutoff = ConvertTo-ReviewInstant $Boundary
+  if ($cutoff -gt (ConvertTo-ReviewInstant $Breaker.openRows[0].openTs)) { return $false }
+  if ($Breaker.unpairedClears -eq 0) { return $null -eq $audit.latestTs }
+  return (Test-RequiredCheckInstant $audit.latestTs) -and (ConvertTo-ReviewInstant $audit.latestTs) -lt $cutoff
+}
+
 function Invoke-StandingRepairReservation(
-  [int]$MaxRows, [long]$MaxBytes, $BreakerRow, $Candidate
+  [int]$MaxRows, [long]$MaxBytes, $BreakerRow, $Candidate, $OriginCompletedAt
 ) {
   if ($Action -cne 'Apply' -or $MutationDisabled) {
     return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_MUTATION_DISABLED' }
@@ -1656,7 +1696,7 @@ function Invoke-StandingRepairReservation(
       $history = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxRows -MaxBytes $MaxBytes
       if (-not $history.complete) { return [ordered]@{ reserved = $false; reason = $history.reason } }
       $breaker = Get-PipelineBreakerObservation $history
-      if (-not $breaker.complete -or $breaker.openRows.Count -ne 1 -or $breaker.unpairedClears -ne 0 -or
+      if (-not (Test-StandingRepairClearHistory $breaker $OriginCompletedAt) -or
           $breaker.openRows[0].key -cne $BreakerRow.key -or
           $breaker.openRows[0].line -ne $BreakerRow.line -or
           $breaker.openRows[0].rowSha256 -cne $BreakerRow.rowSha256) {
@@ -3829,7 +3869,8 @@ function Get-StandingRepairCircuit($Breaker) {
         $doc.schemaVersion -cne 'standing-circuit-repair-authority/v2' -or $doc.circuits -isnot [Array]) { return $null }
     if ($Breaker.complete -ne $true -or $Breaker.healthy -ne $false -or
         @($Breaker.openRows).Count -ne 1 -or @($Breaker.open).Count -ne 1 -or
-        $Breaker.open[0] -cne $Breaker.openRows[0].key -or $Breaker.unpairedClears -ne 0) { return $null }
+        $Breaker.open[0] -cne $Breaker.openRows[0].key -or
+        -not (Test-StandingRepairClearHistory $Breaker $Breaker.openRows[0].openTs)) { return $null }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $match = $null
     foreach ($circuit in $doc.circuits) {
@@ -4328,6 +4369,7 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
       $head -ceq $circuit.repairHead -and
       (Test-StandingRepairOrigin $circuit $data.origin $Observation.breaker.openRows[0]) -and
       (Test-StandingRepairReference $circuit $inc $native $pull.closingIssues)
+    breakerClearHistory = Test-StandingRepairClearHistory $Observation.breaker $data.origin.job.completed_at
     conflictFree = $data.open.complete -eq $true -and $target.id -ceq $pull.id -and $target.headOid -ceq $head -and
       (Test-StandingRosterBase $target $native) -and
       $target.isDraft -eq $false -and $target.files -is [Array] -and $target.files.Count -gt 0 -and
@@ -4364,9 +4406,11 @@ function Test-StandingRepairAdmission($Observation, $Review, $Mutation = $null, 
   $admitted = @($conjuncts.Values | Where-Object { $_ -ne $true }).Count -eq 0
   [ordered]@{
     admitted = $admitted; candidate = $candidate; breakerRow = $Observation.breaker.openRows[0]
+    originCompletedAt = $data.origin.job.completed_at
     groupOid = if ($audit -and $admitted) { $group }
     projection = [ordered]@{
       circuit = $circuit; breaker = $Observation.breaker.openRows[0]; candidate = $candidate
+      originCompletedAt = $data.origin.job.completed_at; clearHistory = $Observation.breaker.standingClearHistory
       open = $data.open.pullRequests; compareEvidence = $compareEvidence; peerEvidence = $peerEvidence
       previewContinuity = $previewEvidence; deploy = $Observation.deploy
       required = $pull.requiredCheckReductions; closing = $pull.closingIssues
@@ -4706,7 +4750,7 @@ if ($repairAdmission) {
         fixture = $true
       }
     } else {
-      Invoke-StandingRepairReservation $MaxHistoryRows $MaxHistoryBytes $finalStanding.breakerRow $target
+      Invoke-StandingRepairReservation $MaxHistoryRows $MaxHistoryBytes $finalStanding.breakerRow $target $finalStanding.originCompletedAt
     }
     $script:currentAdmission.reservation = $reservation
     if ($reservation.reserved -ne $true) {
