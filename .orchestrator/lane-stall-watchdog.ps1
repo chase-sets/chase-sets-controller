@@ -545,7 +545,8 @@ function Test-WatchdogPolicyMoveConsumed([string]$Root,$Spec){
 
 $specPath=Join-Path ([IO.Path]::GetFullPath($RuntimeRoot)) "watchdog-lane-$Label.json"
 if(-not(Test-Path -LiteralPath $specPath -PathType Leaf)){throw 'WATCHDOG_UNKNOWN_SPEC_MISSING'}
-$spec=Get-Content -LiteralPath (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $specPath) -Raw|ConvertFrom-Json -DateKind String -ErrorAction Stop
+$specBytes=Get-Content -LiteralPath (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $specPath) -Raw
+$spec=$specBytes|ConvertFrom-Json -DateKind String -ErrorAction Stop
 $legacyKeys=@('schemaVersion','label','attemptId','relaunchCount','resumeOfLaunchId','harness','model','effort','laneRole','originalPromptPath','partialReportPath','errorPath','worktree','branch','head','launchId','ownershipRecordPath','launcherPid','launcherStartIdentity','childPid','childStartIdentity','state','exitCode','updatedAt')
 $keys=@($script:WatchdogLaneKeys)
 $provenance=@('policyGeneration','registryAuthorityDigest','family','slot','usedLastKnownGood')
@@ -676,6 +677,23 @@ $ownerState=if($fixture){[string]$fixture.ownerState}else{
 }
 $descendantState=if($fixture){[string]$fixture.descendantState}else{Get-DescendantState $spec}
 $stopped=if($fixture){$fixture.transcriptStopped-eq$true}else{$true}
+$pendingAgentPoolsEnd = -not $fixture -and $spec.state -cin @('running','exited') -and $ownerState -ceq 'dead' -and $descendantState -ceq 'none' -and $stopped -and
+  [IO.File]::Exists((Join-Path $runtimeFull "agentpools-lane-end-$($spec.launchId).receipt"))
+if ($pendingAgentPoolsEnd) {
+  try {
+    . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+    $agentPoolsRoot = Get-AgentPoolsLaneRootSid $spec.harness $partial
+    if ((Get-Content -LiteralPath (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $specPath) -Raw) -ceq $specBytes) {
+      # The batch reads stdout as exactly one JSON observation. The native
+      # pwsh -File host otherwise renders Write-Warning there as well.
+      Repair-AgentPoolsLaneEnd $runtimeFull $spec $agentPoolsRoot 3>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.WarningRecord]) { [Console]::Error.WriteLine("WARNING: $($_.Message)") }
+      }
+    }
+  } catch {
+    [Console]::Error.WriteLine("WARNING: AgentPools end reconciliation unavailable (launch $($spec.launchId)); continuing watchdog observation.")
+  }
+}
 $observed=if($fixture){[datetimeoffset]::Parse([string]$fixture.observedAt).ToUniversalTime()}else{[datetimeoffset]::Parse($ObservedAt).ToUniversalTime()}
 $now=if($fixture){[datetimeoffset]::Parse([string]$fixture.nowUtc).ToUniversalTime()}else{[datetimeoffset]::UtcNow}
 if($ownerState-ceq'live'){

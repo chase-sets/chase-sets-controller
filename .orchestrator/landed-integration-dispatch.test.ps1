@@ -111,7 +111,7 @@ exit 0
       Write-SyntheticIntegrationEligibility $h @($nodes[0])
       $beforeApply={
         if($Mode-ceq'drift-stop'){& $logger @binding @stopArgs|Out-Null}
-        elseif($Mode-in@('drift-global','history-close-malformed')){Add-Content $h '{synthetic malformed'}
+        elseif($Mode-ceq'drift-global'-or$Mode-ceq'history-close-malformed'){Add-Content $h '{synthetic malformed'}
         elseif($Mode-ceq'history-close-torn'){[IO.File]::AppendAllText($h,'{synthetic torn')}
         elseif($Mode-ceq'drift-head'){& git -C $worktrees[2] symbolic-ref HEAD refs/heads/synthetic/clean}
       }

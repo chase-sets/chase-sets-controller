@@ -5,6 +5,7 @@
       "selector": "-Part",
       "parts": [
         { "name": "dispatch-foundation", "weight": 1 },
+        { "name": "controller-review", "weight": 1 },
         { "name": "refusal-foundation", "weight": 1 },
         { "name": "refusal-harness", "weight": 1 },
         { "name": "dispatch-incident-a-route", "weight": 1 },
@@ -27,7 +28,7 @@
         { "name": "native-branch-resume", "weight": 1 }
       ],
       "ownership": {
-        "parts": ["dispatch-foundation", "refusal-foundation", "refusal-harness", "dispatch-incident-a-route", "dispatch-incident-a-binding", "dispatch-incident-a-source-native", "dispatch-incident-b-route-baseline", "dispatch-incident-b-route-matrix", "dispatch-incident-b-binding-structure", "dispatch-incident-b-binding-mutants", "dispatch-incident-b-source-binding", "dispatch-incident-b-source-remote", "dispatch-incident-b-native", "dispatch-guard-pid", "dispatch-guard-omission", "dispatch-guard-reuse", "dispatch-guard-arm", "dispatch-guard-timed", "dispatch-guard-regression", "native-branch-scope", "native-branch-resume"]
+        "parts": ["dispatch-foundation", "controller-review", "refusal-foundation", "refusal-harness", "dispatch-incident-a-route", "dispatch-incident-a-binding", "dispatch-incident-a-source-native", "dispatch-incident-b-route-baseline", "dispatch-incident-b-route-matrix", "dispatch-incident-b-binding-structure", "dispatch-incident-b-binding-mutants", "dispatch-incident-b-source-binding", "dispatch-incident-b-source-remote", "dispatch-incident-b-native", "dispatch-guard-pid", "dispatch-guard-omission", "dispatch-guard-reuse", "dispatch-guard-arm", "dispatch-guard-timed", "dispatch-guard-regression", "native-branch-scope", "native-branch-resume"]
       }
     },
     {
@@ -544,6 +545,45 @@
       }
     },
     {
+      "identity": "test:host-heavy-verifier.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "windows", "weight": 1 },
+        {
+          "name": "native",
+          "weight": 1,
+          "restriction": {
+            "classification": "LOCAL_ONLY",
+            "reason": "Pinned Ubuntu WSL namespace/native admission fixture at /srv/chase-sets-pg-probe is not provisioned on hosted Windows runners; required local execution proof remains unresolved."
+          }
+        }
+      ],
+      "ownership": { "parts": ["windows", "native"] }
+    },
+    {
+      "identity": "test:invoke-heavy-verifier-fifo.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "hosted-controller", "weight": 1 },
+        { "name": "hosted-main", "weight": 3 }
+      ],
+      "ownership": { "parts": ["hosted-controller", "hosted-main"] }
+    },
+    {
+      "identity": "test:heavy-slot.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "contracts", "weight": 1 },
+        { "name": "authority", "weight": 1 },
+        { "name": "matrix", "weight": 1 },
+        { "name": "measurements", "weight": 1 },
+        { "name": "mutants", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["contracts", "authority", "matrix", "measurements", "mutants"]
+      }
+    },
+    {
       "identity": "test:heavy-verifier-priority.test.ps1",
       "selector": "-Part",
       "parts": [
@@ -688,6 +728,19 @@
       "ownership": {
         "parts": ["portable", "local-smoke"]
       }
+    },
+    {
+      "identity": "test:issue-6254-fail-closed-guard-evidence.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "candidate", "weight": 1 },
+        { "name": "exact-head", "weight": 1 },
+        { "name": "executed-red", "weight": 1 },
+        { "name": "focused-mutants", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["candidate", "exact-head", "executed-red", "focused-mutants"]
+      }
     }
   ],
   "baselineHead": "e671d823b96d45a3b71d7b81cf05a24d173df73a",
@@ -745,6 +798,18 @@
             "  $exit=$LASTEXITCODE",
             "  Assert-True ($exit -eq 73 -and $output.Count -eq 0) \"$Message (exit=$exit planOutputLines=$($output.Count))\"",
             "}"
+          ]
+        },
+        {
+          "offset": 116,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "        # Each native scenario needs a fresh valid window; the full matrix may",
+            "        # take longer than one forecast's lifetime. Stale-policy cases stay separate.",
+            "        $iterationNow=[DateTimeOffset]::UtcNow",
+            "        $f.generatedAt=$iterationNow.AddMinutes(-1).ToString('o')",
+            "        $f.staleAfter=$iterationNow.AddMinutes(14).ToString('o');Set-Forecast $f"
           ]
         },
         {
@@ -897,6 +962,66 @@
           ]
         },
         {
+          "offset": 105,
+          "remove": 1,
+          "original": [
+            "    }elseif($Mode-in@('drift-stop','drift-head','drift-global')){"
+          ],
+          "replacement": [
+            "    }elseif($Mode-like'history-*'-or$Mode-in@('drift-stop','drift-head','drift-global')){"
+          ]
+        },
+        {
+          "offset": 110,
+          "remove": 2,
+          "original": [
+            "        elseif($Mode-ceq'drift-global'){Add-Content $h '{synthetic malformed'}",
+            "        else {& git -C $worktrees[2] symbolic-ref HEAD refs/heads/synthetic/clean}"
+          ],
+          "replacement": [
+            "        elseif($Mode-ceq'drift-global'-or$Mode-ceq'history-close-malformed'){Add-Content $h '{synthetic malformed'}",
+            "        elseif($Mode-ceq'history-close-torn'){[IO.File]::AppendAllText($h,'{synthetic torn')}",
+            "        elseif($Mode-ceq'drift-head'){& git -C $worktrees[2] symbolic-ref HEAD refs/heads/synthetic/clean}"
+          ]
+        },
+        {
+          "offset": 113,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      if($Mode-like'history-*'){",
+            "        # The only eligible row must follow both former limits. Reuse its real",
+            "        # logger bytes; blank physical rows do not supply any authority.",
+            "        $authorityText=[IO.File]::ReadAllText($h)",
+            "        $padding=(' ' * 671)+\"`n\"",
+            "        $paddingRows=50001",
+            "        $writer=[IO.StreamWriter]::new($h,$false,[Text.UTF8Encoding]::new($false))",
+            "        try{for($i=0;$i-lt$paddingRows;$i++){$writer.Write($padding)};$writer.Write($authorityText)}finally{$writer.Dispose()}",
+            "        Assert-True ($paddingRows-gt50000-and($paddingRows*$padding.Length)-gt33554432-and$authorityText.StartsWith('{',[StringComparison]::Ordinal)) 'late authority fixture did not cross both released defaults'",
+            "        if($Mode-ceq'history-open-malformed'){Add-Content $h '{synthetic malformed'}",
+            "        if($Mode-ceq'history-open-torn'){[IO.File]::AppendAllText($h,'{synthetic torn')}",
+            "      }"
+          ]
+        },
+        {
+          "offset": 131,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "    }elseif($Mode-ceq'history-complete'){",
+            "      Assert-True ($null-eq$failure-and$count-eq1-and$result.targets.Count-eq1-and$result.targets[0].pr-eq2-and$result.targets[0].action-ceq'LAUNCHED') \"$Name exact late authority did not launch once: $failure\"",
+            "    }elseif($Mode-like'history-*'){",
+            "      $opening=$Mode-like'history-open-*'",
+            "      $torn=$Mode-like'*-torn'",
+            "      $expected=if(-not$opening){'CENSUS_UNKNOWN_AUTHORITY_ROW'}elseif($torn){'CENSUS_UNKNOWN_HISTORY_HISTORY_UNTERMINATED_OR_MOVED'}else{'CENSUS_UNKNOWN_HISTORY_HISTORY_MALFORMED'}",
+            "      $plans=@(Get-ChildItem $r -File -Filter 'integration-plan-*.json')",
+            "      $launchFiles=@(Get-ChildItem $r -File|Where-Object{$_.Name-like'*.prompt.txt'-or$_.Name-like'integration-request-*'-or$_.Name-like'dispatch-start-*'})",
+            "      $expectedPlanCount=if($opening){0}else{1}",
+            "      $expectedHistory=if($opening){$historyBefore}elseif($torn){$historyBefore+'{synthetic torn'}else{$historyBefore+'{synthetic malformed'+[Environment]::NewLine}",
+            "      Assert-True ($failure-ceq$expected-and$count-eq0-and$plans.Count-eq$expectedPlanCount-and$launchFiles.Count-eq0-and[IO.File]::ReadAllText($h)-ceq$expectedHistory) \"$Name did not refuse before dispatch and preserve history: $failure\""
+          ]
+        },
+        {
           "offset": 141,
           "remove": 1,
           "original": [
@@ -904,6 +1029,18 @@
           ],
           "replacement": [
             "  if(-not$OwnershipOnly){ if(Test-SuitePart $Part 'authority'){"
+          ]
+        },
+        {
+          "offset": 149,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "  Test-AuthorityCensus 'history-cliff-exact-late-authority' history-complete",
+            "  Test-AuthorityCensus 'history-cliff-opening-incomplete' history-open-malformed",
+            "  Test-AuthorityCensus 'history-cliff-closing-incomplete' history-close-malformed",
+            "  Test-AuthorityCensus 'history-cliff-opening-torn' history-open-torn",
+            "  Test-AuthorityCensus 'history-cliff-closing-torn' history-close-torn"
           ]
         },
         {
@@ -1031,7 +1168,10 @@
             "$tokens=$null;$errors=$null",
             "$ast=[Management.Automation.Language.Parser]::ParseFile($Verifier,[ref]$tokens,[ref]$errors)",
             "if($errors.Count){throw 'native error copied verifier must parse'}",
-            "foreach($definition in $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Invoke-NativeLaunch','Stop-ExactVerifierProcess')},$false)){",
+            "$nativeHelperNames=@('Enter-HeavyAdmissionPriority','Exit-HeavyAdmissionPriority','Invoke-HeavyAdmissionCensus','Invoke-NativeLaunch','Stop-ExactVerifierProcess')",
+            "$nativeHelpers=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $nativeHelperNames},$false))",
+            "if($nativeHelpers.Count -ne $nativeHelperNames.Count){throw 'native error copied verifier helper dependencies must be complete'}",
+            "foreach($definition in $nativeHelpers){",
             "  . ([scriptblock]::Create($definition.Extent.Text))",
             "}",
             "$cleanup=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -ceq '$isNativeDb -and $child -and -not $child.HasExited'},$true))",
@@ -1342,6 +1482,16 @@
           ]
         },
         {
+          "offset": 1291,
+          "remove": 1,
+          "original": [
+            "    $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true"
+          ],
+          "replacement": [
+            "    $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true; $start.Environment['CHASE_SETS_CONTROLLER_ROOT']=$nativeTree"
+          ]
+        },
+        {
           "offset": 1342,
           "remove": 0,
           "original": [],
@@ -1454,7 +1604,7 @@
             "  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination $guardRoot",
             "  $guardCopy = Join-Path $guardRoot 'invoke-heavy-verifier.ps1'",
             "  $runner = Join-Path $guardRoot 'run.ps1'",
-            "  [IO.File]::WriteAllText($runner, 'param($Guard,$InputPath); $p=Get-Content -LiteralPath $InputPath -Raw | ConvertFrom-Json -AsHashtable -DateKind String; & $Guard @p; exit $LASTEXITCODE')",
+            "  [IO.File]::WriteAllText($runner, 'param($Guard,$InputPath); $ErrorActionPreference=''Stop''; $p=Get-Content -LiteralPath $InputPath -Raw | ConvertFrom-Json -AsHashtable -DateKind String; try { & $Guard @p; exit $LASTEXITCODE } catch { if ($_.Exception -is [Management.Automation.ParameterBindingException]) { [Console]::Error.WriteLine(''parameter set refusal: '' + $_.FullyQualifiedErrorId) }; [Console]::Error.WriteLine($_.Exception.Message); exit 1 }')",
             "  $containerRoot = $container",
             "  $controllerLock = Join-Path $orchestrator 'controller-verify-lock.d'",
             "  function Invoke-HostHeavyRoute([hashtable]$Extra = @{}, [string]$SourceOverride = $guardCopy) {",
@@ -1584,6 +1734,74 @@
           "replacement": [
             "  if ($HostHeavyVerifierOnly) { Test-ControllerHostHeavyVerifier; return }"
           ]
+        },
+        {
+          "offset": 2483,
+          "remove": 1,
+          "original": [""],
+          "replacement": [
+            "  $orphanHandoff=Join-Path $root 'orphan-queue-handoff.txt'; Assert-True ((Invoke-Guard 'orphan-queue-handoff' @('-NoProfile','-File',$markerScript,$orphanHandoff,'0')) -eq 0 -and (Test-Path -LiteralPath $orphanHandoff) -and -not(Test-Path -LiteralPath $lock)) 'orphan preceding claimant completes normal admission before wrapper launch'; $orphanQueue=Get-Content -LiteralPath (Join-Path $orchestrator 'verify-queue.json') -Raw | ConvertFrom-Json -DateKind String; Assert-True (@($orphanQueue.tickets).Count -eq 0) 'orphan queue handoff retires the preceding claimant ticket'; Write-Host 'PASS orphan queue handoff: prior claimant admitted; tickets=0; no queue deletion or bypass'"
+          ]
+        },
+        {
+          "offset": 1862,
+          "remove": 1,
+          "original": ["      Remove-Item -LiteralPath $slotLock -Recurse -Force"],
+          "replacement": ["      Remove-Item -LiteralPath $slotLock -Recurse -Force; if ($slot -ceq 'controller') { Assert-FixtureCompleted (Invoke-FixtureRoute (Get-FixtureParameters $evidence)) $evidence 'controller-owner-queue-handoff'; $fixtureQueue=Get-Content -LiteralPath (Join-Path $orchestrator 'controller-verify-queue.json') -Raw | ConvertFrom-Json -DateKind String; Assert-True (@($fixtureQueue.tickets).Count -eq 0) 'fixture controller-owner handoff retires the original command ticket' }"]
+        },
+        {
+          "offset": 2176,
+          "remove": 1,
+          "original": [""],
+          "replacement": ["  $precursorHandoff=Invoke-PrecursorProcess 'fail-closed-guard-evidence' $liveOut; Assert-True ($precursorHandoff.exitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $worktree $liveOut)) -and -not(Test-Path -LiteralPath $lock)) 'precursor live-owner handoff completes the original command through normal admission'; $precursorQueue=Get-Content -LiteralPath (Join-Path $orchestrator 'controller-verify-queue.json') -Raw | ConvertFrom-Json -DateKind String; Assert-True (@($precursorQueue.tickets).Count -eq 0) 'precursor live-owner handoff retires the original command ticket'"]
+        },
+        {
+          "offset": 362,
+          "remove": 2,
+          "original": [
+            "  Assert-True ($Source -match '(?s)Parameter\\(ParameterSetName\\s*=\\s*\"Gate\",\\s*DontShow\\)\\]\\s*\\[Parameter\\(ParameterSetName\\s*=\\s*\"ControllerBattery\",\\s*DontShow\\)\\]\\s*\\[Parameter\\(ParameterSetName\\s*=\\s*\"Attach\",\\s*DontShow\\)\\]\\s*\\[string\\]\\$CommandPath') `",
+            "    \"CommandPath is not confined to the Gate parameter set\""
+          ],
+          "replacement": [
+            "  Assert-True ($Source -match '(?s)Parameter\\(ParameterSetName\\s*=\\s*\"Gate\",\\s*DontShow\\)\\]\\s*\\[Parameter\\(ParameterSetName\\s*=\\s*\"ControllerBattery\",\\s*DontShow\\)\\]\\s*\\[Parameter\\(ParameterSetName\\s*=\\s*\"Attach\",\\s*DontShow\\)\\]\\s*\\[Parameter\\(ParameterSetName\\s*=\\s*\"ManifestReplay\",\\s*DontShow\\)\\]\\s*\\[string\\]\\$CommandPath') `",
+            "    \"CommandPath must expose only Gate, ControllerBattery, Attach and rejection-only ManifestReplay seams\""
+          ]
+        },
+        {
+          "offset": 1568,
+          "remove": 1,
+          "original": [
+            "  [IO.File]::WriteAllText($fixtureRunner, 'param($Guard,$InputPath); $ErrorActionPreference=''Stop''; $p=Get-Content -LiteralPath $InputPath -Raw | ConvertFrom-Json -AsHashtable; try { & $Guard @p; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }')"
+          ],
+          "replacement": [
+            "  [IO.File]::WriteAllText($fixtureRunner, 'param($Guard,$InputPath); $ErrorActionPreference=''Stop''; $p=Get-Content -LiteralPath $InputPath -Raw | ConvertFrom-Json -AsHashtable; try { & $Guard @p; exit $LASTEXITCODE } catch { if ($_.Exception -is [Management.Automation.ParameterBindingException]) { [Console]::Error.WriteLine(''parameter set refusal: '' + $_.FullyQualifiedErrorId) }; [Console]::Error.WriteLine($_.Exception.Message); exit 1 }')"
+          ]
+        },
+        {
+          "offset": 2056,
+          "remove": 1,
+          "original": [
+            "  Assert-True ($unknownProducer.exitCode -ne 0 -and $unknownProducer.output -match \"ValidateSet\" -and"
+          ],
+          "replacement": [
+            "  Assert-True ($unknownProducer.exitCode -ne 0 -and $unknownProducer.output -match 'heavy-verifier: invalid closed route value' -and"
+          ]
+        },
+        {
+          "offset": 2568,
+          "remove": 1,
+          "original": [
+            "  Assert-True ($bypassFailed -and \"$bypassOutput\" -match \"ValidateSet\") \"unsupported gate bypass is refused\""
+          ],
+          "replacement": [
+            "  Assert-True ($bypassFailed -and \"$bypassOutput\" -match '^heavy-verifier: invalid closed route value$') \"unsupported gate bypass is refused\""
+          ]
+        },
+        {
+          "offset": 988,
+          "remove": 1,
+          "original": ["    return [pscustomobject]@{ exitCode = 1; output = $_.Exception.Message }"],
+          "replacement": ["    if ($_.Exception -is [Management.Automation.ParameterBindingException]) { return [pscustomobject]@{ exitCode = 1; output = ('parameter set refusal: ' + $_.FullyQualifiedErrorId + \"`n\" + $_.Exception.Message) } }; return [pscustomobject]@{ exitCode = 1; output = $_.Exception.Message }"]
         }
       ]
     },

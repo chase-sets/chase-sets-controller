@@ -152,73 +152,29 @@ Assert-Mutant "dropped-disposition" { Test-Dispositions ($reviewContract -replac
 
 # --- 4. completion report fields the receipt validator requires ---------------
 
-$reportFieldForKey = @{
-  reviewContract = "REVIEW_CONTRACT_VERSION"; outcome = "DISPOSITION"; completeSweep = "COMPLETE_SWEEP"
-  reviewedHead = "EXACT_HEAD"; reviewerAttempt = "REVIEWER_ATTEMPT"; authorAttempt = "AUTHOR_ATTEMPT"
-  model = "REPORTED_MODEL"; findingIds = "FINDING_IDS"; findings = "FINDINGS"
-}
-# Keys the controller writes from the dispatch tuple, never from the report.
-$controllerSuppliedKeys = @("ts", "kind", "pr", "receiptSchema", "authorModel")
-
 function Test-ReportBlock([string]$Contract, [string]$Runtime) {
-  $compact = Compact-Text $Contract
-  foreach ($required in @(
-    'Semantic implementation identity and strict participant identity are separate.',
-    'The lane name identifies the current author or reviewer execution and is unique while live through ownership-v4, not globally single-use across historical receipts.',
-    'Author and reviewer values remain distinct inside one tuple, and its causal dispatch and terminal repeat the same exact issue/head/lane/transcript tuple.'
-  )) {
-    if (-not $compact.Contains($required)) { throw "ASSERTION FAILED: strict participant guidance missing: $required" }
-  }
   $block = [regex]::Match($Contract, '(?s)```text\r?\n(.*?)```').Groups[1].Value
-  $fields = @([regex]::Matches($block, "(?m)^([A-Z_]+):") | ForEach-Object { $_.Groups[1].Value })
-  $requiredText = [regex]::Match($Runtime, '(?s)\$required = @\((.*?)\)').Groups[1].Value
-  $required = @([regex]::Matches($requiredText, '"([A-Za-z]+)"') | ForEach-Object { $_.Groups[1].Value })
-  if ($required.Count -lt 10) { throw "ASSERTION FAILED: runtime required receipt keys unreadable" }
-  foreach ($key in $required) {
-    if ($controllerSuppliedKeys -ccontains $key) { continue }
-    if (-not $reportFieldForKey.ContainsKey($key)) { throw "ASSERTION FAILED: receipt key $key has no completion-report field" }
-    if ($fields -cnotcontains $reportFieldForKey[$key]) { throw "ASSERTION FAILED: completion report lacks $($reportFieldForKey[$key]) for receipt key $key" }
+  $fields = @([regex]::Matches($block, '(?m)^([A-Z_]+):') | ForEach-Object { $_.Groups[1].Value })
+  if (($fields -join ',') -cne 'PR,REVIEWED_HEAD,REVIEWER_MODEL,VERDICT,FINDING_COUNTS') {
+    throw 'ASSERTION FAILED: receipt must have exactly the five review concepts'
   }
-  if ($block -notmatch "(?m)^COMPLETE_SWEEP: true\r?$") { throw "ASSERTION FAILED: completion report must state COMPLETE_SWEEP: true" }
-  if ($Contract.Contains("COMPLETE_SWEEP: false")) { throw "ASSERTION FAILED: contract offers COMPLETE_SWEEP: false, which the runtime refuses as INCOMPLETE_SWEEP" }
-  if ($Runtime -notmatch 'completeSweep -ne \$true\) \{ \$errors\.Add\("INCOMPLETE_SWEEP"\)') { throw "ASSERTION FAILED: runtime no longer enforces completeSweep" }
+  if (-not $Runtime.Contains("exact-head-review-receipt/v2")) { throw 'ASSERTION FAILED: minimal runtime schema missing' }
+  if (-not (Compact-Text $Contract).Contains('fresh session that did not author the change')) { throw 'ASSERTION FAILED: fresh non-author review missing' }
+  if (-not (Compact-Text $Contract).Contains('live head to equal the reviewed head')) { throw 'ASSERTION FAILED: live-head binding missing' }
   $script:assertions += 1
 }
 
 Test-ReportBlock $reviewContract $reviewRuntime
-Assert-Mutant "report-drops-exact-head" { Test-ReportBlock ($reviewContract.Replace("EXACT_HEAD: <40-char sha>`r`n", "")) $reviewRuntime }
-Assert-Mutant "report-drops-live-lane-identity" { Test-ReportBlock ($reviewContract.Replace("unique while live", "reusable while live")) $reviewRuntime }
-Assert-Mutant "report-allows-partial-sweep" { Test-ReportBlock ($reviewContract.Replace("COMPLETE_SWEEP: true`r`nREVIEW_SCOPE", "COMPLETE_SWEEP: true | false`r`nREVIEW_SCOPE")) $reviewRuntime }
-Assert-Mutant "runtime-drops-sweep-guard" { Test-ReportBlock $reviewContract ($reviewRuntime.Replace('$errors.Add("INCOMPLETE_SWEEP")', '$null')) }
-
-function Test-StrictIdentityConsistency([string]$Contract, [string]$Skill) {
-  $contractText = Compact-Text $Contract
-  $skillText = Compact-Text $Skill
-  $identityRule = 'unique while live through ownership-v4, not globally single-use across historical receipts.'
-  if (-not $contractText.Contains($identityRule) -or -not $skillText.Contains($identityRule)) {
-    throw "ASSERTION FAILED: review contract and live skill do not share the lane-identity retirement rule"
-  }
-  if ($contractText.Contains('is globally single-use for one immutable review tuple') -or
-      $skillText.Contains('is globally single-use for one immutable review tuple')) {
-    throw "ASSERTION FAILED: retired global strict-participant identity remains live"
-  }
-  $script:assertions += 1
-}
-
-Test-StrictIdentityConsistency $reviewContract $milestoneText
-Assert-Mutant "contract-restores-global-strict-identity" {
-  Test-StrictIdentityConsistency ($reviewContract + "`r`nEach strict participant identity is globally single-use for one immutable review tuple.`r`n") $milestoneText
-}
-Assert-Mutant "skill-restores-global-strict-identity" {
-  Test-StrictIdentityConsistency $reviewContract ($milestoneText + "`r`nEach strict participant identity is globally single-use for one immutable review tuple.`r`n")
-}
+Assert-Mutant "report-drops-exact-head" { Test-ReportBlock ($reviewContract.Replace('REVIEWED_HEAD:', 'STALE_HEAD:')) $reviewRuntime }
+Assert-Mutant "report-adds-custody" { Test-ReportBlock ($reviewContract.Replace('PR:', "REVIEWER_ATTEMPT: required`nPR:")) $reviewRuntime }
+Assert-Mutant "report-drops-fresh-session" { Test-ReportBlock ($reviewContract.Replace('fresh session that did not author the change', 'same author session')) $reviewRuntime }
+Assert-Mutant "report-drops-live-head" { Test-ReportBlock ($reviewContract.Replace('live head to equal the reviewed head', 'any prior head')) $reviewRuntime }
 
 function Test-LegacyReviewDomainConsistency([string]$Skill, [string]$Runtime) {
   $skillText = Compact-Text $Skill
   foreach ($rule in @(
-    "Historical rows that structurally claim neither a PR nor any exact-head receipt identity",
-    "A row claiming exact-head receipt identity with a missing, nonnumeric, fractional, overflowed, or otherwise ambiguous PR remains fail-closed uncertainty",
-    "This boundary uses closed fields only, never dates, issue lists, prose, lanes, or model aliases."
+    "ambiguous/missing authority is not PASS.",
+    "Older-head PASS never authorizes live bytes."
   )) {
     if (-not $skillText.Contains($rule)) { throw "ASSERTION FAILED: legacy review-domain rule missing: $rule" }
   }
@@ -240,8 +196,8 @@ function Test-LegacyReviewDomainConsistency([string]$Skill, [string]$Runtime) {
 Test-LegacyReviewDomainConsistency $milestoneText $reviewRuntime
 Assert-Mutant "skill-widens-legacy-review-domain" {
   Test-LegacyReviewDomainConsistency ($milestoneText.Replace(
-      "neither a PR nor any`r`nexact-head receipt identity",
-      "no exact PR identity"
+      "ambiguous/missing authority",
+      "missing authority"
     )) $reviewRuntime
 }
 Assert-Mutant "runtime-drops-legacy-reviewed-head-boundary" {
@@ -327,11 +283,7 @@ function Test-QualityKeys([string]$Quality, [string]$Review) {
   if (($keys -join ",") -cne ($listed -join ",")) { throw "ASSERTION FAILED: review contract verdict keys [$($listed -join ',')] differ from quality contract [$($keys -join ',')]" }
   if (-not (Compact-Text $verdict).Contains('answers the `G0` gate')) { throw "ASSERTION FAILED: review contract verdict no longer requires the G0 gate" }
   $block = [regex]::Match($Review, '(?s)```text\r?\n(.*?)```').Groups[1].Value
-  if ($block -notmatch "(?m)^QUALITY_VERDICT:\r?$") { throw "ASSERTION FAILED: completion report lacks QUALITY_VERDICT" }
-  $profileLine = "QUALITY_PROFILE: " + ($script:qualityProfiles -join " | ")
-  if (-not $block.Contains($profileLine)) { throw "ASSERTION FAILED: completion report QUALITY_PROFILE does not list the six profiles" }
-  if ($block -notmatch "(?m)^G0: PASS") { throw "ASSERTION FAILED: completion report lacks the G0 verdict line" }
-  if ($block -notmatch "(?m)^NON_BLOCKING_IDS:") { throw "ASSERTION FAILED: completion report lacks NON_BLOCKING_IDS" }
+  if ($block -match '(?m)^(QUALITY_VERDICT|QUALITY_PROFILE|G0|NON_BLOCKING_IDS):') { throw 'ASSERTION FAILED: quality analysis became mandatory receipt bookkeeping' }
   $script:assertions += 1
 }
 
@@ -362,39 +314,17 @@ Assert-Mutant "profile-row-dropped" { Test-QualityKeys ($qualityContract -replac
 Assert-Mutant "profile-weight-invented" { Test-QualityKeys ($qualityContract.Replace("| SCOPE | Med | High |", "| SCOPE | Ultra | High |")) $reviewContract }
 Assert-Mutant "gate-section-dropped" { Test-QualityKeys ($qualityContract.Replace("## Gate`r`n", "## Entry`r`n")) $reviewContract }
 Assert-Mutant "verdict-key-order-drift" { Test-QualityKeys $qualityContract ($reviewContract.Replace("READABILITY, TESTS", "TESTS, READABILITY")) }
-Assert-Mutant "report-drops-quality-verdict" { Test-QualityKeys $qualityContract ($reviewContract.Replace("QUALITY_VERDICT:`r`n", "")) }
-Assert-Mutant "report-drops-profile" { Test-QualityKeys $qualityContract ($reviewContract -replace '(?m)^QUALITY_PROFILE:.*\r?\n', '') }
-Assert-Mutant "report-drops-gate-line" { Test-QualityKeys $qualityContract ($reviewContract -replace '(?m)^G0: PASS.*\r?\n', '') }
-Assert-Mutant "report-drops-non-blocking-ids" { Test-QualityKeys $qualityContract ($reviewContract -replace '(?m)^NON_BLOCKING_IDS:.*\r?\n', '') }
+Assert-Mutant "report-restores-quality-bookkeeping" { Test-QualityKeys $qualityContract ($reviewContract.Replace('PR:', "QUALITY_VERDICT:`nPR:")) }
 
 # Policy-only boundary: pins are section-scoped and whitespace-insensitive.
 # Each negative control removes one permission boundary, not a runtime fixture.
 $platformRules = @(
-  # The platform loop and its migration belong to the controller thread. The
-  # product loop applies orchestrator-shared Platform handoff by label each
-  # cycle; milestone membership never grants the platform loop an issue.
-  @(3, 'The orchestration platform loop and its migration belong to the controller thread.', 'The orchestration platform loop belongs to this orchestrator.'),
-  @(3, 'This orchestrator does not observe, start, stop, resume, unpark, upgrade or repair platform runs, supervisors or executors, never labels a platform issue `ready`, and never touches the platform checkout.', 'This orchestrator supervises, restarts and repairs platform executors.'),
-  @(3, 'Once per cycle, before step 7, it applies `orchestrator-shared` Platform handoff from `.orchestrator/platform-handoff.json` and complete issue reads:', 'Once per cycle it reads the platform register:'),
-  @(3, 'it resumes unfinished take-backs, takes back held issues that meet a take-back reason, files one controller defect for each return not acknowledged within `releaseHours`, returns acknowledged issues to normal delivery, then hands off new ones.', 'it hands off new issues.'),
-  @(3, 'handle it as usual and leave platform-side causes to the controller thread.', 'repair platform-side causes directly.'),
-  @(3, 'Renew the host identity record and apply any newer controller release (§2).', 'Renew the host identity record.'),
-  @(4, '`orchestrator-shared` Platform handoff decides which issues the platform loop holds; milestone membership never does.', 'The ownership register decides which milestones the platform loop owns.'),
-  @(4, 'Selection already excludes issues carrying `dispatch:platform` or `dispatch:platform-return` (`PLATFORM_HELD`).', 'Selection excludes platform milestones.'),
-  @(4, 'On such an issue, its PR or its branch, the host never dispatches, reviews, enqueues, rebases, closes, reclaims worktrees, runs its watchdog, or kills processes', 'On such an issue the host may dispatch, review, enqueue, rebase, close, reclaim, watchdog, or kill platform work'),
-  @(4, 'a taken-back issue is runnable again only when that contract returns it', 'a taken-back issue is runnable at once'),
-  @(4, 'All platform-repo issues belong to its self loop; the host never dispatches lanes there.', 'Host dispatches platform-repo lanes.'),
-  @(4, 'Unknown label state is not mutation authority; retry the read while unrelated work continues.', 'Unknown label state counts as unlabeled.'),
-  @(6, 'watchdog and termination rules below apply only to incumbent-owned lanes', 'watchdog and termination apply to both loops'),
-  @(8, 'Enqueue, repair, and landed-integration actions below never touch an issue carrying either platform handoff label (section 4), its PR or its branch, including the direct-enqueue fallback.', 'Enqueue, repair, and landed-integration actions below apply to any scope, including platform direct-enqueue fallback.'),
-  @(8, 'The landed-integration census records such a target and never rebases it; the platform loop refreshes its own branch.', 'The landed-integration census dispatches an incumbent rebase into the platform branch.'),
-  @(8, 'do not invoke a dispatch path that would mutate one', 'invoke unrestricted auto-integration'),
-  @(9, 'never remove a worktree, branch or process of an issue carrying either platform handoff label (`platform-held-issue`), even after idle, park, or merge, until `orchestrator-shared` Platform handoff returns the issue.', 'remove idle or merged platform worktrees and processes.'),
-  @(9, 'Read each candidate''s issue labels and newest path-bound dispatch identity each run; unknown retains.', 'Read each candidate''s newest path-bound dispatch identity each run; unknown retains.'),
-  @(11, 'A platform handoff or take-back is a host decision under `orchestrator-shared` Platform handoff, never a Todd question.', 'A platform handoff or take-back needs a Todd comment and a register change.'),
-  @(13, 'excluding issues carrying either platform handoff label, the policy''s named CI/controller-evidence milestones and parked issues.', 'excluding platform milestones, the policy''s named CI/controller-evidence milestones and parked issues.'),
-  @(15, 'When automation replaces a host duty, remove the redundant routine in the same reviewed adoption change after its replacement coverage is exercised.', 'Keep old and new routines running indefinitely after adoption.'),
-  @(15, 'Use existing issue/PR and execution evidence to check whether the action, wait or failure disappeared; add no report, approval stage or delivery gate.', 'Require a new report and approval gate before continuing delivery.')
+  @(3, 'Apply `orchestrator-shared` Platform handoff before backfill.', 'Ignore platform handoff.'),
+  @(3, 'Never operate platform supervisors or mutate held work; unknown labels/return means retry.', 'Operate held work.'),
+  @(4, 'Controller never takes product lanes.', 'Controller takes product lanes.'),
+  @(8, 'Do not mutate platform-held branches.', 'Mutate platform-held branches.'),
+  @(9, 'Protect `main`, `archive/`, `salvage/`, platform-held work.', 'Protect only main.'),
+  @(15, 'Remove automated-away duties after exercised coverage.', 'Keep redundant duties forever.')
 )
 
 function Test-PlatformPolicy([string]$Skill) {
@@ -406,7 +336,7 @@ function Test-PlatformPolicy([string]$Skill) {
     }
     $script:assertions += 1
   }
-  $cycle = [regex]::Match($Skill, '(?ms)^## 3\..*?^7\. Backfill').Value
+  $cycle = [regex]::Match($Skill, '(?ms)^## 3\..*?(?=^## 4\.)').Value
   if (-not $cycle -or (Compact-Text $cycle).Contains('platform loops')) {
     throw 'ASSERTION FAILED: the product cycle must not supervise platform loops'
   }
@@ -414,7 +344,7 @@ function Test-PlatformPolicy([string]$Skill) {
 
 Test-PlatformPolicy $milestoneText
 Test-PlatformPolicy ($milestoneText.Replace(' ', '  '))
-Assert-Mutant 'platform-supervision-restored' { Test-PlatformPolicy ($milestoneText.Replace('6. Validate completed lanes and run independent review.', '6. Validate completed lanes and run independent review; supervise both platform loops as below before step 7.')) }
+Assert-Mutant 'platform-supervision-restored' { Test-PlatformPolicy ($milestoneText.Replace('7. Rebuild the live runnable frontier and backfill product capacity.', '7. Rebuild the frontier and supervise platform loops.')) }
 foreach ($rule in $platformRules) {
   $match = [regex]::Match($milestoneText, (([regex]::Escape($rule[1])) -replace '\\ ', '\s+'))
   Assert-Enforced $match.Success "platform negative control must change its boundary: $($rule[1])"
@@ -423,16 +353,16 @@ foreach ($rule in $platformRules) {
 }
 
 function Test-CapacityPolicy([string]$Milestone,[string]$Routing) {
-  foreach($text in @($Milestone,$Routing)) {
+  Assert-Enforced ((Compact-Text $Milestone).Contains("Reviewer: fresh lane/session, no author transcript/conversation state")) 'review independence remains fresh-session'
+  Assert-Enforced ((Compact-Text $Milestone).Contains("No family pairing, reviewer-history exclusion list or strict prelaunch review log.")) 'no redundant review ceremony'
+  Assert-Enforced (-not (Compact-Text $Milestone).Contains('prepared, prelogged, then launched')) 'core has no strict review launch ceremony'
+  foreach($text in @($Routing)) {
     Assert-Enforced ((Compact-Text $text).Contains('fresh lane and session with no shared transcript or conversation state')) 'review independence is a fresh lane/session, not a family exclusion'
     Assert-Enforced ((Compact-Text $text).Contains('capacityShadowFlip')) 'capacity shadow policy is explicit'
     # #9282: planning and review lanes are capacity-eligible; the role exemption is removed from both skills.
     Assert-Enforced (-not (Compact-Text $text).Contains('Review/planning, row 0')) 'capacity role exemption removed (#9282)'
-    Assert-Enforced ((Compact-Text $text).Contains('override-todd')) 'strict controller tuples bind override-todd'
-    Assert-Enforced ((Compact-Text $text).Contains('prepared, prelogged, then launched')) 'strict review prepare-prelog-launch order'
-    Assert-Enforced ((Compact-Text $text).Contains('strictPrelogV1')) 'strict review exact v1 prelog (#9382)'
-    Assert-Enforced ((Compact-Text $text).Contains('voids never-launched prelogs')) 'strict refusal void recovery (#9382)'
-    Assert-Enforced ((Compact-Text $text).Contains('`-Label` and `-ReviewerAttempt`')) 'strict recovery uses fresh label and reviewer attempt (#9382)'
+    Assert-Enforced ((Compact-Text $text).Contains('five-concept')) 'review receipts use five concepts'
+    Assert-Enforced (-not (Compact-Text $text).Contains('prepared, prelogged, then launched')) 'strict review launch ceremony removed'
   }
   Assert-Enforced ((Compact-Text $Routing).Contains('Codex [3,13,10,4]')) 'capacity Codex ordered prefix retained'
   Assert-Enforced (-not (Compact-Text $Routing).Contains('Claude [13,10,4,5]')) 'capacity Claude prefix superseded (#9282)'
@@ -445,9 +375,9 @@ function Test-CapacityPolicy([string]$Milestone,[string]$Routing) {
 }
 $routingSkill=Read-Strict 'controller-skills/model-routing/SKILL.md'
 Test-CapacityPolicy $milestoneText $routingSkill
-Assert-Mutant 'strict-prelog-hand-projection-restored' {Test-CapacityPolicy ($milestoneText.Replace('strictPrelogV1','strictTuple')) $routingSkill}
-Assert-Mutant 'strict-prelog-void-recovery-omitted' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('voids never-launched prelogs','refuses without recovery'))}
-Assert-Mutant 'capacity-fresh-session-omitted' {Test-CapacityPolicy ([regex]::Replace($milestoneText,'fresh\s+lane\s+and\s+session','same lane and session')) $routingSkill}
+Assert-Mutant 'strict-prelog-ceremony-restored' {Test-CapacityPolicy ($milestoneText + ' prepared, prelogged, then launched') $routingSkill}
+Assert-Mutant 'five-concept-receipt-omitted' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('five-concept','strict-tuple'))}
+Assert-Mutant 'capacity-fresh-session-omitted' {Test-CapacityPolicy ([regex]::Replace($milestoneText,'fresh lane/session','same lane and session')) $routingSkill}
 Assert-Mutant 'capacity-role-exemption-restored' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('lanes are eligible. Row 0, relaunches','lanes are eligible. Review/planning, row 0, relaunches'))}
 Assert-Mutant 'capacity-claude-prefix-restored' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('Codex [3,13,10,4]','Claude [13,10,4,5] and Codex [3,13,10,4]'))}
 Assert-Mutant 'capacity-fable-window-omitted' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('`modelLimits`, scope `Fable`, window `limit:2`','the Fable window'))}
@@ -463,38 +393,44 @@ Assert-Mutant 'fable-share-cap-restored' {Test-OrdinaryModelPolicy ($routingSkil
 Assert-Mutant 'fable-row-restriction-restored' {Test-OrdinaryModelPolicy ($routingSkill + ' Fable is eligible only for rows 7/14/15.')}
 Assert-Mutant 'third-model-authorship-restored' {Test-OrdinaryModelPolicy ($routingSkill + ' Authorship must use a third model.')}
 Assert-Mutant 'off-slot-reason-omitted' {Test-CapacityPolicy $milestoneText ([regex]::Replace($routingSkill,'Any lane\s+routed off its slot','A lane follows its slot'))}
-Assert-Mutant 'capacity-prepare-order-omitted' {Test-CapacityPolicy ([regex]::Replace($milestoneText,'prepared,\s+prelogged,\s+then\s+launched','launched, then prelogged')) $routingSkill}
-function Test-PacingPolicy([string]$Skill,[string]$Reducer) {
-  # #9316: section 10 states the pacing condition; capacity-pacing.ps1 is its runtime counterpart.
+Assert-Mutant 'capacity-strict-prelog-restored' {Test-CapacityPolicy ($milestoneText + ' prepared, prelogged, then launched') $routingSkill}
+$pacingRules = @(
+  'Evaluate each prepared fresh-lane route with `capacity-pacing.ps1`',
+  'Unknown advice or census means zero. No local burn or headroom math.',
+  'Provider `newLaneAllowance` is for this candidate only',
+  'Positive allowance and ready work calls for dispatch.',
+  'Require live unambiguous ownership, safe memory/verifier capacity, healthy queue/deploy.',
+  'the same request plus `-ExpectedPacedRoute` set to its `pacedRouteIdentity`',
+  'Declaration failures warn, never block.'
+)
+function Test-PacingPolicy([string]$Skill,[string]$Reference,[string]$Reducer) {
   $section=[regex]::Match($Skill,'(?ms)^## 10\.[^\r\n]*\r?\n(.*?)(?=^## \d+\.|\z)')
   Assert-Enforced $section.Success 'skill section 10 present'
-  $text=Compact-Text $section.Value
-  foreach($rule in @(
-      'run `capacity-pacing.ps1` once with the cycle''s `-NowUtc` and add no fresh lane on a provider beyond its `newLaneAllowance`; respect live quota windows for every model.',
-      'Relaunches, resumes, review of in-flight work and landing are not counted against it.',
-      'A zero allowance is a valid section 10 deferral reason, including in #9283''s spend mode.',
-      '`status: unknown` (an unreachable, malformed or stale status, or an unknown census) is zero allowance on every provider: pacing never authorizes dispatch on missing evidence.',
-      'less the 0.10 reserve',
-      'The pace target (`targetUnitsPerHour`) spends banked credits before they lapse; the pace budget (`paceBudget`) raises the headroom budget by at most two new lanes per run.',
-      'A positive allowance with ready work is a reason to dispatch, not a ceiling to stay under.',
-      'replaces the hand-read AgentPools dashboard routine of 4388/6101785942, which is superseded.')) {
-    Assert-Enforced ($text.Contains($rule,[StringComparison]::Ordinal)) "section 10 lacks pacing rule: $rule"
+  foreach($rule in @('"Fresh-lane pacing" in `references/lane-recovery.md`','AgentPools `/api/work`','Unknown advice or census means zero.')) {
+    Assert-Enforced ((Compact-Text $section.Value).Contains($rule,[StringComparison]::Ordinal)) "core pacing rule missing: $rule"
   }
-  foreach($needle in @("'capacity-pacing/v1'",'reserve = 0.10','claude = 0.015; codex = 0.009','minLaneHours = 24','windowHours = 168')) {
+  $referenceSection=[regex]::Match($Reference,'(?ms)^## Fresh-lane pacing\r?\n(.*?)(?=^## |\z)')
+  Assert-Enforced $referenceSection.Success 'named pacing reference section present'
+  $text=Compact-Text $referenceSection.Value
+  foreach($rule in $pacingRules) { Assert-Enforced ($text.Contains($rule,[StringComparison]::Ordinal)) "pacing rule missing: $rule" }
+  foreach($needle in @("'capacity-pacing/v1'",'/api/work','Get-AgentPoolsCandidateAdvice','Get-PacingCensus')) {
     Assert-Enforced ($Reducer.Contains($needle,[StringComparison]::Ordinal)) "capacity-pacing.ps1 lacks runtime counterpart: $needle"
   }
-  Assert-Enforced (-not $Reducer.Contains('[Math]::Floor($laneBudget / 2)',[StringComparison]::Ordinal)) 'Fable pacing reports only provider-window capacity'
+  Assert-Enforced ($Reducer -notmatch '/api/(?:status|summary)|Get-PacingBurn|Get-PacingAccountBudget|FableLaneBudget') 'pacing does not size lanes from local provider budgets'
 }
 $pacingReducer=Read-Strict 'capacity-pacing.ps1'
-Assert-Enforced ((Compact-Text (Read-Strict 'controller-skills/milestone-orchestrator/references/rule-provenance-v2.24.md')).Contains('supersedes 4388/6101785942',[StringComparison]::Ordinal)) 'release note names 4388/6101785942 as superseded for the rule-change row'
-Test-PacingPolicy $milestoneText $pacingReducer
-Assert-Mutant 'pacing-allowance-omitted' {Test-PacingPolicy ([regex]::Replace($milestoneText,'add no fresh\s+lane on a provider beyond its `newLaneAllowance`','add lanes freely')) $pacingReducer}
-Assert-Mutant 'pacing-deferral-omitted' {Test-PacingPolicy ([regex]::Replace($milestoneText,'A zero allowance is a valid section 10 deferral\s+reason','A zero allowance is advisory')) $pacingReducer}
-Assert-Mutant 'pacing-supersession-omitted' {Test-PacingPolicy ($milestoneText.Replace('4388/6101785942','4388/0')) $pacingReducer}
-Assert-Mutant 'pacing-unknown-authorizes' {Test-PacingPolicy ([regex]::Replace($milestoneText,'pacing never authorizes dispatch on missing\s+evidence','pacing may authorize dispatch on missing evidence')) $pacingReducer}
-Assert-Mutant 'pacing-reserve-drifted' {Test-PacingPolicy $milestoneText ($pacingReducer.Replace('reserve = 0.10','reserve = 0.05'))}
-Assert-Mutant 'pacing-credit-raise-omitted' {Test-PacingPolicy ([regex]::Replace($milestoneText,'(?s)The pace target\s+.*?per run\.','')) $pacingReducer}
-Assert-Mutant 'pacing-dispatch-duty-omitted' {Test-PacingPolicy ([regex]::Replace($milestoneText,'A positive allowance with ready work is a reason to dispatch,\s+not a ceiling to stay under\.','')) $pacingReducer}
+$pacingReference=Read-Strict 'controller-skills/milestone-orchestrator/references/lane-recovery.md'
+Assert-Enforced ((Compact-Text (Read-Strict 'docs/archive/milestone-orchestrator/rule-provenance-v2.24.md')).Contains('supersedes 4388/6101785942',[StringComparison]::Ordinal)) 'release note names 4388/6101785942 as superseded for the rule-change row'
+Test-PacingPolicy $milestoneText $pacingReference $pacingReducer
+Assert-Mutant 'pacing-reference-unlinked' {Test-PacingPolicy ($milestoneText.Replace('"Fresh-lane pacing"','"Lane recovery"')) $pacingReference $pacingReducer}
+foreach ($rule in $pacingRules) {
+  $pattern = ([regex]::Escape($rule)).Replace('\ ', '\s+')
+  $mutated = [regex]::Replace($pacingReference,$pattern,'MUTANT_REMOVED')
+  Assert-Enforced ($mutated -cne $pacingReference) 'pacing mutant changes its boundary'
+  Assert-Mutant "pacing:$rule" { Test-PacingPolicy $milestoneText $mutated $pacingReducer }
+}
+Assert-Mutant 'pacing-status-fallback-restored' {Test-PacingPolicy $milestoneText $pacingReference ($pacingReducer + ' /api/status')}
+Assert-Mutant 'pacing-census-omitted' {Test-PacingPolicy $milestoneText $pacingReference ($pacingReducer.Replace('Get-PacingCensus','MUTANT_OMITTED'))}
 # --- checkout identity and container bootstrap --------------------------------
 # One AGENTS.md serves both the product container (tag install target) and every
 # controller development checkout, so it must open by telling them apart.
@@ -549,6 +485,33 @@ function Test-ControllerSkillUndated([string]$Skill) {
   Assert-Enforced ($body -notmatch '\b\d{4}-\d{2}-\d{2}\b|\bTodd,\s+\d') 'controller-orchestrator body carries no dates or dated Todd attributions'
 }
 Test-ControllerSkillUndated $controllerSkill
+function Test-ControllerTestOnlyVerification([string]$Skill) {
+  $section = [regex]::Match($Skill, '(?ms)^### Test-only verification\r?\n(.*?)(?=^### |^## |\z)')
+  Assert-Enforced $section.Success 'test-only release scope is explicit'
+  $text = Compact-Text $section.Groups[1].Value
+  foreach ($required in @(
+    'affected tests, transitive consumers and relevant safety-boundary controls',
+    'not filenames alone', 'Unknown impact expands the verification scope.',
+    'Each selected identity must PASS on the published head.',
+    'A relevant failure or nonexecution blocks release',
+    'Applicable LOCAL_ONLY checks still need local proof',
+    'A test-only follow-up does not clear the remaining proof for a broader runtime feature.',
+    'Keep ordinary tests and relevant safety controls.',
+    'production or money safety, secrets, Todd-only authority, TCGplayer no-contact and no-credentials, paid or one-shot attempt limits',
+    'review, scan, release-tag and install safeguards'
+  )) {
+    Assert-Enforced ($text.Contains($required, [StringComparison]::Ordinal)) "test-only verification retains $required"
+  }
+  Assert-Enforced ((Compact-Text $Skill) -notmatch 'informational until its LOCAL_ONLY items are resolved') 'hosted proof is not deferred by unrelated portability'
+}
+Test-ControllerTestOnlyVerification $controllerSkill
+Assert-Mutant 'test-only-policy-section-removed' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('### Test-only verification', '### Verification details')) }
+Assert-Mutant 'test-only-selection-missing-transitive' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('transitive consumers', 'direct consumers')) }
+Assert-Mutant 'test-only-unknown-impact-downgraded' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('Unknown impact expands', 'Unknown impact narrows')) }
+Assert-Mutant 'test-only-relevant-failure-waived' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('nonexecution blocks release', 'nonexecution permits release')) }
+Assert-Mutant 'test-only-local-proof-omitted' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('still need local proof', 'need no local proof')) }
+Assert-Mutant 'test-only-broader-runtime-proof-waived' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('does not', 'does')) }
+Assert-Mutant 'test-only-safety-controls-omitted' { Test-ControllerTestOnlyVerification ($controllerSkill.Replace('Keep ordinary tests and relevant safety controls.', 'Keep selected tests.')) }
 # This loop decides fixes, repairs, reruns, sequencing and releases itself.
 function Test-ControllerOwnsDecisions([string]$Skill, [string]$Supervision) {
   $section = [regex]::Match($Skill, '(?ms)^## \d+\. Defects and rulings\r?\n(.*?)(?=^## |\z)')
@@ -638,11 +601,9 @@ $supervisionRules = @(
   'Criteria for retiring the host loop live in the platform roadmap.'
 )
 $milestonePlatformText = @(
-  '(?ms)^### Orchestration platform\r?\n.*?(?=^## )',
-  '(?ms)^`orchestrator-shared` Platform handoff decides.*?(?=\r?\n\r?\n)',
-  '(?ms)^Enqueue, repair, and landed-integration actions below never touch.*?(?=\r?\n\r?\n)',
-  '(?ms)^These reclamation rules never remove a worktree.*?(?=\r?\n\r?\n)'
+  '(?ms)^Apply `orchestrator-shared` Platform handoff before backfill\..*?(?=\r?\n\r?\n)'
 )
+
 $registerOwnership = 'ownership register|platform-owned|register edit|platform-handoff\.md'
 
 function Edit-Policy([string]$Text, [string]$Old, [string]$New) {
@@ -787,10 +748,10 @@ foreach ($entry in $supervisionHandoffMutants.GetEnumerator()) {
 }
 
 $milestonePlatformMutants = [ordered]@{}
-$milestonePlatformMutants['cycle-text-dated'] = Edit-Policy $milestoneText 'then hands off new ones.' 'then hands off new ones (2026-10-21).'
-$milestonePlatformMutants['selection-text-issue-number'] = Edit-Policy $milestoneText 'milestone membership never does.' 'milestone membership never does (#192).'
-$milestonePlatformMutants['landing-text-iss-identity'] = Edit-Policy $milestoneText 'the platform loop refreshes its own branch.' 'the platform loop refreshes its own branch (ISS-142).'
-$milestonePlatformMutants['reclamation-text-register'] = Edit-Policy $milestoneText 'until `orchestrator-shared` Platform handoff returns the issue.' 'until the ownership register changes.'
+$milestonePlatformMutants['cycle-text-dated'] = Edit-Policy $milestoneText 'before backfill.' 'before backfill (2026-10-21).'
+$milestonePlatformMutants['selection-text-issue-number'] = Edit-Policy $milestoneText 'Never operate' 'Never operate (#192)'
+$milestonePlatformMutants['landing-text-iss-identity'] = Edit-Policy $milestoneText 'held work;' 'held work (ISS-142);'
+$milestonePlatformMutants['reclamation-text-register'] = Edit-Policy $milestoneText 'unknown labels/return means retry.' 'unknown labels/return waits for ownership register.'
 foreach ($entry in $milestonePlatformMutants.GetEnumerator()) {
   Assert-Enforced ($entry.Value -cne $milestoneText) "milestone platform mutant changes the text: $($entry.Key)"
   Assert-Mutant "milestone-platform-$($entry.Key)" { Test-MilestonePlatformText $entry.Value }
@@ -848,7 +809,7 @@ Assert-Mutant 'controller-shared-pointer-deleted' { Test-SharedPointers $milesto
 Assert-Mutant 'milestone-product-only-deleted' { Test-SharedPointers ($milestoneText.Replace('Product loop only (Chase Sets delivery from the product container): ', '')) $controllerSkill }
 Assert-Mutant 'controller-loads-milestone' { Test-SharedPointers $milestoneText ($controllerSkill.Replace('Never load milestone-orchestrator; it is the product loop''s skill. ', '')) }
 
-Write-Output 'PASS 9737 AC5 pace-raise-pin=PASS dispatch-duty-pin=PASS mutants=2 survivors=0'
+Write-Output 'PASS work-advice pacing contract, fresh-lane dispatch duty and no local sizing fallback'
 Write-Output "PASS platform-supervision boundaries=$($platformRules.Count) whitespace-control=PASS"
 Write-Output "PASS platform-handoff shared-rules=$($handoffRules.Count) take-back-reasons=$($takeBackReasons.Count) supervision-rules=$($supervisionRules.Count) skill-files=$($skillFiles.Count) mutants=$handoffMutants survivors=0"
 Write-Output "PASS contract-enforcement files=$($hygieneFiles.Count) assertions=$($script:assertions) mutants=$($script:mutants) survivors=0"

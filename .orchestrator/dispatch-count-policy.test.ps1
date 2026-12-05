@@ -19,7 +19,7 @@ if ($ExpectedControllerHead) {
 }
 try {
 $runtime = Join-Path $ControllerRoot '.orchestrator'
-$query = Join-Path $runtime 'controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1'
+$query = Join-Path $runtime 'dispatch-count-history.ps1'
 if ($QueryScriptPath) { $query=$QueryScriptPath }
 $logger = Join-Path $runtime 'log-event.ps1'
 if ($LoggerScriptPath) { $logger=$LoggerScriptPath }
@@ -89,18 +89,18 @@ function Refused([scriptblock]$Body) {
 }
 function Test-Text([string]$Text) {
   $rules=@{
-    7=@('At 15 or more dispatches without any confirmed canonical landing', 'only at the pre-dispatch moment', 'query-ledgers.ps1 -DispatchIssue', 'Never sweep closed, tracking-only or non-candidate issues', 'The fourth-attempt step-back review remains independent of this count', 'route one independent step-back review under section 11')
-    11=@('Pending and final are once-only steady states', 'log-event.ps1 -DispatchDecision', 'CLAIMED', 'ACKNOWLEDGED', 'FINAL', 'APPLYING', 'APPLIED', 'never launch a second threshold decision', 'Replan is planning work, not another decision lane', 'counsel/operator gates and Todd-only authority remain binding', '`PARK` is refused.',
-      'The claim caller launches the decision lane once through `dispatch-lane.ps1 -Issue <issue> -LaneRole decision`.',
-      'The worktree leaf must equal the claimed `lane`, and the label must make the transcript equal the claimed `transcript`.',
-      'That launcher''s `watchdog-dispatch-routing/v2` row is the single issue-bearing dispatch row, and `ACKNOWLEDGED.dispatchReceiptIdentity` is its raw SHA256.',
-      'The host appends no other issue-bearing `kind=dispatch` row for that lane/transcript: no VERIFIED, attribution or backfill `-Issue` row.')
+    7=@('Same cause across three consecutive judged heads forces host step-back even if others shrink;',
+      'no independent step-back/threshold decision lane/permission receipt.',
+      'Never park by count or ask Todd for attempt ceilings.',
+      'Replacement never resets history or paid caps.')
+    11=@('Owner-authorized attempt/spend caps (zero without authority) survive every failure/replan/rename/ review/replacement.',
+      'Only limit owner may raise caps.')
   }
   foreach ($number in $rules.Keys) {
     $section=[regex]::Match($Text,"(?ms)^## $number\..*?(?=^## \d+\.|\z)").Value -replace '\s+',' '
     foreach ($rule in $rules[$number]) { if (-not $section.Contains($rule,[StringComparison]::Ordinal)) { return $false } }
   }
-  return $true
+  return $Text -notmatch 'At 15 or more dispatches|At every fourth counted implementation attempt|query-ledgers\.ps1 -DispatchIssue|log-event\.ps1 -DispatchDecision'
 }
 
 if (-not $RegressionOnly -or $RegressionOnly -ceq 'F1') {
@@ -128,9 +128,9 @@ Case 'F1-canonical-non-authority-rows' {
 if (-not $RegressionOnly -or $RegressionOnly -ceq 'F2') {
 Case 'F2-query-and-writer-parse-outside-synthetic-lock' {
   $isolated=Join-Path $scratch 'synthetic-runtime'
-  $scripts=Join-Path $isolated 'controller-skills/milestone-orchestrator/scripts'
+  $scripts=$isolated
   New-Item -ItemType Directory -Path $scripts -Force | Out-Null
-  Copy-Item -LiteralPath $query -Destination (Join-Path $scripts 'query-ledgers.ps1')
+  Copy-Item -LiteralPath $query -Destination (Join-Path $scripts 'dispatch-count-history.ps1')
   Copy-Item -LiteralPath $logger -Destination (Join-Path $isolated 'log-event.ps1')
   Copy-Item -LiteralPath (Join-Path $runtime 'routing-data.ps1') -Destination $isolated
   Copy-Item -LiteralPath (Join-Path $runtime 'orchestration-log-lock.psm1') -Destination $isolated
@@ -171,7 +171,7 @@ Case 'F2-query-and-writer-parse-outside-synthetic-lock' {
     try {
       [void]$shell.AddScript({param($root,$path,$mode,$payload)
         if($mode -clike 'query*') {
-          & (Join-Path $root 'controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1') -DispatchIssue 908527 -DispatchCandidateState open -DispatchAuthority clear -DispatchLogPath $path -RuntimeRoot $root
+          & (Join-Path $root 'dispatch-count-history.ps1') -DispatchIssue 908527 -DispatchCandidateState open -DispatchAuthority clear -DispatchLogPath $path -RuntimeRoot $root
         } else {
           & (Join-Path $root 'log-event.ps1') -Log dispatch -Kind decision-filed -Issue 908527 -DispatchDecision $payload -OutFile $path -NoBoard
         }
@@ -369,19 +369,19 @@ Case 'dispatch-incomplete-history-controls' {
 }
 Case 'dispatch-policy-and-guard-omission-mutants' {
   $text=[IO.File]::ReadAllText($skillPath)
-  Assert-Policy (Test-Text $text) 'sections 7/11 must bind real query and lifecycle'
-  foreach($clause in @('At 15 or more dispatches without any confirmed canonical landing','Pending and final are once-only steady states')) {
-    Assert-Policy (-not (Test-Text ($text.Replace($clause,'')))) "policy omission killed: $clause"
+  Assert-Policy (Test-Text $text) 'sections 7/11 retire count-based admission while preserving hard limits'
+  foreach($clause in @('no independent step-back/threshold decision lane/permission receipt.','Only limit owner may raise caps.')) {
+    Assert-Policy (-not (Test-Text ([regex]::Replace($text,([regex]::Escape($clause)).Replace('\ ', '\s+'),'')))) "policy omission killed: $clause"
     Write-Output "KILLED policy: $clause"
   }
 }
-Case 'F4-launcher-row-policy-omission-mutant' {
+Case 'legacy-history-policy-omission-mutant' {
   $text=[IO.File]::ReadAllText($skillPath)
-  $clause='The claim caller launches the decision lane once through'
-  $changed=$text.Replace($clause,'')
-  Assert-Policy ($changed -cne $text) 'launcher-row policy omission target exists'
-  Assert-Policy (-not (Test-Text $changed)) 'launcher-row policy omission must fail Test-Text'
-  Write-Output 'KILLED policy: launcher-row sentence'
+  $clause='Replacement never resets history or paid caps.'
+  $changed=[regex]::Replace($text,([regex]::Escape($clause)).Replace('\ ', '\s+'),'')
+  Assert-Policy ($changed -cne $text) 'legacy-history policy omission target exists'
+  Assert-Policy (-not (Test-Text $changed)) 'legacy-history policy omission must fail Test-Text'
+  Write-Output 'KILLED policy: legacy-history sentence'
 }
 if (-not $SkipMutants -and $script:failures -eq 0) {
   Case 'dispatch-scripted-guard-omission-mutants' {

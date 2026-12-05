@@ -12,16 +12,6 @@
       "callSha256": "24d468d5ca2aa81e68148aa75c46f9a9d21c06e5b8cafbcae8b5f7a68b60ec5d"
     },
     {
-      "path": ".orchestrator/capacity-pacing.ps1",
-      "scope": "Get-PacingLaneHours",
-      "api": "read-dispatchledgerlines",
-      "ordinal": 1,
-      "mode": "one-pass-snapshot",
-      "projection": "captured-lines",
-      "peakEnvelope": "captured-history",
-      "callSha256": "1deb94e6ee220a97b61fe379fc45c45e8e3845e36cea5fb12da68b0cc3cd0846"
-    },
-    {
       "path": ".orchestrator/cleanup-orphan-worktree-dirs.ps1",
       "scope": "Get-ReclamationDispatch",
       "api": "read-dispatchledgerlines",
@@ -42,36 +32,6 @@
       "callSha256": "f7645b68344e9b28ab6ad66e73f73b15c45b748121ca15420b745271b306591c"
     },
     {
-      "path": ".orchestrator/controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1",
-      "scope": "Read-DispatchCountHistory",
-      "api": "read-dispatchcounthistory",
-      "ordinal": 1,
-      "mode": "one-pass-stream",
-      "projection": "dispatch-count/v1",
-      "peakEnvelope": "parsed-history",
-      "callSha256": "323f15ff25457da042aa0fd1163c69f82840e35142b36cd577adbaeffec38b47"
-    },
-    {
-      "path": ".orchestrator/controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1",
-      "scope": "<script>",
-      "api": "read-dispatchcounthistory",
-      "ordinal": 1,
-      "mode": "one-pass-stream",
-      "projection": "dispatch-count/v1",
-      "peakEnvelope": "parsed-history",
-      "callSha256": "2488820f73cbbe241de4e03ff910bf34c2d5324195cd60a83beed4ccb86fc3cc"
-    },
-    {
-      "path": ".orchestrator/controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1",
-      "scope": "<script>",
-      "api": "read-exactheadreviewhistory",
-      "ordinal": 1,
-      "mode": "one-pass-stream",
-      "projection": "dispatch-count/v1",
-      "peakEnvelope": "parsed-history",
-      "callSha256": "7de467c34094b7e12b8af4cafd343053ab929878260282c6770136da215c678f"
-    },
-    {
       "path": ".orchestrator/cost-harvest.ps1",
       "scope": "Get-DispatchModels",
       "api": "read-dispatchledgerlines",
@@ -82,14 +42,24 @@
       "callSha256": "04f4ec2bb488960befbca7ebae1ddb6353dce80571c3919e10d66db67bce99c7"
     },
     {
-      "path": ".orchestrator/digest-publish.ps1",
-      "scope": "Read-DigestRows",
-      "api": "read-dispatchledgerlines",
+      "path": ".orchestrator/dispatch-count-history.ps1",
+      "scope": "<script>",
+      "api": "read-dispatchcounthistory",
       "ordinal": 1,
-      "mode": "one-pass-snapshot",
-      "projection": "captured-lines",
-      "peakEnvelope": "captured-history",
-      "callSha256": "8275497c8e0b74b2b817bc6c2d60995bf93856b23e5d6ef5c069da40d6ef775a"
+      "mode": "one-pass-stream",
+      "projection": "dispatch-count/v1",
+      "peakEnvelope": "parsed-history",
+      "callSha256": "2488820f73cbbe241de4e03ff910bf34c2d5324195cd60a83beed4ccb86fc3cc"
+    },
+    {
+      "path": ".orchestrator/dispatch-count-history.ps1",
+      "scope": "Read-DispatchCountHistory",
+      "api": "read-dispatchcounthistory",
+      "ordinal": 1,
+      "mode": "one-pass-stream",
+      "projection": "dispatch-count/v1",
+      "peakEnvelope": "parsed-history",
+      "callSha256": "03a9cfcabc752dd0643e0a8e0ec5db2c0091e6a78ca86c4507a7e2485ff899f1"
     },
     {
       "path": ".orchestrator/dispatch-history-checkpoint.psm1",
@@ -100,16 +70,6 @@
       "projection": "dispatch-count/v1",
       "peakEnvelope": "projection+delta",
       "callSha256": "0785db856204fc65116eeca3e31860319d8c6bb9ca9bcf5136523b42244daa52"
-    },
-    {
-      "path": ".orchestrator/dispatch-lane.ps1",
-      "scope": "<script>",
-      "api": "read-exactheadreviewhistory",
-      "ordinal": 1,
-      "mode": "one-pass-stream",
-      "projection": "dispatch-count/v1",
-      "peakEnvelope": "parsed-history",
-      "callSha256": "e0a4524e78fb1457ad463d890927e2312bc501fa74336cd3aa9a27710fd9ca46"
     },
     {
       "path": ".orchestrator/dispatch-ledger-reader.psm1",
@@ -189,7 +149,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe"
+      "callSha256": "1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1"
     },
     {
       "path": ".orchestrator/landed-integration-dispatch.ps1",
@@ -199,7 +159,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe"
+      "callSha256": "1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1"
     },
     {
       "path": ".orchestrator/landed-integration-dispatch.ps1",
@@ -209,7 +169,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe"
+      "callSha256": "1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1"
     },
     {
       "path": ".orchestrator/landed-integration-evidence.psm1",
@@ -229,7 +189,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "45a619348756b9d7affbc1ce03977d7704d384cea56d3ffd3577f9c08c22c5ba"
+      "callSha256": "3e1d264bea9506cd5fb730a9ea1ecaf9cc5cd813c1ffdc3da5fce04a86224a62"
     },
     {
       "path": ".orchestrator/landing-preflight.ps1",
@@ -239,7 +199,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "45a619348756b9d7affbc1ce03977d7704d384cea56d3ffd3577f9c08c22c5ba"
+      "callSha256": "3e1d264bea9506cd5fb730a9ea1ecaf9cc5cd813c1ffdc3da5fce04a86224a62"
     },
     {
       "path": ".orchestrator/landing-preflight.ps1",
@@ -249,7 +209,37 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "45a619348756b9d7affbc1ce03977d7704d384cea56d3ffd3577f9c08c22c5ba"
+      "callSha256": "3e1d264bea9506cd5fb730a9ea1ecaf9cc5cd813c1ffdc3da5fce04a86224a62"
+    },
+    {
+      "path": ".orchestrator/landing-preflight.ps1",
+      "scope": "Invoke-StandingRepairReservation",
+      "api": "read-exactheadreviewhistory",
+      "ordinal": 1,
+      "mode": "one-pass-stream",
+      "projection": "dispatch-count/v1",
+      "peakEnvelope": "parsed-history",
+      "callSha256": "3ec1e1d09d272fa961777c48324d0c4a3444d0357818ead279b252a1430c5009"
+    },
+    {
+      "path": ".orchestrator/landing-preflight.ps1",
+      "scope": "Save-ConfirmedQueueSource",
+      "api": "read-exactheadreviewhistory",
+      "ordinal": 1,
+      "mode": "one-pass-stream",
+      "projection": "dispatch-count/v1",
+      "peakEnvelope": "parsed-history",
+      "callSha256": "c8671a34fcc1e157a99695918894dc4956d36fa2f7407386883ed6fffc5d8139"
+    },
+    {
+      "path": ".orchestrator/landing-preflight.ps1",
+      "scope": "Save-ConfirmedQueueSource",
+      "api": "read-exactheadreviewhistory",
+      "ordinal": 2,
+      "mode": "one-pass-stream",
+      "projection": "dispatch-count/v1",
+      "peakEnvelope": "parsed-history",
+      "callSha256": "c8671a34fcc1e157a99695918894dc4956d36fa2f7407386883ed6fffc5d8139"
     },
     {
       "path": ".orchestrator/lane-stall-watchdog.ps1",
@@ -379,7 +369,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "3a91214d287af4b22f7ac15bcee0cf613238c9aefbe4fd8d4594cbe8902e1e46"
+      "callSha256": "9268876a48d7970683f27160d17c80f63d96f8a09e886b910cffcb47b47b9593"
     },
     {
       "path": ".orchestrator/log-event.ps1",

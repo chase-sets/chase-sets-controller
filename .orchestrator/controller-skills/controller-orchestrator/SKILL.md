@@ -3,7 +3,7 @@ name: controller-orchestrator
 description: Run the chase-sets controller loop - improve and release the orchestration controller (the .orchestrator runtime, the milestone-orchestrator and model-routing skills), own the orchestration-platform migration, and work routing, velocity and capacity, without taking capacity the product loop needs. Use in the controller dev container for controller code, controller releases, the controller issue backlog, or platform supervision.
 ---
 
-# Controller Orchestrator (v1.3, 2026-10-19)
+# Controller Orchestrator (v1.4, 2026-11-13)
 
 Read `orchestrator-shared` first (`~/.claude/skills/orchestrator-shared/SKILL.md`); its contract applies here and is not restated.
 
@@ -46,9 +46,23 @@ dispatch, release or escaped defect to `state/ledger.jsonl` with `ts`,
 
 ## 4. Capacity: product first
 
-Before dispatching, read `http://127.0.0.1:8318/api/summary`. Run controller
-lanes only on capacity the product loop is not using or cannot use before the
-window resets. Never take the heavy verifier slot (`controller-verify-lock.d`
+Before starting model work, read `GET http://127.0.0.1:8318/api/work` and
+follow the workstation's AgentPools work-advice rules. AgentPools advises;
+the controller decides and keeps product first. For a fresh scaling candidate,
+check `capacity-pacing.ps1` with `-CandidateProject chase-sets-controller`,
+`-CandidateKind controller-lane` and the prepared route's exact
+`-CandidateModel` and `-CandidateEffort`. Require its candidate
+provider/model/effort and `registryAuthorityDigest` to match `-PrepareRoute`
+(digest under `routing`), and that provider's `newLaneAllowance` to be positive.
+Launch the same request with `-ExpectedPacedRoute` set to the prepared
+`pacedRouteIdentity`; on `PACED_ROUTE_CHANGED`, prepare and pace again before
+retrying. Reviews and resumes are backfill, not fresh-lane scaling.
+`dispatch-lane.ps1` declares each acknowledged model child under
+`chase-sets-controller`, attaches the root session and ends the same launch
+ID. Do not post a second declaration for a dispatched lane. Declaration
+failures warn, never block. Run controller lanes only on capacity the
+product loop is not using or cannot use before the window resets. Never take
+the heavy verifier slot (`controller-verify-lock.d`
 or `verify-lock.d`) while a product lane holds or is queued for it, never
 reclaim either slot, and never terminate a worker you did not start. A full
 controller battery runs only in a window with no product heavy work queued.
@@ -56,14 +70,23 @@ controller battery runs only in a window with no product heavy work queued.
 ## 5. Change and release
 
 1. Branch `codex/<topic>` from `origin/main` in `controller/`.
-2. Make the change. Run the changed tests and every test that reads a changed
-   file with `tools/run-tests.ps1` (pass the list via `pwsh -Command`). Use the
-   battery (`controller-release-battery.ps1`) only when the change touches
-   shared runtime that many tests read; tests that read private container
-   history run with `GIT_ALTERNATE_OBJECT_DIRECTORIES` set to the container's
-   `.git/objects` (read-only; never fetch private history into this clone).
-3. Get one independent review for a non-trivial change (another model family
-   where available). Mechanical findings are fixed directly.
+2. Make the change. Hosted CI on the published head is the proof. Select the
+   changed tests and every test that reads a changed file. Size local checks
+   to the blast radius, using `tools/run-tests.ps1` (pass the list via
+   `pwsh -Command`), not a mandatory local full rerun. Use the battery
+   (`controller-release-battery.ps1`) when changed shared runtime needs broad
+   coverage. Tests that need private container history use
+   `GIT_ALTERNATE_OBJECT_DIRECTORIES` set to the container's `.git/objects`
+   (read-only; never fetch private history into this clone).
+3. Get one focused review from a fresh session that did not author the change.
+   Model-family pairing and strict dispatch prelogs are not required. Record
+   only the PR, reviewed head, reviewer model, verdict and finding counts.
+   A controller review launch supplies `-LaneRole review -ReviewTarget controller
+   -Issue <positive issue>` for capacity attribution, not as receipt fields.
+   Later changed bytes receive a delta review, not another complete sweep.
+   The latest valid review of the current head supersedes an older non-PASS;
+   never make a tree-identical recut just to escape a receipt. Mechanical
+   findings are fixed directly.
 4. Scan the release tree: `git archive <sha>` to a new directory under
    `D:\Users\ToddS\Source\Repos\chase-sets-controller-split-scan\`, then
    `gitleaks dir <dir> --redact --no-banner --exit-code 0 --report-format json
@@ -88,9 +111,27 @@ controller battery runs only in a window with no product heavy work queued.
    retries next cycle). Any other refused or failed install the product loop
    reports is a controller defect.
 
-Tags older than `controller-v2.116` cannot be installed by tag. Hosted CI
-(`controller-battery.yml`) is informational until its LOCAL_ONLY items are
-resolved; it is not a release gate.
+Tags older than `controller-v2.116` cannot be installed by tag.
+
+### Test-only verification
+
+For a test-only change, select affected tests, transitive consumers and relevant
+safety-boundary controls; do not require an unrelated full battery. Select by
+the behavior changed, not filenames alone: include production paths whose
+verification could be weakened. Unknown impact expands the verification scope.
+Record the selection and actual results on the PR, including unexecuted checks.
+Each selected identity must PASS on the published head. A relevant failure or
+nonexecution blocks release; never hide it or weaken a check merely for a pass.
+Applicable LOCAL_ONLY checks still need local proof; unrelated LOCAL_ONLY
+portability work is not a prerequisite. Hosted per-identity results are proof:
+an aggregate incomplete status from unselected items is not a full-battery PASS
+and does not negate passing selected items. A test-only follow-up does not
+clear the remaining proof for a broader runtime feature.
+
+Keep ordinary tests and relevant safety controls. This rule never waives
+production or money safety, secrets, Todd-only authority, TCGplayer no-contact
+and no-credentials, paid or one-shot attempt limits, or the review, scan,
+release-tag and install safeguards above. It adds no release tier or receipt.
 
 ### WorkspaceDbTest contract
 

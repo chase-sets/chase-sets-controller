@@ -21,20 +21,27 @@ $value='dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $Path'
 try {
   [void][IO.Directory]::CreateDirectory((Join-Path $root '.orchestrator'))
   $dispatch=Join-Path $root 'dispatch-log.jsonl';$receipt=Join-Path $root 'receipt.json'
-  [IO.File]::WriteAllText($dispatch,'not-json')
+  [IO.File]::WriteAllText($dispatch,'{"activeLanes":[],"health":{"status":"ok"}}')
   [IO.File]::WriteAllText($receipt,'receipt-value')
   $tokens=$null;$errors=$null
   $pacing=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'capacity-pacing.ps1'),[ref]$tokens,[ref]$errors)
   if ($errors.Count) { throw 'pacing source does not parse' }
   $roles=& {
-    foreach ($name in @('Read-PacingStatus','Get-PacingCensus')) {
+    . (Join-Path $PSScriptRoot 'agentpools-work-advice.ps1')
+    foreach ($name in @('Read-PacingAdvice','Get-PacingCensus','Get-PacingCensusField')) {
       $definition=@($pacing.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true))
       if ($definition.Count -ne 1) { throw "pacing definition missing: $name" }
       . ([scriptblock]::Create($definition[0].Extent.Text))
     }
-    [pscustomobject]@{status=(Read-PacingStatus $dispatch '' ([datetimeoffset]::UtcNow));census=(Get-PacingCensus $dispatch '' '' @{})}
+    $safePath=Join-Path $root 'pacing-fixture.json'
+    [IO.File]::Copy($dispatch,$safePath)
+    [pscustomobject]@{
+      advice=(Read-PacingAdvice $dispatch);census=(Get-PacingCensus $dispatch '' '' @{})
+      allowedAdvice=(Read-PacingAdvice $safePath);allowedCensus=(Get-PacingCensus $safePath '' '' @{})
+    }
   }
-  if ($roles.status.reason -cne 'STATUS_UNREACHABLE' -or $roles.census.reason -cne 'CENSUS_UNAVAILABLE:DISPATCH_LEDGER_OWNER_REQUIRED') { throw 'actual pacing fixture readers did not refuse the canonical path before JSON/native access' }
+  if ($roles.advice.reason -cne 'WORK_ADVICE_UNREACHABLE' -or $roles.census.reason -cne 'CENSUS_UNAVAILABLE' -or
+      $roles.allowedAdvice.reason -or $roles.allowedCensus.reason) { throw 'actual pacing fixture readers must accept identical non-ledger bytes but refuse the canonical path' }
   $script:pathConversions=0
   $script:receiptValue=$receipt;$script:dispatchValue=$dispatch
   $changing=[pscustomobject]@{}

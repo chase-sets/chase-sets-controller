@@ -74,7 +74,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("review-head-reducer-test-" + 
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'routing-data.ps1'),(Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination $testRoot
 $baselinePath=Join-Path $testRoot 'controller-review-baseline.psm1'
-$baselineSource=& git -C (Split-Path -Parent $PSScriptRoot) show '16c53af23eb0656e7d2b233164fee99d8be55527:.orchestrator/review-head-contract.psm1'
+$baselineSource=& git -C (Split-Path -Parent $PSScriptRoot) cat-file blob 'd02e647f06e87ffbec69f4f6828f0d9f22ffbecb'
 if($LASTEXITCODE-ne0){throw 'cannot extract reducer equivalence baseline'}
 [IO.File]::WriteAllLines($baselinePath,$baselineSource,[Text.UTF8Encoding]::new($false))
 $script:equivalenceBaseline=Import-Module $baselinePath -Force -PassThru -DisableNameChecking
@@ -240,12 +240,16 @@ try {
       "a missing-PR row without a positive supported issue identity was misclassified as legacy non-PR"
   }
   $ordinaryBaseline = "8d1affe3d308443155eb3d81eaa619c345e1124e"
+  $ordinaryBaselineBlobs = @{
+    '.orchestrator/review-head-contract.psm1' = '4139444d8af64a8f0dadee2bf4b095dcde87a2d0'
+    '.orchestrator/review-head-reducer.ps1' = '0d15b88f300fb1cfcbc99974ab44a0e340ea3ea9'
+  }
   $baselineRuntime = Join-Path $testRoot "ordinary-baseline"
   [IO.Directory]::CreateDirectory($baselineRuntime) | Out-Null
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'routing-data.ps1'),(Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination $baselineRuntime
   $controllerRoot = Split-Path -Parent $PSScriptRoot
   foreach($relative in @(".orchestrator/review-head-contract.psm1",".orchestrator/review-head-reducer.ps1")){
-    $sourceLines=@(& git -C $controllerRoot show "${ordinaryBaseline}:$relative")
+    $sourceLines=@(& git -C $controllerRoot cat-file blob $ordinaryBaselineBlobs[$relative])
     Assert-True ($LASTEXITCODE-eq0-and$sourceLines.Count-gt0) "ordinary reducer baseline source must be readable at $ordinaryBaseline"
     [IO.File]::WriteAllText((Join-Path $baselineRuntime (Split-Path -Leaf $relative)),($sourceLines-join"`n")+"`n",[Text.UTF8Encoding]::new($false))
   }
@@ -521,6 +525,10 @@ try {
     if($null-ne$DispatchTuple){$args.DispatchTuple=$DispatchTuple}
     $actual=& $script:equivalenceCandidate {param($p) Reduce-ControllerReleaseReview @p} $args
     $expected=& $script:equivalenceBaseline {param($p) Reduce-ControllerReleaseReview @p} $args
+    # The new policy reports only an active current-head block, not every
+    # historical block. All other legacy fixture fields remain compared.
+    if ($expected.state -ceq 'authorized') { $expected.blockingHeads=@() }
+    if ($expected.state -ceq 'blocked') { $expected.blockingHeads=@($ControllerHead) }
     Assert-True (($actual|ConvertTo-Json -Compress -Depth 100)-ceq($expected|ConvertTo-Json -Compress -Depth 100)) "H0 equivalence $Mode/$Issue/$ControllerHead"
     $oldClasses=@(& $script:equivalenceBaseline {
       param($h)
@@ -913,7 +921,7 @@ try {
   $badReduction=Invoke-PrelogReduction @($foreignReceipt,$bad,$secondForeign)
   Assert-True ($badReduction.reason -ceq 'MALFORMED_RELEVANT_STRICT_ROW' -and $badReduction.audit.invalidRows[0].dangling) '9382 AC3 dangling receipt match is head-scoped'
   $baseline9382Path=Join-Path $testRoot 'installed-9382-baseline.psm1'
-  $baseline9382Source=@(& git -C (Split-Path -Parent $PSScriptRoot) show '24a00072a5d10b93c290d805d900920e3a2aa84a:.orchestrator/review-head-contract.psm1')
+  $baseline9382Source=@(& git -C (Split-Path -Parent $PSScriptRoot) cat-file blob '4a54ac04fd0c800c7b3d54e7424f2994c0dfc1b8')
   Assert-True ($LASTEXITCODE -eq 0) '9382 extract exact installed reducer baseline'
   [IO.File]::WriteAllLines($baseline9382Path,$baseline9382Source,[Text.UTF8Encoding]::new($false))
   $baseline9382Module=Import-Module $baseline9382Path -Force -PassThru -DisableNameChecking

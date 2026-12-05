@@ -439,21 +439,21 @@ function Invoke-ReaderInventory {
   $fixtures=@{
     # 3338: the #99 sampler-transition-pause pre-fix Get-Content sampler (RED control).
     'controller-release-battery.test.ps1'=@(1016,1025,1035,1054,1669,2004,3338)
-    'heavy-admission-preload.test.ps1'=@(128,613,642,750,1044,1050,1143,1200,1347,1394,1914,1918)
-    'heavy-slot.test.ps1'=@(95,98,121,1893,2219,2396)
+    'heavy-admission-preload.test.ps1'=@(176,629,658,766,1060,1066,1159,1216,1363,1410,1950,1954)
+    'heavy-slot.test.ps1'=@(97,100,123,1916,2243,2420)
     # install-controller-skills.ps1 reads the installed release record, not heavy
     # owner state; the test-file sites compare fixture-retained owner bytes.
     'install-controller-skills.ps1'=@(146)
-    'install-controller-skills.test.ps1'=@(209,226,231,262,366,387,401)
+    'install-controller-skills.test.ps1'=@(234,251,256,287,393,414,428,854,855,860)
     # Complete current-site table for the combined head.  These are fixture
     # observations of retained owner bytes, not production publication.
-    'invoke-heavy-verifier.test.ps1'=@(423,743,1308,1355,1367,1416,1420,1431,1456,1538,1552,1763,2159,2239,2249,2263,2558,2563,2582,2588,2815,2822,2834,2837,2847,2858,2880,2885,2897,2902,2919,2933)
-    'long-product-gate.test.ps1'=@(211,218,234,874)
-    'host-heavy-verifier.test.ps1'=@(1279)
+    'invoke-heavy-verifier.test.ps1'=@(426,746,1311,1358,1370,1419,1423,1434,1459,1541,1555,1766,2162,2242,2252,2266,2561,2566,2585,2591,2818,2825,2837,2840,2850,2861,2883,2888,2900,2905,2922,2936)
+    'long-product-gate.test.ps1'=@(215,222,238,878)
+    'host-heavy-verifier.test.ps1'=@(1282)
     # Immutable fixture priority-launch metadata, not a live owner snapshot.
     'lane-priority.test.ps1'=@(41)
     'invoke-fleet-exclusive-gate.test.ps1'=@(313,314)
-    'landed-integration-dispatch.test.ps1'=@(543)
+    'landed-integration-dispatch.test.ps1'=@(572)
     'interrupted-integration-test-support.ps1'=@(1006)
     'landed-integration-evidence-test-support.ps1'=@(245)
     'landed-integration-r3.test.ps1'=@(52)
@@ -462,10 +462,12 @@ function Invoke-ReaderInventory {
     'product-census-budget.test.ps1'=@(397,456,510,549)
     # Source-conservation checker reads a synthetic ownership path for its
     # static contract; it is not a production owner publication reader.
-    'controller-ci-coverage.check.ps1'=@(143)
+    'controller-ci-coverage.check.ps1'=@(156)
     # Exact native-expression baselines in the battery boundary fixture, not
     # executed reads of a production owner record.
     'ledger-reader-battery-paths.test.ps1'=@(27,28)
+    # Disposable owner file stays untouched by the memory decoder control.
+    'ledger-reader-memory-value.test.ps1'=@(222)
   }
   foreach($name in $fixtures.Keys) {
     $lines=(Read-Source $name)-split "`n"
@@ -473,10 +475,10 @@ function Invoke-ReaderInventory {
       $table.Add(@{site="${name}:$line";api=$lines[$line-1].Trim();shareBefore='unchanged fixture API';shareAfter='unchanged';decoder='unchanged fixture decoder';callers='fixture-local assertion/observation';owner='fixture-only: synthetic lock or retained-byte assertion, not production publication'})
     }
   }
-  foreach($line in @(5,1136)) {
+  foreach($line in @(8,1139)) {
     $table.Add(@{site="host-heavy-verifier.test.ps1:$line";api=($sources['host-heavy-verifier.test.ps1']-split "`n")[$line-1].Trim();shareBefore='1/3/libuv';shareAfter='unchanged';decoder='unchanged';callers='interruption / teardown / embedded Node';owner='#9624, deliberately not converted'})
   }
-  foreach($line in @(374,387,446,477,478,507,515,527,546,547,556,559,667,750,753,764,938,939,965,967)) {
+  foreach($line in @(377,390,449,480,481,510,518,530,549,550,559,562,670,753,756,767,941,942,968,970)) {
     $table.Add(@{site="host-heavy-verifier.test.ps1:$line";api=($sources['host-heavy-verifier.test.ps1']-split "`n")[$line-1].Trim();shareBefore='Python read_text/read_bytes or pipe read';shareAfter='unchanged';decoder='unchanged Python decoder';callers='embedded native fixture setup / proc observation / pipe transport';owner='#9624; non-heavy-owner fixture/proc/transport reads, explicitly retained'})
   }
   $table.Add(@{site='controller-install-lock.psm1:234';api='File.Open / MemoryStream (snapshot copies bytes once)';shareBefore='new in #207';shareAfter=7;decoder='strict UTF8, no BOM / ConvertFrom-Json';callers='Get-ControllerInstallOwnerSnapshot / Invoke-ReclaimableControllerVerifyOwner';owner='#207 installer dead-owner reclaim (#210)'})
@@ -497,7 +499,7 @@ function Invoke-ReaderInventory {
   $stalePinMutant=$fixtures.Clone(); $stalePinMutant['install-controller-skills.ps1']=@(137,138)
   Assert-Owner ((@(& $findStale $stalePinMutant)) -ccontains 'install-controller-skills.ps1:137') 'stale fixture pin control is RED'
   # Pinned historical fixture bytes (fixtures/historical-*/README.md blob pins)
-  # are only copied into synthetic temp roots by New-HistoricalDispatchFixture.
+  # are only copied into synthetic temp roots by historical fixture loaders.
   # Their sites are keyed by repository-relative path, so a historical opener
   # can never borrow the classification of a current file with the same name
   # and line. Each pinned site must still name a discovered opener.
@@ -512,6 +514,9 @@ function Invoke-ReaderInventory {
     '.orchestrator/fixtures/historical-b3b4ac2/.orchestrator/landed-integration-evidence.psm1'=@(924)
     '.orchestrator/fixtures/historical-f67fc96a/.orchestrator/dispatch-ownership.ps1'=@(278)
     '.orchestrator/fixtures/historical-f67fc96a/.orchestrator/invoke-heavy-verifier.ps1'=@(474,745,792)
+    '.orchestrator/fixtures/historical-census-before-7958/.orchestrator/heavy-nested-owner.cs'=@(900,939)
+    '.orchestrator/fixtures/historical-census-before-7958/.orchestrator/invoke-heavy-verifier.ps1'=@(433,704,751)
+    '.orchestrator/fixtures/historical-current-binding/.orchestrator/invoke-heavy-verifier.ps1'=@(433,704,751)
   }
   function Get-ReaderSiteKey([string]$Relative,[int]$Line) {
     if($Relative -clike '.orchestrator/fixtures/historical-*/*'){ return "${Relative}:$Line" }
@@ -535,7 +540,8 @@ function Invoke-ReaderInventory {
     $lines=[IO.File]::ReadAllLines((Join-Path $root $relative))
     foreach($line in $historicalSites[$relative]) {
       $key=Get-ReaderSiteKey $relative $line
-      $table.Add(@{site=$key;api=$lines[$line-1].Trim();shareBefore='pinned historical bytes';shareAfter='unchanged';decoder='unchanged historical decoder';callers='New-HistoricalDispatchFixture copy into a synthetic temp root';owner="pinned historical fixture bytes (blob $($pin[0])), never live publication"})
+      $caller=if($fixtureRoot -ceq '.orchestrator/fixtures/historical-census-before-7958'){'Read-CensusBaselineFixture copy into a synthetic temp root'}elseif($fixtureRoot -ceq '.orchestrator/fixtures/historical-current-binding'){'Read-CurrentBindingFixture copy into a synthetic temp root'}else{'New-HistoricalDispatchFixture copy into a synthetic temp root'}
+      $table.Add(@{site=$key;api=$lines[$line-1].Trim();shareBefore='pinned historical bytes';shareAfter='unchanged';decoder='unchanged historical decoder';callers=$caller;owner="pinned historical fixture bytes (blob $($pin[0])), never live publication"})
       $classified[$key]=$true
     }
   }

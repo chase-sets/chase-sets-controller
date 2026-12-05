@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -DisableNameChecking
 if($CheckpointOnly){Import-Module (Join-Path $PSScriptRoot 'dispatch-history-checkpoint.psm1') -DisableNameChecking}
-. (Join-Path $PSScriptRoot 'controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1') -Library -RuntimeRoot $PSScriptRoot
+. (Join-Path $PSScriptRoot 'dispatch-count-history.ps1') -Library -RuntimeRoot $PSScriptRoot
 $temporary=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $root=Join-Path $temporary ('dispatch-history-large-'+[guid]::NewGuid().ToString('N'))
 $failures=[Collections.Generic.List[string]]::new()
@@ -42,7 +42,7 @@ function Read-LargeHistory([string]$Reader,[string]$Path,[switch]$RequireTermina
       }
       return $history
     }
-    'query' { Read-DispatchCountHistory -Path $Path -RequireTerminated:$RequireTerminated }
+    'query' { Read-DispatchCountHistory -Path $Path }
     default { throw 'unknown real reader entrypoint' }
   }
 }
@@ -71,8 +71,12 @@ try {
       $strict=Read-LargeHistory $reader $negativePath -RequireTerminated
       Assert-Large (-not $strict.complete -and $strict.reason -ceq 'HISTORY_UNTERMINATED_OR_MOVED') 'strict partial tail gained authority'
       $prefix=Read-LargeHistory $reader $negativePath
-      Assert-Large ($prefix.complete -and $prefix.partialTrailingRow -and $prefix.audit.parsedRows -eq 1 -and
-        $prefix.rows.Count -eq 1 -and $prefix.rows[0].line -eq 1 -and $prefix.cursor -eq 3) 'non-strict read did not defer partial tail'
+      if ($reader -ceq 'query') {
+        Assert-Large (-not $prefix.complete -and $prefix.reason -ceq 'HISTORY_UNTERMINATED_OR_MOVED') 'dispatch-count entrypoint accepted a partial tail'
+      } else {
+        Assert-Large ($prefix.complete -and $prefix.partialTrailingRow -and $prefix.audit.parsedRows -eq 1 -and
+          $prefix.rows.Count -eq 1 -and $prefix.rows[0].line -eq 1 -and $prefix.cursor -eq 3) 'non-strict read did not defer partial tail'
+      }
       Assert-Large ((Get-DispatchCountDecision $prefix $issue open clear).state -ceq 'UNKNOWN') 'partial history gained count authority'
     }
   }
@@ -188,7 +192,7 @@ try {
       }
     }
   }
-  $queryScript=Join-Path $PSScriptRoot 'controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1'
+  $queryScript=Join-Path $PSScriptRoot 'dispatch-count-history.ps1'
   $claim=[ordered]@{schemaVersion='dispatch-count-decision/v1';id="dispatch-count-$issue-v1";
     phase='CLAIMED';count=16;lane='synthetic-large-decision';transcript='synthetic-large-decision.jsonl'}
   $claimJson=$claim | ConvertTo-Json -Compress

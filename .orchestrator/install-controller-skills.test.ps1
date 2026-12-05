@@ -1,4 +1,9 @@
+[CmdletBinding()]
+param([switch]$LegacyMigrationOnly)
+
 $ErrorActionPreference = "Stop"
+Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Force -DisableNameChecking
+$reviewContract = Get-ExactHeadReviewContract
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
 $routingScope = Enter-RoutingDataTestScope
 
@@ -31,16 +36,20 @@ try {
     "model-routing/references/experiments.md",
     "model-routing/agents/openai.yaml",
     "milestone-orchestrator/SKILL.md",
-    "milestone-orchestrator/references/rule-provenance-v2.24.md",
-    "milestone-orchestrator/references/controller-defect-classes.md",
-    "milestone-orchestrator/scripts/query-ledgers.ps1",
-    "milestone-orchestrator/scripts/query-ledgers.test.ps1",
+    "milestone-orchestrator/references/integration-recovery.md",
+    "milestone-orchestrator/references/lane-recovery.md",
+    "milestone-orchestrator/references/landing-operations.md",
+    "milestone-orchestrator/references/velocity.md",
+    "milestone-orchestrator/references/brief-attribution.md",
+    "milestone-orchestrator/references/one-shot-actions.md",
+    "milestone-orchestrator/references/replan.md",
     "milestone-orchestrator/agents/openai.yaml",
     "orchestrator-shared/SKILL.md",
     "orchestrator-shared/agents/openai.yaml"
   )
   $runtimeFixtures = @(
     "landed-integration-evidence.psm1", "integration-dispatch-contract.ps1", "dispatch-lane.ps1",
+    "agentpools-lane-work.ps1", "agentpools-work-advice.ps1", "capacity-pacing.ps1",
     "rebase-integration.ps1", "landed-integration-consume.ps1", "landed-integration-dispatch.ps1",
     "orchestration-log-lock.psm1", "lease-contract.psm1", "lease.ps1", "review-head-reducer.ps1",
     "landing-preflight.ps1", "review-queue-health.ps1", "log-event.ps1", "harvest-observed-lanes.ps1",
@@ -53,8 +62,8 @@ try {
   )
   $skillContractFixture = @"
 # Milestone Orchestrator (v2.59)
-exact-head-review-receipt/v1
-exact-head-review-reducer/v1
+$($reviewContract.receiptSchema)
+$($reviewContract.reducerSchema)
 landing-preflight/v1
 "@
 
@@ -95,11 +104,17 @@ landing-preflight/v1
     $output = @(& pwsh -NoProfile -NonInteractive -File $installer -ReleaseTag $Tag -ReleaseRepository $publisher -DestinationRoot $destinationRoot -CodexSkillRoot $codexRoot 2>&1)
     [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($output -join "`n") }
   }
+  function ConvertFrom-InstallerDisplay([string]$Output) {
+    $plain = $Output -replace '\x1b\[[0-9;]*m', ''
+    return ($plain -replace '(?m)(?:^|\s)\|(?=\s)', ' ') -replace '\s+', ' '
+  }
   function Assert-Refused([string]$Tag, [string]$Expected) {
     $result = Invoke-Installer $Tag
     Assert-True ($result.ExitCode -ne 0) "installer should refuse $($Tag): $Expected"
-    $plainOutput = ($result.Output -replace '(?m)^\s*\|\s?', '') -replace '\s+', ' '
-    Assert-True ($plainOutput -match [regex]::Escape($Expected)) "refusal should explain: $Expected; output=$($result.Output)"
+    # Color spans and display gutters can split the literal refusal message.
+    # Remove only display formatting, preserving the diagnostic and exit checks.
+    $plainOutput = ConvertFrom-InstallerDisplay $result.Output
+    Assert-True ($plainOutput -match [regex]::Escape($Expected)) "refusal should explain: $Expected; output=$($result.Output); plainJson=$($plainOutput | ConvertTo-Json -Compress); rawJson=$($result.Output | ConvertTo-Json -Compress)"
     $result
   }
   function Assert-Installed([string]$Tag, [string]$Commit) {
@@ -122,6 +137,15 @@ landing-preflight/v1
     Assert-True (@(& git -C $container remote).Count -eq 0) "installer never configures a remote"
   }
 
+  $displayExpected = "controller skill install refused: cannot compute dropped files: installed release $('0' * 40) is unreadable"
+  $displayWrapped = "`e[31;1mcontroller skill install refused: cannot compute dropped files: installed release`e[0m`n`e[31;1m     | `e[31;1m$('0' * 40) is unreadable`e[0m"
+  Assert-True ((ConvertFrom-InstallerDisplay $displayWrapped) -ceq $displayExpected) 'colored wrapped refusal keeps its literal message'
+  Assert-True ((ConvertFrom-InstallerDisplay $displayExpected) -ceq $displayExpected) 'unformatted refusal is unchanged'
+  Assert-True ((ConvertFrom-InstallerDisplay $displayWrapped.Replace(('0' * 40), ('1' * 40))) -notmatch [regex]::Escape($displayExpected)) 'formatting cannot hide a wrong release'
+  Assert-True ((ConvertFrom-InstallerDisplay $displayWrapped.Replace('is unreadable', 'is readable')) -notmatch [regex]::Escape($displayExpected)) 'formatting cannot hide a wrong refusal reason'
+  Assert-True ((ConvertFrom-InstallerDisplay "`e[31;1munrelated refusal`e[0m") -notmatch [regex]::Escape($displayExpected)) 'formatting cannot invent a missing diagnostic'
+  Write-Output 'PASS refusal display: colored wrapped and plain messages; wrong release, wrong reason and missing-message controls'
+
   # --- release repository and private container --------------------------
   Initialize-Repository $publisher
   Write-ControllerTree $publisher
@@ -141,6 +165,7 @@ landing-preflight/v1
     Set-Content -LiteralPath $destination -Value "old:$relative"
   }
 
+  if (-not $LegacyMigrationOnly) {
   # --- refusals before anything changes ----------------------------------
   $dirtySource = Join-Path $container ".orchestrator/controller-skills/model-routing/SKILL.md"
   Add-Content -LiteralPath $dirtySource -Value "dirty"
@@ -298,6 +323,8 @@ landing-preflight/v1
   $controlDestination = Join-Path $sandbox 'control-live'
   $controlCodexRoot = Join-Path $sandbox 'control-codex-skills'
   & git clone --quiet --no-hardlinks $container $controlContainer
+  & git -C $controlContainer config user.email "installer-test@example.invalid"
+  & git -C $controlContainer config user.name "Controller installer test"
   & git -C $controlContainer remote remove origin
   [IO.File]::WriteAllText((Join-Path $controlContainer '.orchestrator/install-controller-skills.ps1'), $handoverMutantText)
   & git -C $controlContainer add .orchestrator/install-controller-skills.ps1
@@ -614,7 +641,9 @@ landing-preflight/v1
       (New-InventoryEntry 'user-kept-skill/old.txt'),
       (New-InventoryEntry 'model-routing/old.txt'),
       (New-InventoryEntry 'model-routing/generated.json' $true),
-      (New-InventoryEntry 'native-db2/old.txt')
+      (New-InventoryEntry 'native-db2/old.txt'),
+      (New-InventoryEntry 'milestone-orchestrator/scripts/query-ledgers.ps1'),
+      (New-InventoryEntry 'milestone-orchestrator/scripts/query-ledgers.test.ps1')
     )
     $retainedEntry = New-InventoryEntry 'model-routing/keep.txt'
     # Do not inherit the earlier telemetry fixture's extra trailing newline.
@@ -637,6 +666,7 @@ landing-preflight/v1
     $removedPaths = @($pathsBeforeDrop | Where-Object { $_ -notin $pathsAfterDrop })
     $expectedRemoved = @($dropEntries | ForEach-Object { Join-Path $destinationRoot $_.destination }) + @(
       (Join-Path $destinationRoot 'removed-skill/nested'), (Join-Path $destinationRoot 'removed-skill'),
+      (Join-Path $destinationRoot 'milestone-orchestrator/scripts'),
       (Join-Path $destinationRoot 'native-db2'), (Join-Path $codexRoot 'removed-skill'), (Join-Path $codexRoot 'native-db2')
     )
     Assert-True (@(Compare-Object $expectedRemoved $removedPaths).Count -eq 0) 'only exact declared drops, their empty parents and their matching Codex junctions are removed'
@@ -783,6 +813,58 @@ landing-preflight/v1
     $codexRoot = $originalCodexRoot
     if ($reusedProcess -and -not $reusedProcess.HasExited) { Stop-Process -Id $reusedProcess.Id -Force -ErrorAction SilentlyContinue }
   }
+
+  }
+  # Restore the fixture directory intentionally removed by the earlier refusal.
+  [void][IO.Directory]::CreateDirectory((Join-Path $destinationRoot 'orchestrator-shared'))
+  Import-Module (Join-Path $PSScriptRoot 'controller-install-lock.psm1') -Force -DisableNameChecking
+  Write-ControllerTree $publisher
+  $v60 = Publish-Release 'controller-v6.0'
+  $legacyNames = @('defect-classes.md', 'stall-gotchas.md',
+    'defect-classes.md.bak-20261015T0925', 'defect-classes.md.bak-20261102T1400')
+  $legacyRoot = Join-Path $destinationRoot 'milestone-orchestrator/references'
+  foreach ($name in $legacyNames) { [IO.File]::WriteAllBytes((Join-Path $legacyRoot $name), [byte[]]@(0,255,13,10,65)) }
+  $unknownLegacy = Join-Path $legacyRoot 'defect-classes.md.bak-user'
+  [IO.File]::WriteAllText($unknownLegacy, 'unknown user backup')
+  $legacyPlan = Get-ControllerLegacyReferenceArchivePlan -ContainerRoot $container -DestinationRoot $destinationRoot -CodexSkillRoot $codexRoot
+  $result = Invoke-Installer 'controller-v6.0'
+  Assert-True ($result.ExitCode -eq 0) "tag-authorized legacy migration succeeds: $($result.Output)"
+  Assert-Installed 'controller-v6.0' $v60
+  foreach ($entry in $legacyPlan.Entries) {
+    Assert-True (-not (Test-Path -LiteralPath $entry.Source) -and
+      [Convert]::ToBase64String([IO.File]::ReadAllBytes($entry.Archive)) -ceq [Convert]::ToBase64String($entry.Bytes) -and
+      (Get-FileHash -LiteralPath $entry.Archive).Hash.ToLowerInvariant() -ceq $entry.Hash) 'real tag install archives exact legacy bytes/hash outside discovery'
+  }
+  $archiveSnapshot = @($legacyPlan.Entries | ForEach-Object { "$($_.Archive)|$((Get-Item -LiteralPath $_.Archive).LastWriteTimeUtc.Ticks)" }) -join "`n"
+  $result = Invoke-Installer 'controller-v6.0'
+  Assert-True ($result.ExitCode -eq 0 -and $archiveSnapshot -ceq
+    (@($legacyPlan.Entries | ForEach-Object { "$($_.Archive)|$((Get-Item -LiteralPath $_.Archive).LastWriteTimeUtc.Ticks)" }) -join "`n")) 'same-tag migration is idempotent without rewriting archives'
+  Assert-True ([IO.File]::ReadAllText($unknownLegacy) -ceq 'unknown user backup') 'tag migration leaves unknown backups untouched'
+
+  [IO.File]::WriteAllText((Join-Path $legacyRoot $legacyNames[0]), 'later legacy bytes')
+  $laterPlan = Get-ControllerLegacyReferenceArchivePlan -ContainerRoot $container -DestinationRoot $destinationRoot -CodexSkillRoot $codexRoot
+  $v61 = Publish-Release 'controller-v6.1'
+  $copyHandle = [IO.File]::Open((Join-Path $destinationRoot 'model-routing/SKILL.md'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  try {
+    $result = Invoke-Installer 'controller-v6.1'
+    Assert-True ($result.ExitCode -ne 0 -and [IO.File]::ReadAllText($laterPlan.Entries[0].Source) -ceq 'later legacy bytes' -and
+      -not (Test-Path -LiteralPath $laterPlan.Entries[0].Archive)) 'failed copy never begins archival migration'
+  } finally { $copyHandle.Dispose() }
+  $recordPath = Join-Path $destinationRoot 'native-db/release.json'
+  $priorRecord = [Convert]::ToBase64String([IO.File]::ReadAllBytes($recordPath))
+  $recordHandle = [IO.File]::Open($recordPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  try {
+    $result = Invoke-Installer 'controller-v6.1'
+    Assert-True ($result.ExitCode -ne 0 -and [IO.File]::ReadAllText($laterPlan.Entries[0].Source) -ceq 'later legacy bytes' -and
+      -not (Test-Path -LiteralPath $laterPlan.Entries[0].Archive) -and
+      [Convert]::ToBase64String([IO.File]::ReadAllBytes($recordPath)) -ceq $priorRecord) 'failed release recording rolls migration back and preserves old release authority'
+  } finally { $recordHandle.Dispose() }
+  $result = Invoke-Installer 'controller-v6.1'
+  Assert-True ($result.ExitCode -eq 0) "same-tag retry after rollback succeeds: $($result.Output)"
+  Assert-Installed 'controller-v6.1' $v61
+  Assert-True (-not (Test-Path -LiteralPath $laterPlan.Entries[0].Source) -and
+    [IO.File]::ReadAllText($laterPlan.Entries[0].Archive) -ceq 'later legacy bytes') 'successful retry commits archival after rollback'
+  Write-Output 'PASS exact legacy references: tag authority, byte/hash archives, idempotence, unknown user files, copy-failure ordering and release-record rollback'
 
   Assert-True ((Get-CodexRootSnapshot $realCodexRoot) -ceq $realCodexBefore) "the real Codex skill root is unchanged"
   Write-Output "PASS install-controller-skills release-tag authority, fetch-only container, and install coverage"

@@ -33,6 +33,19 @@ $conservationRetirements=@{
     'HashtableAst:@{name=''code-exclusion-dropped'';file=''routing-data.ps1'';case=''capacity-roles'';old="    if (`$role -ceq ''implementation'') { return ''code'' }`n    if (`$role -ceq ''planning'') { return ''brief'' }`n    if (`$role -ceq ''review'') { return `$null }";new="    if (`$role -ceq ''implementation'') { return `$null }`n    if (`$role -ceq ''planning'') { return ''brief'' }`n    if (`$role -ceq ''review'') { return `$null }"}',
     'HashtableAst:@{name=''brief-authors-merged'';file=''routing-data.ps1'';case=''capacity-roles'';old="    if (`$role -ceq ''planning'') { return ''brief'' }`n    if (`$role -ceq ''review'') { return `$null }";new="    if (`$role -ceq ''planning'') { return ''code'' }`n    if (`$role -ceq ''review'') { return `$null }"}'
   )
+  # Replay moved scalar validation into its early closed-value guard and added a rejection-only command seam.
+  # Retire only these exact obsolete diagnostics; full reconstruction binds their replacements.
+  'invoke-heavy-verifier.test.ps1'=@(
+    ('CommandAst:Assert-True ($Source -match ''(?s)Parameter\(ParameterSetName\s*=\s*"Gate",\s*DontShow\)\]\s*\[Parameter\(ParameterSetName\s*=\s*"ControllerBattery",\s*DontShow\)\]\s*\[Parameter\(ParameterSetName\s*=\s*"Attach",\s*DontShow\)\]\s*\[string\]\$CommandPath'') `' + "`n" + '    "CommandPath is not confined to the Gate parameter set"'),
+    ('BinaryExpressionAst:$Source -match ''(?s)Parameter\(ParameterSetName\s*=\s*"Gate",\s*DontShow\)\]\s*\[Parameter\(ParameterSetName\s*=\s*"ControllerBattery",\s*DontShow\)\]\s*\[Parameter\(ParameterSetName\s*=\s*"Attach",\s*DontShow\)\]\s*\[string\]\$CommandPath'''),
+    ('CommandAst:Assert-True ($unknownProducer.exitCode -ne 0 -and $unknownProducer.output -match "ValidateSet" -and' + "`n" + '    -not (Test-Path -LiteralPath (Join-Path $worktree $unknownOut))) "unknown precursor producer is rejected by the closed allowlist"'),
+    ('BinaryExpressionAst:$unknownProducer.exitCode -ne 0 -and $unknownProducer.output -match "ValidateSet" -and' + "`n" + '    -not (Test-Path -LiteralPath (Join-Path $worktree $unknownOut))'),
+    ('BinaryExpressionAst:$unknownProducer.exitCode -ne 0 -and $unknownProducer.output -match "ValidateSet"'),
+    ('BinaryExpressionAst:$unknownProducer.output -match "ValidateSet"'),
+    ('CommandAst:Assert-True ($bypassFailed -and "$bypassOutput" -match "ValidateSet") "unsupported gate bypass is refused"'),
+    ('BinaryExpressionAst:$bypassFailed -and "$bypassOutput" -match "ValidateSet"'),
+    ('BinaryExpressionAst:"$bypassOutput" -match "ValidateSet"')
+  )
 }
 function Assert-Conservation($Manifest,$Overrides=@{}) {
   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -96,9 +109,9 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
     Assert-Ci ($mapping.Count-eq1-and$mapping[0].identity.Substring(5)-ceq$name) 'new proof test mapping missing/drifted'
     Assert-Ci ((Get-CiSourceDigest (Join-Path $root ('.orchestrator/'+$name)))-ceq$newTestPins[$name]) 'new proof test source drifted'
   }
-  $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1')
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
-  Assert-Ci (@($Manifest.items).Count-eq14-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
+  Assert-Ci (@($Manifest.items).Count-eq18-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
@@ -220,10 +233,53 @@ function Assert-DispatchPartNames($Names){
 }
 Assert-DispatchPartNames @($dispatchItem.parts.name)
 $dispatchBaseline=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',"${BaselineHead}:.orchestrator/dispatch-lane.test.ps1"))).Replace("`r`n","`n")
-$baselineKeys=Get-DispatchCoverageKeys $dispatchBaseline
-$candidateKeys=Get-DispatchCoverageKeys $dispatchSource
-foreach($key in $baselineKeys){Assert-Ci ($candidateKeys -contains $key) "dispatch-lane baseline proof key lost: $key"}
-# Every base assertion command (Assert-*) and throw keeps its exact text and
+# The five-concept receipt policy retired the strict prelog/void/recovery
+# ceremony, not ordinary launch admission. Bind that exact baseline block to
+# its exact direct-review replacement: head/issue/source guards, inert launch,
+# no-write preparation, v3 capacity evidence and consumed forecast bytes.
+$dispatchReviewRetirement=@{
+  baselineSha256='011bfa85488aaefa4c4c8b3f852fbf60490cdc15c063b71dfb194cb9bedd2a31'
+  replacementSha256='feedc01e7bffb742120ad664b9314bcef22b1b3eec1a2e81cbe5520ac3847890'
+  helpers=@('function:Set-StrictForecast','function:Get-StrictInventory','function:New-StrictPrelog','function:Complete-StrictRecovery')
+}
+function Get-DispatchReviewBlock([string]$Source,[string]$Start,[string]$End) {
+  Assert-Ci ([regex]::Matches($Source,[regex]::Escape($Start)).Count -eq 1) 'review retirement start is missing/duplicate'
+  $offset=$Source.IndexOf($Start,[StringComparison]::Ordinal)
+  $limit=$Source.IndexOf($End,$offset,[StringComparison]::Ordinal)
+  Assert-Ci ($limit -gt $offset) 'review retirement end missing'
+  return $Source.Substring($offset,$limit-$offset).TrimEnd("`n")
+}
+function Get-DispatchReviewRetirement([string]$Source,[string]$Baseline,$Binding=$dispatchReviewRetirement) {
+  Assert-Ci ($null -ne $Binding -and @($Binding.helpers).Count -eq 4) 'missing/unused review retirement binding'
+  $old=Get-DispatchReviewBlock $Baseline '  # Controller prelaunch uses the public producer and the real inert launcher.' '  Invoke-FleetLauncherOrderingControls'
+  $replacement=Get-DispatchReviewBlock $Source '  # Controller reviews use ordinary launch admission, not receipt prelogging.' '  if($Part -ceq ''controller-review''){return}'
+  foreach($pair in @(@($old,$Binding.baselineSha256),@($replacement,$Binding.replacementSha256))) {
+    $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($pair[0]))).ToLowerInvariant()
+    Assert-Ci ($digest -ceq $pair[1]) 'review retirement/replacement source binding changed'
+  }
+  $retired=Get-DispatchAssertionCensus $old
+  $bound=Get-DispatchAssertionCensus $replacement
+  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 22) 'review retirement/replacement assertion census changed'
+  $oldKeys=Get-DispatchCoverageKeys $old
+  $newKeys=Get-DispatchCoverageKeys $Source
+  $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach($key in $Binding.helpers) {
+    Assert-Ci ($seen.Add($key) -and $key -cin $oldKeys -and $key -cnotin $newKeys) "missing/duplicate/unused retired review helper: $key"
+  }
+  $after=Get-DispatchAssertionCensus $Source
+  foreach($key in $retired.all.Keys) {
+    Assert-Ci ($retired.all[$key] -eq 1 -and -not $after.all.ContainsKey($key)) "unused review assertion retirement: $key"
+  }
+  return $retired.all
+}
+function Assert-DispatchCoverageKeys([string]$Source,[string]$Baseline,$Binding=$dispatchReviewRetirement) {
+  $null=Get-DispatchReviewRetirement $Source $Baseline $Binding
+  $keys=Get-DispatchCoverageKeys $Source
+  foreach($key in (Get-DispatchCoverageKeys $Baseline)) {
+    Assert-Ci ($key -cin $keys -or $key -cin $Binding.helpers) "dispatch-lane baseline proof key lost: $key"
+  }
+}
+# Outside the bound review retirement, every base Assert-* and throw keeps its text and
 # multiplicity, so deleting an Assert-only block is red even though its command
 # name survives elsewhere. The listed base assertions moved with the installed
 # Claude probe or were replaced by the pinned historical fixture refusal; each
@@ -253,10 +309,13 @@ $dispatchAssertionMoves=[ordered]@{
   'CommandAst:Assert-True ($claudeHelpProcess.ExitCode -eq 0) "installed Claude CLI accepts the exact disallowed-tool argument shape"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: installed Claude --help exit')
   'CommandAst:Assert-True ((Get-Content -Raw -LiteralPath $claudeHelpOutput) -match "--disallowedTools") "installed Claude help confirms the supported disallowed-tools option"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: hosted option check missing --disallowedTools')
 }
-$dispatchAssertionParts=@{'unscoped'=152;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
+# The unscoped review block retains its 15 replacements and adds seven paced-route controls.
+$dispatchAssertionParts=@{'unscoped'=127;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
+  $retired=Get-DispatchReviewRetirement $Source $Baseline
   foreach($key in $before.all.Keys){
+    if($retired.ContainsKey($key)){continue}
     if($dispatchAssertionMoves.Contains($key)){
       $move=$dispatchAssertionMoves[$key]
       Assert-Ci ([IO.File]::ReadAllText((Join-Path $PSScriptRoot $move[0])).Contains($move[1])) "dispatch moved assertion lost its replacement: $key"
@@ -268,7 +327,26 @@ function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $expectedParts=(@($dispatchAssertionParts.Keys|Sort-Object|ForEach-Object{"$_=$($dispatchAssertionParts[$_])"})-join',')
   Assert-Ci ($actualParts -ceq $expectedParts) "dispatch per-part assertion census changed: $actualParts"
 }
+Assert-DispatchCoverageKeys $dispatchSource $dispatchBaseline
 Assert-DispatchAssertionCensus $dispatchSource $dispatchBaseline
+$savedReviewRetirement=$dispatchReviewRetirement
+Refuses-Coverage { Assert-DispatchCoverageKeys $dispatchSource $dispatchBaseline $null }
+$unusedReviewRetirement=$dispatchReviewRetirement.Clone();$unusedReviewRetirement.helpers+=@('function:NotARetiredReviewHelper')
+Refuses-Coverage { Assert-DispatchCoverageKeys $dispatchSource $dispatchBaseline $unusedReviewRetirement }
+$duplicateReviewRetirement=$dispatchReviewRetirement.Clone();$duplicateReviewRetirement.helpers=@($dispatchReviewRetirement.helpers)
+$duplicateReviewRetirement.helpers[0]=$duplicateReviewRetirement.helpers[1]
+Refuses-Coverage { Assert-DispatchCoverageKeys $dispatchSource $dispatchBaseline $duplicateReviewRetirement }
+$dispatchReviewRetirement=$savedReviewRetirement
+$reviewReplacement=Get-DispatchReviewBlock $dispatchSource '  # Controller reviews use ordinary launch admission, not receipt prelogging.' '  if($Part -ceq ''controller-review''){return}'
+foreach($replacementMutant in @(
+  $dispatchSource.Replace($reviewReplacement,''),
+  $dispatchSource.Replace($reviewReplacement,"$reviewReplacement`n$reviewReplacement"),
+  $dispatchSource.Replace('$preparedFlip.harness -ceq ''claude''','$preparedFlip.harness -cne ''claude'''),
+  $dispatchSource.Replace($reviewReplacement,"if (& `$runPart 'refusal-foundation') {`n$reviewReplacement`n}")
+)) {
+  Refuses-Coverage { Assert-DispatchCoverageKeys $replacementMutant $dispatchBaseline }
+}
+Write-Output 'PASS review proof retirement: 47 exact strict assertions and four helpers bound to 15 direct-review and seven paced-route assertions; missing/unused/duplicate bindings and omitted/duplicate/changed-predicate/misowned replacements refused'
 $assertOnly="`n  Assert-True (`$codex.laneRole -eq `"review`") `"omitted lane role defaults to review without prompting`"`n"
 Assert-Ci ($dispatchSource.Contains($assertOnly)) 'dispatch Assert-only mutant anchor missing'
 Assert-Ci (@(Get-DispatchCoverageKeys $dispatchSource.Replace($assertOnly,"`n")) -contains 'call:Assert-True') 'Assert-only mutant control: command-name keys alone stay green'
@@ -667,12 +745,16 @@ foreach($mutant in $heldDiagnosticMutants){
 }
 Write-Output 'PASS r3 held-carrier diagnostics: failure-only stderr publication, closed carrier/pair projections, secret/path suppression, UTF-8 bounds and original failure preservation; removal, unbounded, stdout, unredacted, over-limit and swallowed-throw mutants refused'
 # Keep every proof/control/mutant immutable. The sole reader owner is an
-# additional dependency in exactly three existing disposable fixture copies.
+# additional dependency in four existing disposable fixture copies.
 $completedBaseline=ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','1238d8ae56ba7142013a2c0076a7349b1d569266'))
 $completedReaderDependencyOld="'fleet-exclusive-admission.psm1','review-head-contract.psm1'"
 $completedReaderDependencyNew="'fleet-exclusive-admission.psm1','dispatch-ledger-reader.psm1','review-head-contract.psm1'"
 Assert-Ci (([regex]::Matches($completedBaseline,[regex]::Escape($completedReaderDependencyOld))).Count -eq 3) 'completed-rebase reader dependency baseline anchor drifted'
 $completedBaseline=$completedBaseline.Replace($completedReaderDependencyOld,$completedReaderDependencyNew)
+$completedMutantCopyOld="(Join-Path `$PSScriptRoot 'fleet-exclusive-admission.psm1') -Destination `$mutantRoot"
+$completedMutantCopyNew="(Join-Path `$PSScriptRoot 'fleet-exclusive-admission.psm1'),(Join-Path `$PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination `$mutantRoot"
+Assert-Ci (([regex]::Matches($completedBaseline,[regex]::Escape($completedMutantCopyOld))).Count -eq 1) 'completed-rebase mutant reader dependency baseline anchor drifted'
+$completedBaseline=$completedBaseline.Replace($completedMutantCopyOld,$completedMutantCopyNew)
 $completedSupport=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'landed-integration-evidence-test-support.ps1'))
 $completedOwners=[ordered]@{
   'three-completed-rebase-prospective'='prospective'
@@ -725,6 +807,7 @@ Refuses-Coverage { Assert-R3CompletedRebaseOwnership ($r3Source.Replace('if(-not
 Refuses-Coverage { Assert-R3CompletedRebaseOwnership $r3Source ($completedSupport.Replace('Proof ($consumerReplay.exit -eq 0','Proof ($true -or $consumerReplay.exit -eq 0')) }
 Refuses-Coverage { Assert-R3CompletedRebaseOwnership $r3Source ($completedSupport+"`n"+$completedSupport) }
 Refuses-Coverage { Assert-R3CompletedRebaseOwnership $r3Source ($completedSupport.Replace($completedReaderDependencyNew,$completedReaderDependencyOld)) }
+Refuses-Coverage { Assert-R3CompletedRebaseOwnership $r3Source ($completedSupport.Replace($completedMutantCopyNew,$completedMutantCopyOld)) }
 Write-Output 'PASS r3 completed-rebase exact mode ownership: ten independent modes; immutable proofs, controls, mutants and fixtures; dropped/duplicate/misowned/forwarding/guard/weakened-proof negatives refused'
 foreach($part in @($r3Item.parts.name)){
   Assert-Ci ($r3Source.Contains("'$part'")) "r3 selector missing: $part"

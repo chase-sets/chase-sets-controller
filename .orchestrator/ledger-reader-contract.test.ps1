@@ -49,14 +49,15 @@ Assert-Reader (@($census.rows | Where-Object test).Count -gt 0) 'test/fixture re
 Assert-Reader (@($census.rows | Where-Object { $_.role -eq 'retention-pattern' }).Count -gt 0) 'retention role lost'
 Assert-Reader (@($census.rows | Where-Object { $_.authority -eq 'cost' }).Count -gt 0) 'cost exclusions lost'
 
-$queryPath='.orchestrator/controller-skills/milestone-orchestrator/scripts/query-ledgers.ps1'
+$queryPath='.orchestrator/dispatch-count-history.ps1'
 $query=[IO.File]::ReadAllText((Join-Path $ControllerRoot $queryPath))
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($query,[ref]$tokens,[ref]$errors)
 $redirect=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-DispatchCountHistory'},$true)
-Assert-Reader ($null -ne $redirect) 'installed compatibility entrypoint removed'
+Assert-Reader ($null -ne $redirect) 'installed dispatch count entrypoint removed'
 $calls=@($redirect.Body.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'dispatch-ledger-reader\Read-DispatchCountHistory'},$true))
 Assert-Reader ($calls.Count -eq 1 -and $redirect.Extent.Text -notmatch 'IO\.File|GetTempFileName|ReadExactly|snapshotHash|ConvertFrom-Json') 'old fold not removed or redirect no longer delegates'
+Assert-Reader (@($calls[0].CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'RequireTerminated' }).Count -eq 1) 'dispatch count authority accepts an unterminated snapshot'
 $owner=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1'))
 Assert-Reader ($owner -notmatch 'Import-Module|review-head-contract|query-ledgers\.ps1') 'owner/parser import recursion'
 Assert-Reader ($owner -match '\[IO.File\]::Open\(\$Path,\[IO.FileMode\]::Open,\[IO.FileAccess\]::Read,\[IO.FileShare\]::ReadWrite\)') 'canonical read-only shared owner open changed'
