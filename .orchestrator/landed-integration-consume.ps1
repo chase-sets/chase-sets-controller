@@ -82,11 +82,15 @@ function Publish-OwnerAcceptance($Obligation,[string]$Identity){
 
 $top=(Invoke-ConsumerGit @('rev-parse','--show-toplevel')).stdout
 if(-not[string]::Equals([IO.Path]::GetFullPath($top).TrimEnd('\','/'),$root,[StringComparison]::OrdinalIgnoreCase)){throw 'landed-integration-consume: Worktree must be the canonical Git worktree root'}
-$attached=(Invoke-ConsumerGit @('branch','--show-current')).stdout
-if($attached-cne$Branch){throw 'landed-integration-consume: exact attached branch changed before owed integration'}
+# No records means no integration authority was exercised, even on a detached stop.
+$owedPaths=@(Get-ChildItem -LiteralPath $runtime -Filter 'integration-owed-*.json' -File|Sort-Object Name)
+if($owedPaths.Count){
+  $attached=(Invoke-ConsumerGit @('branch','--show-current')).stdout
+  if($attached-cne$Branch){throw 'landed-integration-consume: exact attached branch changed before owed integration'}
+}
 $results=[Collections.Generic.List[object]]::new()
 $processed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-$obligationPaths=@(Get-ChildItem -LiteralPath $runtime -Filter 'integration-owed-*.json' -File|Where-Object{$_.Name-notlike'integration-owed-ack-*'-and$_.Name-notlike'integration-owed-accept-*'}|Sort-Object Name)
+$obligationPaths=@($owedPaths|Where-Object{$_.Name-notlike'integration-owed-ack-*'-and$_.Name-notlike'integration-owed-accept-*'})
 Wait-ConsumerBarrier $ReleaseScanObservedPath $ReleaseScanContinuePath
 foreach($path in $obligationPaths){
   $obligation=Get-Content -LiteralPath $path.FullName -Raw|ConvertFrom-Json -DateKind String -ErrorAction Stop
@@ -164,7 +168,8 @@ foreach($path in $obligationPaths){
 }
 # A crash may leave only the acknowledgement. Validate it even without an owed
 # file, so the consumer and producer agree about reset/missing-object replay.
-foreach ($file in @(Get-ChildItem -LiteralPath $runtime -Filter 'integration-owed-ack-v*-*.json' -File)) {
+$ackPaths=@(if($owedPaths.Count){Get-ChildItem -LiteralPath $runtime -Filter 'integration-owed-ack-v*-*.json' -File})
+foreach ($file in $ackPaths) {
   $ack=Read-RebaseJson $file.FullName
   if ([string]$ack.branch -cne $Branch -or $processed.Contains([string]$ack.obligationIdentity)) { continue }
   $o=[ordered]@{schemaVersion='landed-integration-owed/v1';landedPr=$ack.landedPr;landedHead=$ack.landedHead;pr=$ack.pr;targetHead=$ack.targetHead;newBase=$ack.newBase;branch=$ack.branch;worktree=$ack.worktree;integrationLane=$ack.integrationLane}

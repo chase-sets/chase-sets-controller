@@ -1408,6 +1408,16 @@ exit $LASTEXITCODE
     $f.binding=$binding;$f.cfg.resumePath=Join-Path $f.runtime 'resume-input.json';Save9334 $f.cfg.resumePath $binding;Save9334 $f.config $f.cfg
     return $binding
   }
+  function Set9334HistoricalCaptureAbsent($f) {
+    # Historical authority starts with no helper capture. A real seed may or may
+    # not have produced the optional capture, but its dispatcher must succeed.
+    if($f.seed.exit -ne 0){throw "9334 historical fixture seed dispatcher failed (exit=$($f.seed.exit))"}
+    if(-not [IO.Directory]::Exists($f.runtime)){throw '9334 historical fixture runtime is missing'}
+    $hadCapture=[IO.File]::Exists($f.capturePath)
+    [IO.File]::Delete($f.capturePath)
+    if(Test-Path -LiteralPath $f.capturePath){throw '9334 historical fixture capture is not absent'}
+    Write-Output "CONTROL 9334 historical fixture capture absent; previouslyPresent=$hadCapture"
+  }
   function Launch9334($f,[string[]]$Extra=@()) { Save9334 $f.config $f.cfg; Native9334 $runner (@('-Config',$f.config)+$Extra) }
   function RawState9334($f) {
     $files=[ordered]@{};$gitDir=Join-Path $f.repo '.git'
@@ -1684,7 +1694,7 @@ exit $LASTEXITCODE
       if (-not $Part -or $Part -ceq 'ordinary-historical') {
       $replayMutant=Mutant9334 'ordinary-native-proof' 'landed-integration-evidence.psm1' '    Assert-InterruptedIntegrationReplay $o $firstStop # ORDINARY_RESUME_GUARD_NATIVE_REPLAY' '    # Synthetic omission: independent ordinary native replay.'
       $staged=Fixture9334 'staged'
-      Remove-Item -LiteralPath $staged.capturePath -Force # historical variant: no helper capture, transcript proves the first stop
+      Set9334HistoricalCaptureAbsent $staged # transcript proves the first stop
       [IO.File]::AppendAllText((Join-Path $staged.repo 'README.md'),"unrelated staged mutation`n");[void](Git9334 $staged.repo @('add','--','README.md'))
       $stagedBinding=[ordered]@{schemaVersion='interrupted-canonical-integration/v2';obligation=$staged.obligation;sources=$null;state=(Get-InterruptedIntegrationState $staged.repo)}
       $module=Get-Module|Where-Object{$_.Path-eq(Join-Path $PSScriptRoot 'landed-integration-evidence.psm1')}|Select-Object -First 1
@@ -1694,7 +1704,7 @@ exit $LASTEXITCODE
       Proof9334 ($null-eq$stagedBinding.sources.conflictSha256-and(@($stagedSources.conflict.conflictPaths) -join ',')-ceq'package.json') 'historical ordinary route binds the transcript conflict when no helper capture exists'
       Discriminator9334 $staged 'staged nonconflict bytes cannot become ordinary capture authority' 'INTEGRATION_RESUME_NATIVE_PROOF' $replayMutant
       $historical=Fixture9334 'historical'
-      Remove-Item -LiteralPath $historical.capturePath -Force
+      Set9334HistoricalCaptureAbsent $historical
       $historicalBinding=Bind9334 $historical
       Proof9334 ($null-eq$historicalBinding.sources.conflictSha256) 'historical ordinary stop (no capture, like 9285) binds through transcript grammar plus native replay'
       ValidPlan9334 $historical 'historical ordinary first stop admitted'
