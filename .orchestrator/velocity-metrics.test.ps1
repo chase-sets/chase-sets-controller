@@ -204,11 +204,17 @@ Case 'graphql-errors-do-not-emit-partial-responses' {
       @{exit=0;response='{"data":{"issue":{"body":"SYNTHETIC_PRIVATE_BODY"}},"errors":[{"message":"NOT_FOUND"}]}';message='gh graphql returned errors'}
       @{exit=0;response='SYNTHETIC_PRIVATE_BODY';message='gh graphql response was not valid JSON'}
       @{exit=0;response='{"data":null}';message='gh graphql response was missing data'}
+      @{exit=0;response='{"data":[{"node":{"id":"SYNTHETIC"}}]}';message='gh graphql response was missing data'}
+      @{exit=0;response='[{"data":{"node":{"id":"SYNTHETIC"}}}]';message='gh graphql response was not an object'}
     )){
       $fixtureExit=$fixture.exit;$fixtureResponse=$fixture.response
-      $message=try{$null=Invoke-VelocityGraphQL 'query{node{id}}' @{}}catch{$_.Exception.Message}
-      Assert-Velocity ($message -ceq $fixture.message) "GraphQL failure refuses data with a bounded diagnostic (expected $($fixture.message))"
+      $message=$null;$emitted=[Collections.Generic.List[object]]::new()
+      try{Invoke-VelocityGraphQL 'query{node{id}}' @{} | ForEach-Object {$emitted.Add($_)}}catch{$message=$_.Exception.Message}
+      Assert-Velocity ($message -ceq $fixture.message -and $emitted.Count -eq 0) "GraphQL failure emits no data and uses a bounded diagnostic (expected $($fixture.message))"
     }
+    $fixtureExit=0;$fixtureResponse='{"data":{"node":{"id":"SYNTHETIC"}}}'
+    $data=Invoke-VelocityGraphQL 'query{node{id}}' @{}
+    Assert-Velocity ($data.node.id -ceq 'SYNTHETIC') 'GraphQL accepts the matching valid object envelope'
   } finally {
     if($null -eq $priorExit){Remove-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue}
     else{$global:LASTEXITCODE=$savedExit}
@@ -1201,6 +1207,18 @@ function Get-LiveDispatchOwnership($Runtime,$Temp,$Container) {
     $script:syntheticMerges[0].body="Refs #$prRefNumber"
     $facts=Collect
     Assert-Velocity ($facts.complete -and $null -eq $facts.lastProductMergeAt -and @($facts.merges[0].issues).Count -eq 0) 'a PR-only reference does not attribute product throughput'
+    $bodyRefMerge=$script:syntheticMerges[0]
+    $fallbackPr=$prNumber+1
+    $fallbackMerge=[pscustomobject]@{number=$fallbackPr;body='';repository=$bodyRefMerge.repository;mergedAt=$mergedAt;closingIssuesReferences=[pscustomobject]@{totalCount=0;nodes=@()}}
+    $script:syntheticMerges=@($bodyRefMerge,$fallbackMerge)
+    foreach($kind in @('enqueue','landed')){
+      $row=@{ts=$mergedAt;kind=$kind;issue=$prRefNumber;pr=$fallbackPr}
+      [IO.File]::WriteAllText($dispatchPath,($row|ConvertTo-Json -Compress)+[Environment]::NewLine)
+      $facts=Collect
+      Assert-Velocity (-not $facts.complete -and @($facts.merges).Count -eq 0 -and @($facts.gaps) -ccontains "merged-prs: merged issue unresolved:$prRefNumber") "PR-valued $kind lifecycle issue refuses the merged batch even when the same number is also a body reference"
+    }
+    $script:syntheticMerges=@($bodyRefMerge)
+    [IO.File]::WriteAllText($dispatchPath,(@{ts=$mergedAt;kind='landed';pr=$prNumber}|ConvertTo-Json -Compress)+[Environment]::NewLine)
     $script:syntheticMerges[0].body="Refs #$issueNumber; Refs #$prRefNumber"
     $prRef.__typename='Unexpected'
     $facts=Collect

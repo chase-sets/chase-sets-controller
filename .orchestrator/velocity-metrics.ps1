@@ -666,12 +666,13 @@ function Invoke-VelocityGraphQL([string]$Query, [hashtable]$Variables) {
   try { $raw = & gh @arguments 2>&1 }
   catch { throw "gh graphql invocation failed" }
   if ($LASTEXITCODE -ne 0) { throw "gh graphql failed (exit $LASTEXITCODE)" }
-  try { $parsed = ($raw | Out-String) | ConvertFrom-Json -ErrorAction Stop }
+  try { $parsed = ($raw | Out-String) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
   catch { throw "gh graphql response was not valid JSON" }
-  if ($null -ne $parsed -and $null -ne $parsed.PSObject.Properties['errors'] -and $null -ne $parsed.errors) {
+  if ($null -eq $parsed -or $parsed.GetType() -ne [System.Management.Automation.PSCustomObject]) { throw "gh graphql response was not an object" }
+  if ($null -ne $parsed.PSObject.Properties['errors'] -and $null -ne $parsed.errors) {
     throw "gh graphql returned errors"
   }
-  if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['data'] -or $parsed.data -isnot [pscustomobject]) {
+  if ($null -eq $parsed.PSObject.Properties['data'] -or $null -eq $parsed.data -or $parsed.data.GetType() -ne [System.Management.Automation.PSCustomObject]) {
     throw "gh graphql response was missing data"
   }
   return $parsed.data
@@ -803,7 +804,7 @@ function ConvertTo-VelocityIssue($Issue) {
   }
 }
 
-function Get-VelocityPrIssueReferences($Pr, [object[]]$Rows, [datetime]$Now, [string[]]$FallbackKinds = @('enqueue')) {
+function Get-VelocityPrIssueReferences($Pr, [object[]]$Rows, [datetime]$Now, [string[]]$FallbackKinds = @('enqueue'), [ref]$UsedLifecycleFallback) {
   $references=@($Pr.closingIssuesReferences.nodes | ForEach-Object { [int]$_.number })
   foreach($match in [regex]::Matches([string](Get-VelocityValue $Pr 'body'), '(?i)\b(?:refs|close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+#([1-9][0-9]*)\b')) {
     $number=0
@@ -811,6 +812,7 @@ function Get-VelocityPrIssueReferences($Pr, [object[]]$Rows, [datetime]$Now, [st
   }
   # Lifecycle rows attribute only otherwise unreferenced PRs. They never
   # supply queue, deploy, review or landing authority.
+  if ($null -ne $UsedLifecycleFallback) { $UsedLifecycleFallback.Value = $references.Count -eq 0 }
   if($references.Count -eq 0) {
     $references=@($Rows | Where-Object {
       $at=ConvertTo-VelocityUtc (Get-VelocityValue $_ 'ts')
@@ -1012,12 +1014,16 @@ function Get-VelocityFacts([string]$Container, [datetime]$Now, [string]$Qualific
     $since = $Now.AddDays(-30).ToString("yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture)
     $prs = @(Invoke-VelocitySearch "repo:$script:VelocityRepo is:pr is:merged merged:>=$since" ("... on PullRequest{number body repository{nameWithOwner} mergedAt closingIssuesReferences(first:5){totalCount nodes{" + $issueFields + "}}}"))
     $references=@{};$mergeIssues=@{}
+    $lifecycleIssues=[Collections.Generic.HashSet[int]]::new()
     foreach($pr in $prs){
       if((Get-VelocityValue $pr 'body') -isnot [string]){$gaps+=@("merged-pr-body-incomplete:$($pr.number)")}
       if($pr.closingIssuesReferences.totalCount -ne @($pr.closingIssuesReferences.nodes).Count){$gaps+=@("merged-pr-connections-incomplete:$($pr.number)")}
       $mergedAt=ConvertTo-VelocityUtc $pr.mergedAt
       if($null -eq $mergedAt -or $mergedAt -gt $Now){throw "invalid merge time:$($pr.number)"}
-      $references[[int]$pr.number]=@(Get-VelocityPrIssueReferences $pr $facts.dispatchRows $Now @('enqueue','landed'))
+      $usedLifecycleFallback=$false
+      $numbers=@(Get-VelocityPrIssueReferences $pr $facts.dispatchRows $Now @('enqueue','landed') -UsedLifecycleFallback ([ref]$usedLifecycleFallback))
+      $references[[int]$pr.number]=$numbers
+      if($usedLifecycleFallback){foreach($number in $numbers){[void]$lifecycleIssues.Add($number)}}
       foreach($issue in @($pr.closingIssuesReferences.nodes)){$mergeIssues[[int]$issue.number]=$issue}
     }
     # Closed issues are absent from the open census. Resolve their product
@@ -1037,7 +1043,7 @@ function Get-VelocityFacts([string]$Container, [datetime]$Now, [string]$Qualific
             $node.__typename -isnot [string]) { throw "merged issue unresolved:$number" }
         switch -CaseSensitive ($node.__typename) {
           'Issue' { $mergeIssues[[int]$number]=$node }
-          'PullRequest' { }
+          'PullRequest' { if($lifecycleIssues.Contains($number)){throw "merged issue unresolved:$number"} }
           default { throw "merged issue unresolved:$number" }
         }
       }
