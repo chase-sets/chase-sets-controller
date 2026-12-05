@@ -33,6 +33,38 @@ exact owner exit releases occupancy. Reused PID alone, malformed/legacy-live
 records, multiple candidates or possible descendants retain unknown occupancy.
 Never infer safety from transcript silence or wrapper exit.
 
+## Ranked product dispatch
+
+After applying the platform handoff contract, run the trusted default-branch
+`main/scripts/next-work.mjs` once in cycle step 7. Use unused paths for both
+outputs under the product container's `.orchestrator/logs`. From the container:
+
+```powershell
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
+$frontier = ".orchestrator/logs/next-work-$stamp.json"
+$diagnostics = ".orchestrator/logs/next-work-$stamp.stderr"
+node ./main/scripts/next-work.mjs --json $frontier 2> $diagnostics
+$producerExit = $LASTEXITCODE
+```
+
+The producer reads the live platform labels. Do not pass `--exclude-milestone`:
+a whole-milestone exclusion can hide product work still owned by this loop.
+On exit zero, pass `-NextWorkPath` with that file to fresh implementation
+route preparation and launch. Use rank within each lane class with the product
+floor, ops cap and backfill unchanged. Resolve reported placement defects that
+cycle. Request readiness for higher `readiness-check` entries before moving
+below them; `pr-open` repairs need not wait behind uncovered implementation.
+Refresh after 30 minutes. Missing, malformed or stale output after exit zero
+is not an outage and cannot activate the fallback.
+
+Only an observed nonzero producer exit and its nonempty captured stderr are
+grounds to pass `-NextWorkUnavailable` instead. File the matched controller
+ops repair that cycle (bounded symptom and exit code, no raw stderr). Use this
+fallback only for otherwise qualified work; quota, readiness, ownership and
+safety still bind. Do not reuse stderr from a prior run or fabricate evidence.
+Planning, integration, resume and watchdog relaunch do not consume the frontier.
+Leave the adjacent selection receipt to the runtime; never log it separately.
+
 ## Fresh-lane pacing
 
 Evaluate each prepared fresh-lane route with `capacity-pacing.ps1` and

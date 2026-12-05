@@ -3,7 +3,7 @@ name: milestone-orchestrator
 description: "Product loop only (Chase Sets delivery from the product container): Run the chase-sets delivery loop — complete all committed, non-parked outcomes by routing work to dynamic Codex/Claude lanes, keeping the merge queue fed and deploys verified green, sending Todd only product priority or scope questions and packaged operator actions. Use when orchestrating milestone delivery, running the delivery loop or goal, managing lanes, landing PRs, or supervising the pipeline."
 ---
 
-# Milestone Orchestrator (v2.118, 2026-11-12)
+# Milestone Orchestrator (v2.119, 2026-12-05)
 
 Read `orchestrator-shared` first (`~/.claude/skills/orchestrator-shared/SKILL.md`); its contract applies here and is not restated.
 
@@ -62,7 +62,7 @@ use exact paths or `rg --files -g <glob>`. Continuation note
    verified retention manifest is newer than 24 hours).
 5. Observe lanes with the stall watchdog; recover or re-arm as needed.
 6. Validate completions and dispatch independent reviews/delta repairs.
-7. Rebuild the live runnable frontier and backfill product capacity.
+7. Run "Ranked product dispatch" in `references/lane-recovery.md` and backfill.
 8. Resolve process questions directly and package genuine Todd actions.
 9. Log observed terminal events; run `velocity-metrics.ps1 -Summary` once,
    foreground, and act on qualified ready-idle/held work and DROUGHT.
@@ -78,12 +78,8 @@ breaker change or two-hour check-in, <=1,500 bytes; disclose unavailable state.
 
 ## 4. Work selection and ready gate
 
-Rebuild from live issues, milestone descriptions/exit gates, native dependencies,
-labels and Todd decisions. Use default-branch `scripts/milestone-policy.mjs` and
-`scripts/dispatch-window.mjs`. Example marker:
-`<!-- outcome: {"version":1,"track":"commerce","order":100,"status":"committed"} -->`.
-Only committed outcomes enter the pull window; candidate/malformed metadata
-does not dispatch. Never infer order from titles, numbers, dates or board position.
+Use the trusted default-branch `next-work/v1` frontier. Only committed outcomes
+enter the pull window. Never infer rank from titles, dates or board position.
 
 Todd owns product priority and accepted scope changes. Agents create/split/rank
 inside it: Todd steering first, then gates/dependencies, blocking criticality,
@@ -120,6 +116,7 @@ explicit external-action caps still bind.
 
 Every dispatch uses `.orchestrator/dispatch-lane.ps1`. Supply positive `-Issue`,
 exact `-Row`, `-Placement`, model/effort, confined worktree and bounded prompt.
+Fresh implementation passes the ranked frontier or its witnessed failure.
 Product reviews also specify `-ReviewArtifact brief|code`. Set `-LaneRole` to:
 
 - `implementation`: implement/repair in the assigned worktree.
@@ -312,6 +309,7 @@ acknowledged launch. For brief publication/edit/repair use existing producer
 after readback; read `references/brief-attribution.md` for that operation. Preserve
 truthful history, never invent authors/authority. Cost-probe failure means null;
 daily spend is telemetry, not cap. No bookkeeping/note/flow-snapshot events.
+Runtime pairs planning/implementation routes with `next-work-selection/v1`.
 
 ## 15. Learning
 

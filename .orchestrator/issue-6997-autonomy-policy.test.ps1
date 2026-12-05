@@ -85,7 +85,7 @@ function Test-ReleaseIdentity([string]$Milestone, [string]$Routing, [string]$Exp
   $routingVersion = if ($routingHeaders.Count -eq 1) { $routingHeaders[0].Groups[0].Value -replace '^# Model Routing \(v|,.*$', '' } else { $null }
   return (
     $milestoneHeaders.Count -eq 1 -and
-    $milestoneHeaders[0].Value -ceq "# Milestone Orchestrator (v2.118, 2026-11-12)" -and
+    $milestoneHeaders[0].Value -ceq "# Milestone Orchestrator (v2.119, 2026-12-05)" -and
     $routingHeaders.Count -eq 1 -and
     $routingVersion -ceq $ExpectedRoutingVersion -and
     -not $Routing.Contains("v4.5", [StringComparison]::Ordinal) -and
@@ -354,7 +354,7 @@ foreach ($statement in $script:requiredMilestoneStatements) {
 }
 
 $expectedRoutingVersion = Get-RoutingVersion $routing
-Assert-6997 (Test-ReleaseIdentity $milestone $routing $expectedRoutingVersion) "v2.118/installed model-routing release identity is invalid"
+Assert-6997 (Test-ReleaseIdentity $milestone $routing $expectedRoutingVersion) "v2.119/installed model-routing release identity is invalid"
 $routingMalformedMutant = $routing -replace '(?m)^# Model Routing \(v\d+\.\d+,', '# Model Routing (vmalformed,'
 $malformedRoutingRejected = $false
 try { [void](Get-RoutingVersion $routingMalformedMutant) } catch { $malformedRoutingRejected = $true }
@@ -371,9 +371,9 @@ function Test-NoTrainAuthority([string]$Milestone) {
 Assert-6997 (Test-NoTrainAuthority $milestone) "live skill retains release-train authority outside its retirement text"
 $trainMutant = $milestone.Replace("Controller releases are not part of this loop.", "Controller releases ship on the next weekly train.", [StringComparison]::Ordinal)
 Add-MutantClaim "train-authority-reintroduced" (Test-NoTrainAuthority $milestone) (Test-NoTrainAuthority $trainMutant) "v2.58 no live train authority"
-$oldPinMutant = $milestone.Replace("# Milestone Orchestrator (v2.118, 2026-11-12)", "# Milestone Orchestrator (v2.105, 2026-10-07)")
+$oldPinMutant = $milestone.Replace("# Milestone Orchestrator (v2.119, 2026-12-05)", "# Milestone Orchestrator (v2.105, 2026-10-07)")
 Add-MutantClaim "old-release-pin" $true (Test-ReleaseIdentity $oldPinMutant $routing $expectedRoutingVersion) "milestone release header"
-$previousPinMutant = $milestone.Replace("# Milestone Orchestrator (v2.118, 2026-11-12)", "# Milestone Orchestrator (v2.116, 2026-10-18)")
+$previousPinMutant = $milestone.Replace("# Milestone Orchestrator (v2.119, 2026-12-05)", "# Milestone Orchestrator (v2.118, 2026-11-12)")
 Add-MutantClaim "previous-release-pin" $true (Test-ReleaseIdentity $previousPinMutant $routing $expectedRoutingVersion) "milestone release header"
 
 # v2.116: controller release proof, including the #9373 CI-sourced reuse rule,
