@@ -5080,6 +5080,7 @@ if ([string]$staging.status -ceq "in_progress") {
     $olderGreenQueryCount = Get-JobQueryCount $unrecognizedControl $olderGreenRun
     Assert-True ($unrecognized.status -eq "unknown" -and
       $unrecognized.reason -eq "DEPLOY_AUTHORITY_UNREADABLE" -and
+      $unrecognized.observations.initial.deploy.diagnostic -ceq "STAGING_JOB_UNRECOGNIZED" -and
       $unrecognized.mutationCount -eq 0 -and
       [long]$unrecognized.observations.initial.deploy.unobservableRunId -eq $unrecognizedRun -and
       $null -eq $unrecognized.observations.initial.deploy.runId -and
@@ -5183,6 +5184,7 @@ if ([string]$staging.status -ceq "in_progress") {
     }
     $largeControl = Invoke-LoggedProductionPreflight $deployHistory
     Assert-True ($largeControl.result.status -eq "unknown" -and
+      $largeControl.result.observations.initial.deploy.diagnostic -ceq "JOB_LIST_INVALID" -and
       [long]$largeControl.result.observations.initial.deploy.unobservableRunId -eq $largeRun) `
       "a jobs collection beyond the requested page bound is unreadable"
 
@@ -5217,6 +5219,7 @@ if ([string]$staging.status -ceq "in_progress") {
     }
     $duplicateJobControl = Invoke-LoggedProductionPreflight $deployHistory
     Assert-True ($duplicateJobControl.result.status -eq "unknown" -and
+      $duplicateJobControl.result.observations.initial.deploy.diagnostic -ceq "STAGING_JOB_AMBIGUOUS" -and
       [long]$duplicateJobControl.result.observations.initial.deploy.unobservableRunId -eq $duplicateJobRun) `
       "duplicate exact staging jobs are contradictory authority"
 
@@ -5231,6 +5234,7 @@ if ([string]$staging.status -ceq "in_progress") {
     }
     $outOfOrderControl = Invoke-LoggedProductionPreflight $deployHistory
     Assert-True ($outOfOrderControl.result.status -eq "unknown" -and
+      $outOfOrderControl.result.observations.initial.deploy.diagnostic -ceq "RUN_LIST_ROW_INVALID" -and
       [long]$outOfOrderControl.result.observations.initial.deploy.unobservableRunId -eq $outOfOrderSecond -and
       (Get-JobQueryCount $outOfOrderControl $outOfOrderSecond) -eq 0) `
       "an out-of-order run list is unreadable before the later row's jobs are queried"
@@ -5282,9 +5286,10 @@ if ([string]$staging.status -ceq "in_progress") {
     $runListFailure = Invoke-LoggedProductionPreflight $deployHistory
     Assert-True ($runListFailure.result.status -eq "unknown" -and
       $runListFailure.result.reason -eq "DEPLOY_AUTHORITY_UNREADABLE" -and
+      $runListFailure.result.observations.initial.deploy.diagnostic -ceq "RUN_LIST_REQUEST_FAILED" -and
       $runListFailure.result.mutationCount -eq 0 -and
       @($runListFailure.calls | Where-Object { $_ -match "actions/runs/.+/jobs" }).Count -eq 0) `
-      "an empty gh run list response is terminal unreadable with no jobs query"
+      "a failed gh run list request is terminal unreadable with no jobs query"
 
     $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture `
       ("runs-nonzero-exit-" + [guid]::NewGuid().ToString("N") + ".json") (New-RealDeployRunFixture)
@@ -5293,9 +5298,33 @@ if ([string]$staging.status -ceq "in_progress") {
     [Environment]::SetEnvironmentVariable("LANDING_PREFLIGHT_MOCK_RUNS_EXIT", $null, "Process")
     Assert-True ($runListNonzeroWithJson.result.status -eq "unknown" -and
       $runListNonzeroWithJson.result.reason -eq "DEPLOY_AUTHORITY_UNREADABLE" -and
+      $runListNonzeroWithJson.result.observations.initial.deploy.diagnostic -ceq "RUN_LIST_REQUEST_FAILED" -and
       $runListNonzeroWithJson.result.mutationCount -eq 0 -and
       @($runListNonzeroWithJson.calls | Where-Object { $_ -match "actions/runs/.+/jobs" }).Count -eq 0) `
       "a nonzero gh run list exit with valid runs JSON is terminal unreadable with no jobs query"
+
+    foreach ($listCase in @(
+        @{ body = ""; diagnostic = "RUN_LIST_OUTPUT_EMPTY" },
+        @{ body = "opaque-provider-response"; diagnostic = "RUN_LIST_JSON_INVALID" },
+        @{ body = "[]"; diagnostic = "RUN_LIST_COUNT_INVALID" },
+        @{ body = '[{"status":"completed"}]'; diagnostic = "RUN_LIST_ROW_INVALID" }
+      )) {
+      $runListPath = Join-Path $testRoot ("run-list-" + $listCase.diagnostic + ".json")
+      [IO.File]::WriteAllText($runListPath, $listCase.body)
+      $env:LANDING_PREFLIGHT_MOCK_RUNS = $runListPath
+      $control = Invoke-LoggedProductionPreflight $deployHistory
+      $observedDeploy = $control.result.observations.initial.deploy
+      Assert-True ($control.result.status -ceq "unknown" -and
+        $control.result.reason -ceq "DEPLOY_AUTHORITY_UNREADABLE" -and
+        $control.result.mutationCount -eq 0 -and
+        $observedDeploy.complete -eq $false -and
+        $observedDeploy.diagnostic -ceq $listCase.diagnostic -and
+        $null -eq $observedDeploy.unobservableRunId -and
+        @($observedDeploy.nonAuthority).Count -eq 0 -and
+        @($control.calls | Where-Object { $_ -match "actions/runs/.+/jobs" }).Count -eq 0 -and
+        ($control.result | ConvertTo-Json -Depth 30 -Compress) -cnotmatch "opaque-provider-response") `
+        "the $($listCase.diagnostic) refusal is bounded and reads no jobs or provider payload"
+    }
 
     if ($RegressionOnly -eq "SensitivityRequired") {
       Write-Output "PASS required landing-preflight sensitivity controls"

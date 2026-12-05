@@ -1232,12 +1232,14 @@ function Get-PagedGraphConnection([string]$Query, [hashtable]$Variables, [script
 }
 
 function New-IncompleteDeployObservation(
+  [string]$Diagnostic,
   [object[]]$NonAuthority = @(),
   [Nullable[long]]$UnobservableRunId = $null
 ) {
   [pscustomobject][ordered]@{
     complete = $false
     reason = "DEPLOY_AUTHORITY_UNREADABLE"
+    diagnostic = $Diagnostic
     status = $null
     conclusion = $null
     runId = $null
@@ -1256,16 +1258,19 @@ function Get-PlatformDeployObservation {
     "--event", "workflow_dispatch", "--limit", "10",
     "--json", "status,conclusion,createdAt,databaseId,headSha"
   )
-  if ($listResult.exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($listResult.stdout)) {
-    return New-IncompleteDeployObservation
+  if ($listResult.exitCode -ne 0) {
+    return New-IncompleteDeployObservation "RUN_LIST_REQUEST_FAILED"
+  }
+  if ([string]::IsNullOrWhiteSpace($listResult.stdout)) {
+    return New-IncompleteDeployObservation "RUN_LIST_OUTPUT_EMPTY"
   }
   try {
     $runs = @($listResult.stdout | ConvertFrom-Json -DateKind String -ErrorAction Stop)
   } catch {
-    return New-IncompleteDeployObservation
+    return New-IncompleteDeployObservation "RUN_LIST_JSON_INVALID"
   }
   if ($runs.Count -lt 1 -or $runs.Count -gt 10) {
-    return New-IncompleteDeployObservation
+    return New-IncompleteDeployObservation "RUN_LIST_COUNT_INVALID"
   }
 
   $nonAuthority = [Collections.Generic.List[object]]::new()
@@ -1279,7 +1284,7 @@ function Get-PlatformDeployObservation {
         -not (Test-ObjectProperty $run "status") -or
         -not (Test-ObjectProperty $run "conclusion") -or
         -not (Test-ObjectProperty $run "headSha")) {
-      return New-IncompleteDeployObservation @($nonAuthority)
+      return New-IncompleteDeployObservation "RUN_LIST_ROW_INVALID" @($nonAuthority)
     }
     $runId = [long]$run.databaseId
     $created = ConvertTo-ReviewInstant ([string]$run.createdAt)
@@ -1289,7 +1294,7 @@ function Get-PlatformDeployObservation {
         $seenRunIds.ContainsKey($runId) -or
         ($null -ne $previousCreated -and $created -gt $previousCreated) -or
         ($null -ne $previousCreated -and $created -eq $previousCreated -and $runId -ge $previousRunId)) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "RUN_LIST_ROW_INVALID" @($nonAuthority) $runId
     }
     $seenRunIds[$runId] = $true
     $previousCreated = $created
@@ -1301,38 +1306,38 @@ function Get-PlatformDeployObservation {
       "-H", "Accept: application/vnd.github+json"
     )
     if ($jobsResult.exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($jobsResult.stdout)) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "JOB_LIST_UNAVAILABLE" @($nonAuthority) $runId
     }
     try {
       $jobsPayload = $jobsResult.stdout | ConvertFrom-Json -DateKind String -ErrorAction Stop
     } catch {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "JOB_LIST_INVALID" @($nonAuthority) $runId
     }
     if (-not (Test-ObjectProperty $jobsPayload "total_count") -or
         -not (Test-WholeNumber $jobsPayload.total_count 0) -or
         [long]$jobsPayload.total_count -gt 100 -or
         -not (Test-ObjectProperty $jobsPayload "jobs")) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "JOB_LIST_INVALID" @($nonAuthority) $runId
     }
     $jobs = @($jobsPayload.jobs)
     if ($jobs.Count -ne [long]$jobsPayload.total_count) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "JOB_LIST_INVALID" @($nonAuthority) $runId
     }
     foreach ($job in $jobs) {
       if (-not (Test-ObjectProperty $job "name") -or
           [string]::IsNullOrWhiteSpace([string]$job.name)) {
-        return New-IncompleteDeployObservation @($nonAuthority) $runId
+        return New-IncompleteDeployObservation "JOB_LIST_INVALID" @($nonAuthority) $runId
       }
     }
     $stagingJobs = @($jobs | Where-Object { [string]$_.name -ceq "Deploy Staging" })
     if ($stagingJobs.Count -gt 1) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "STAGING_JOB_AMBIGUOUS" @($nonAuthority) $runId
     }
     if ($stagingJobs.Count -eq 0) {
       if ($jobs.Count -gt 0 -and
           [string]$run.status -ceq "completed" -and
           [string]$run.conclusion -cne "cancelled") {
-        return New-IncompleteDeployObservation @($nonAuthority) $runId
+        return New-IncompleteDeployObservation "STAGING_JOB_UNRECOGNIZED" @($nonAuthority) $runId
       }
       $nonAuthority.Add([pscustomobject][ordered]@{
           runId = $runId
@@ -1350,7 +1355,7 @@ function Get-PlatformDeployObservation {
         -not (Test-ObjectProperty $staging "conclusion") -or
         -not (Test-ObjectProperty $staging "steps") -or
         [string]::IsNullOrWhiteSpace([string]$staging.status)) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "STAGING_JOB_INVALID" @($nonAuthority) $runId
     }
     $jobId = [long]$staging.id
     $steps = @($staging.steps)
@@ -1386,7 +1391,7 @@ function Get-PlatformDeployObservation {
     }
     if ([string]$staging.status -cne "completed" -or
         [string]::IsNullOrWhiteSpace([string]$staging.conclusion)) {
-      return New-IncompleteDeployObservation @($nonAuthority) $runId
+      return New-IncompleteDeployObservation "STAGING_JOB_INVALID" @($nonAuthority) $runId
     }
 
     return [pscustomobject][ordered]@{
@@ -1402,7 +1407,7 @@ function Get-PlatformDeployObservation {
       unobservableRunId = $null
     }
   }
-  return New-IncompleteDeployObservation @($nonAuthority)
+  return New-IncompleteDeployObservation "NO_EXECUTED_STAGING" @($nonAuthority)
 }
 
 function Get-ProductionObservation {

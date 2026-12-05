@@ -1408,7 +1408,54 @@ exit $LASTEXITCODE
     $f.binding=$binding;$f.cfg.resumePath=Join-Path $f.runtime 'resume-input.json';Save9334 $f.cfg.resumePath $binding;Save9334 $f.config $f.cfg
     return $binding
   }
+  function Set9334HistoricalCaptureAbsent($f) {
+    # The child recorded the conflict and exited nominally; the detached lane
+    # itself must not report success. Do not accept an unrelated wrapper failure.
+    $detachedRefusal='dispatch-lane: owed integration consumer failed: landed-integration-consume: exact attached branch changed before owed integration'
+    if($f.seed.exit -ne 1 -or -not [string]::Equals(([string]$f.seed.stderr).TrimEnd("`r","`n"),$detachedRefusal,[StringComparison]::Ordinal)){
+      throw "9334 historical fixture did not report the exact detached stop (exit=$($f.seed.exit)) $($f.seed.resultPath)"
+    }
+    if(-not [IO.Directory]::Exists($f.runtime)){throw '9334 historical fixture runtime is missing'}
+    $hadCapture=[IO.File]::Exists($f.capturePath)
+    [IO.File]::Delete($f.capturePath)
+    if(Test-Path -LiteralPath $f.capturePath){throw '9334 historical fixture capture is not absent'}
+    Write-Output "CONTROL 9334 historical fixture capture absent; previouslyPresent=$hadCapture"
+  }
   function Launch9334($f,[string[]]$Extra=@()) { Save9334 $f.config $f.cfg; Native9334 $runner (@('-Config',$f.config)+$Extra) }
+  function Complete9334HistoricalCaptureAbsent($f,$binding) {
+    $entryState=Get-InterruptedIntegrationState $f.repo
+    $ledgerPath=Join-Path $f.runtime 'dispatch-log.jsonl'
+    $priorRows=[IO.File]::ReadAllLines($ledgerPath)
+    $run=Launch9334 $f
+    if($run.exit-ne0-or-not(Test-Path -LiteralPath $f.cfg.entry)){
+      throw "9334 historical native resume did not finish (exit=$($run.exit)) $($run.resultPath)"
+    }
+    $entry=Read-RebaseJson $f.cfg.entry
+    $watchdog=Read-RebaseJson (Join-Path $f.runtime "watchdog-lane-$($f.cfg.label).json")
+    $completion=Read-RebaseCompletion $f.obligation $f.runtime
+    $bindingJson=$binding|ConvertTo-Json -Depth 12 -Compress
+    $remoteHead=(Git9334 $f.repo @('ls-remote','--heads','origin',"refs/heads/$($f.branch)")).Split("`t")[0]
+    if((Get-RebaseRecordIdentity $entry)-cne(Get-RebaseRecordIdentity $entryState)-or
+        $watchdog.schemaVersion-cne'watchdog-lane/v4'-or$watchdog.state-cne'exited'-or$watchdog.exitCode-ne0-or
+        $watchdog.attemptId-cne$f.prior.attemptId-or$watchdog.resumeOfLaunchId-cne$f.prior.launchId-or$watchdog.interruptedIntegration-cne$bindingJson-or
+        $completion.schemaVersion-cne'landed-integration-rebase-complete/v3'-or$completion.origin-cne'resume'-or
+        $completion.executionOwner.launchId-cne$watchdog.launchId-or$completion.interruptedIntegration-cne$bindingJson-or
+        $completion.predecessorHead-cne$f.original-or$completion.resultHead-cne$remoteHead-or
+        (Git9334 $f.repo @('rev-parse','HEAD'))-cne$remoteHead-or(Git9334 $f.repo @('branch','--show-current'))-cne$f.branch-or
+        (Git9334 $f.repo @('status','--porcelain=v1','--untracked-files=normal'))-cne''-or
+        (Test-Path -LiteralPath $f.capturePath)){
+      throw "9334 historical native resume did not preserve entry, lineage, clean completion or absent capture $($run.resultPath)"
+    }
+    $rows=[IO.File]::ReadAllLines($ledgerPath)
+    if($rows.Length-ne$priorRows.Length+1-or-not[string]::Equals(($rows[0..($priorRows.Length-1)]-join"`n"),($priorRows-join"`n"),[StringComparison]::Ordinal)){
+      throw "9334 historical native resume changed prior ledger or appended unexpected authority $($run.resultPath)"
+    }
+    $dispatch=$rows[-1]|ConvertFrom-Json -DateKind String
+    if($dispatch.kind-cne'dispatch'-or$dispatch.label-cne$f.cfg.label-or$dispatch.attemptId-cne$f.prior.attemptId){
+      throw "9334 historical native resume did not append only its exact dispatch $($run.resultPath)"
+    }
+    Write-Output "PROOF 9334 historical native resume: exact first-stop entry, same attempt, clean attached completion, prior capture absent, no new review or continuation authority raw=$($run.resultPath)"
+  }
   function RawState9334($f) {
     $files=[ordered]@{};$gitDir=Join-Path $f.repo '.git'
     foreach($file in @(Get-ChildItem -LiteralPath $f.repo -Recurse -File -Force|Sort-Object FullName)){
@@ -1684,7 +1731,7 @@ exit $LASTEXITCODE
       if (-not $Part -or $Part -ceq 'ordinary-historical') {
       $replayMutant=Mutant9334 'ordinary-native-proof' 'landed-integration-evidence.psm1' '    Assert-InterruptedIntegrationReplay $o $firstStop # ORDINARY_RESUME_GUARD_NATIVE_REPLAY' '    # Synthetic omission: independent ordinary native replay.'
       $staged=Fixture9334 'staged'
-      Remove-Item -LiteralPath $staged.capturePath -Force # historical variant: no helper capture, transcript proves the first stop
+      Set9334HistoricalCaptureAbsent $staged # transcript proves the first stop
       [IO.File]::AppendAllText((Join-Path $staged.repo 'README.md'),"unrelated staged mutation`n");[void](Git9334 $staged.repo @('add','--','README.md'))
       $stagedBinding=[ordered]@{schemaVersion='interrupted-canonical-integration/v2';obligation=$staged.obligation;sources=$null;state=(Get-InterruptedIntegrationState $staged.repo)}
       $module=Get-Module|Where-Object{$_.Path-eq(Join-Path $PSScriptRoot 'landed-integration-evidence.psm1')}|Select-Object -First 1
@@ -1694,7 +1741,7 @@ exit $LASTEXITCODE
       Proof9334 ($null-eq$stagedBinding.sources.conflictSha256-and(@($stagedSources.conflict.conflictPaths) -join ',')-ceq'package.json') 'historical ordinary route binds the transcript conflict when no helper capture exists'
       Discriminator9334 $staged 'staged nonconflict bytes cannot become ordinary capture authority' 'INTEGRATION_RESUME_NATIVE_PROOF' $replayMutant
       $historical=Fixture9334 'historical'
-      Remove-Item -LiteralPath $historical.capturePath -Force
+      Set9334HistoricalCaptureAbsent $historical
       $historicalBinding=Bind9334 $historical
       Proof9334 ($null-eq$historicalBinding.sources.conflictSha256) 'historical ordinary stop (no capture, like 9285) binds through transcript grammar plus native replay'
       ValidPlan9334 $historical 'historical ordinary first stop admitted'
@@ -1710,6 +1757,7 @@ exit $LASTEXITCODE
         $contradictionInput=$historicalBinding|ConvertTo-Json -Depth 15|ConvertFrom-Json -DateKind String;$contradictionInput.sources.transcriptSha256=Get-RebaseHash ([IO.File]::ReadAllBytes($transcriptPath));Save9334 $historical.cfg.resumePath $contradictionInput
         Refusal9334 $historical 'later native movement in the transcript contradicts a preserved first stop' 'INTEGRATION_RESUME_SOURCE: contradictory later movement'
       }finally{[IO.File]::WriteAllBytes($transcriptPath,$transcriptBytes);Save9334 $historical.cfg.resumePath $historicalBinding}
+      Complete9334HistoricalCaptureAbsent $historical $historicalBinding
       }
       if (-not $Part -or $Part -ceq 'ordinary-sources') {
       ValidPlan9334 $f 'original ordinary fixture after independent destructive controls'
