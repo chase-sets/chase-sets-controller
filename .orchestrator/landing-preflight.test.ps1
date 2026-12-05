@@ -4,6 +4,7 @@ param(
     "All",
     "OrdinaryReviewHistoryOnly",
     "OrdinaryProductionHistoryOnly",
+    "HistoryCaptureOnly",
     "BreakerClearOnly",
     "DeployResolverOnly",
     "DeployCompletionOnly",
@@ -3732,15 +3733,17 @@ function Get-OrdinaryProductionHistoryGeometry([string]$Path) {
   [pscustomobject][ordered]@{ lines = $lines; bytes = $bytes; rows = @($rows) }
 }
 
-function Invoke-OrdinaryProductionHistoryCli([string]$Path, [string[]]$ProviderPaths, [string]$Label) {
-  $before = @(@($Path) + $ProviderPaths | ForEach-Object { Get-OrdinaryReviewHistoryIdentity $_ }) | ConvertTo-Json -Compress
+function Invoke-OrdinaryProductionHistoryCli([string]$Path, [string[]]$ProviderPaths, [string]$Label, [string]$EntryPoint = $preflight, [switch]$SyntheticApply) {
+  $unchangedPaths = if ($SyntheticApply) { @($ProviderPaths) } else { @($Path) + $ProviderPaths }
+  $before = @($unchangedPaths | ForEach-Object { Get-OrdinaryReviewHistoryIdentity $_ }) | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($env:LANDING_PREFLIGHT_MOCK_LOG, '')
   $psi = [Diagnostics.ProcessStartInfo]::new('pwsh')
   $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   # No AuthorityFixture: reach the literal Get-ProductionObservation reader.
   # Neither history limit is supplied. Every provider request uses New-MockGh.
-  foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $preflight, '-Pr', '6254', '-Action', 'Report', '-MutationDisabled', '-HistoryPath', $Path, '-GhCommand', $mockGh)) {
+  $mode = if ($SyntheticApply) { @('-Action', 'Apply') } else { @('-Action', 'Report', '-MutationDisabled') }
+  foreach ($argument in (@('-NoProfile', '-NonInteractive', '-File', $EntryPoint, '-Pr', '6254', '-HistoryPath', $Path, '-GhCommand', $mockGh) + $mode)) {
     [void]$psi.ArgumentList.Add($argument)
   }
   $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -3751,14 +3754,15 @@ function Invoke-OrdinaryProductionHistoryCli([string]$Path, [string[]]$ProviderP
     $output = $stdout.GetAwaiter().GetResult(); $errorOutput = $stderr.GetAwaiter().GetResult(); $nativeExit = $process.ExitCode
   } finally { $process.Dispose() }
   $watch.Stop()
-  $after = @(@($Path) + $ProviderPaths | ForEach-Object { Get-OrdinaryReviewHistoryIdentity $_ }) | ConvertTo-Json -Compress
+  $after = @($unchangedPaths | ForEach-Object { Get-OrdinaryReviewHistoryIdentity $_ }) | ConvertTo-Json -Compress
   $calls = @([IO.File]::ReadAllLines($env:LANDING_PREFLIGHT_MOCK_LOG))
   Write-Host "CLI ordinary production label=$Label nativeExit=$nativeExit seconds=$($watch.Elapsed.TotalSeconds) identity=$before after=$after providerCalls=$($calls | ConvertTo-Json -Compress) stdout=$output stderr=$errorOutput"
   Assert-True ($nativeExit -eq 0 -and [string]::IsNullOrWhiteSpace($errorOutput)) "ordinary production $Label native exit=$nativeExit stderr=$errorOutput"
   Assert-True ($before -ceq $after) "ordinary production $Label preserves history and private provider fixtures hash/length/mtime"
   Assert-True ($calls.Count -ge 4 -and @($calls | Where-Object { $_ -notmatch '^(api\x1f|run\x1flist\x1f)' }).Count -eq 0) "ordinary production $Label private provider received only observation commands"
   $result = $output | ConvertFrom-Json -DateKind String
-  Assert-True ($result.action -ceq 'report' -and $result.mutationDisabled -eq $true -and $result.mutationCount -eq 0 -and $result.observations.initial.complete -eq $true) "ordinary production $Label complete mutation-disabled Report"
+  Assert-True ($result.mutationCount -eq 0 -and $result.observations.initial.complete -eq $true -and
+    $(if ($SyntheticApply) { $result.action -ceq 'apply' } else { $result.action -ceq 'report' -and $result.mutationDisabled -eq $true })) "ordinary production $Label complete read with zero mutations"
   $result
 }
 
@@ -3777,14 +3781,25 @@ function Assert-OrdinaryProductionHistoryWhole($Actual, $Oracle, [string]$Path, 
     $event = $OpenRaw | ConvertFrom-Json -DateKind String
     Assert-True ($event.kind -ceq 'breaker-open' -and $source[0].rowSha256 -ceq $target[0].rowSha256 -and $source[0].byteLength -eq $target[0].byteLength) "$Label same raw SHA256 and byteLength across geometry"
     Assert-True ($expected.observations.initial.breaker.openRows.Count -eq 1 -and $expected.openBreaker.rows.Count -eq 1) "$Label oracle has exactly the two retained open-row identities"
-    # These are the ONLY physical-line leaves exposed by this fixture. Require
-    # each original oracle identity before changing the deep expected copy.
+    # Require each original oracle identity before changing the expected copy.
     foreach ($row in @($expected.observations.initial.breaker.openRows[0], $expected.openBreaker.rows[0])) {
       Assert-True ($row.key -ceq "$($event.issue)/$($event.pr)" -and $row.openTs -ceq $event.ts -and
         $row.line -eq $source[0].line -and $row.rowSha256 -ceq $source[0].rowSha256 -and $row.byteLength -eq $source[0].byteLength) "$Label original complete compact open-row identity before adjustment"
       $row.line = $target[0].line
     }
     $adjustments += @('$.observations.initial.breaker.openRows[0].line', '$.openBreaker.rows[0].line')
+    $digests = foreach ($geometry in @($compact, $physical)) {
+      $records = @(foreach ($row in $geometry.rows) {
+        $event = $row.raw | ConvertFrom-Json -DateKind String
+        if ($event.kind -cin @('breaker-open', 'breaker-clear') -and $event.breakerScope -cne 'artifact') {
+          [ordered]@{ line = [int]$row.line; rowSha256 = $row.rowSha256 }
+        }
+      })
+      Get-TestSha256 (ConvertTo-Json -InputObject $records -Compress)
+    }
+    Assert-True ($expected.observations.initial.breaker.standingClearHistory.evidenceSha256 -ceq $digests[0]) "$Label compact breaker digest binds physical order"
+    $expected.observations.initial.breaker.standingClearHistory.evidenceSha256 = $digests[1]
+    $adjustments += '$.observations.initial.breaker.standingClearHistory.evidenceSha256'
   } else {
     Assert-True ($expected.observations.initial.breaker.openRows.Count -eq 0 -and $null -eq $expected.openBreaker) "$Label healthy oracle has no physical-line adjustments"
   }
@@ -3831,6 +3846,52 @@ function Test-OrdinaryProductionHistory {
   Copy-Item -LiteralPath $fullPath -Destination $backupPath
   [IO.File]::WriteAllText($smallPath, $smallText, $utf8)
   $small = Invoke-OrdinaryProductionHistoryCli $smallPath $providerPaths 'complete-small'
+  $source = Get-Content -Raw -LiteralPath $preflight
+  $import = 'Import-Module (Join-Path $PSScriptRoot "review-head-contract.psm1") -Force -DisableNameChecking'
+  Assert-True ($source.IndexOf($import, [StringComparison]::Ordinal) -ge 0 -and
+    $source.IndexOf($import, [StringComparison]::Ordinal) -eq $source.LastIndexOf($import, [StringComparison]::Ordinal)) 'instrument only the exact history import'
+  $trace = Join-Path $testRoot 'ordinary-production-history-captures.txt'
+  $tracedEntry = Join-Path $testRoot 'ordinary-production-traced.ps1'
+  $instrumentation = @'
+
+function Read-ExactHeadReviewHistory {
+  param([string]$Path,[int]$MaxRows,[long]$MaxBytes,[switch]$RequireTerminated)
+  [IO.File]::AppendAllText('__TRACE__', "capture`n")
+  review-head-contract\Read-ExactHeadReviewHistory @PSBoundParameters
+}
+'@
+  $instrumentation = $instrumentation.Replace('__TRACE__', $trace.Replace("'", "''"))
+  $rootLiteral = "'" + $PSScriptRoot.Replace("'", "''") + "'"
+  [IO.File]::WriteAllText($tracedEntry, $source.Replace($import, $import + $instrumentation).Replace('$PSScriptRoot', $rootLiteral))
+  $traced = Invoke-OrdinaryProductionHistoryCli $smallPath $providerPaths 'capture-count' $tracedEntry
+  Assert-True ((Get-Content -Raw -LiteralPath $trace) -ceq "capture`n") 'breaker and review share exactly one native history capture per Report'
+  Assert-True (($traced | ConvertTo-Json -Depth 100 -Compress) -ceq ($small | ConvertTo-Json -Depth 100 -Compress)) 'shared history capture does not change or expose any Report field'
+  $applyPath = Join-Path $privateRoot 'apply-between-captures.jsonl'
+  [IO.File]::WriteAllText($applyPath, $passJson + "`n", $utf8)
+  [IO.File]::WriteAllText($trace, '')
+  $betweenCaptures = @'
+$capture = review-head-contract\Read-ExactHeadReviewHistory @PSBoundParameters
+if (-not $script:fixtureAppended) {
+  if ($Path -cne '__FIXTURE__') { throw 'Unexpected synthetic ledger path' }
+  [IO.File]::AppendAllText($Path, '__EVENT__' + "`n")
+  $script:fixtureAppended = $true
+}
+$capture
+'@
+  $betweenCaptures = $betweenCaptures.Replace('__FIXTURE__', $applyPath.Replace("'", "''")).Replace('__EVENT__', $lateJson.Replace("'", "''"))
+  $applyEntry = Join-Path $testRoot 'ordinary-production-apply-traced.ps1'
+  $clippedSource = $source.Replace($import, $import + $instrumentation.Replace('review-head-contract\Read-ExactHeadReviewHistory @PSBoundParameters', $betweenCaptures))
+  $enqueue = 'function Invoke-EnqueueMutation([string]$PullRequestId, [string]$ExpectedHeadOid = "", [bool]$RepairAdmission = $false) {'
+  Assert-True ($clippedSource.Contains($enqueue)) 'synthetic Apply mutation tripwire binds the actual queue entry point'
+  $clippedSource = $clippedSource.Replace($enqueue, $enqueue + "`n  throw 'Synthetic Apply unexpectedly reached enqueue'")
+  [IO.File]::WriteAllText($applyEntry, $clippedSource.Replace('$PSScriptRoot', $rootLiteral))
+  $apply = Invoke-OrdinaryProductionHistoryCli $applyPath $providerPaths 'fresh-final-capture' $applyEntry -SyntheticApply
+  Assert-True ((Get-Content -Raw -LiteralPath $trace) -ceq "capture`ncapture`n" -and
+    [IO.File]::ReadAllText($applyPath) -ceq ($passJson + "`n" + $lateJson + "`n") -and
+    $apply.observations.initial.breaker.healthy -eq $true -and $apply.observations.final.breaker.healthy -eq $false -and
+    $apply.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $apply.review.state -ceq 'authorized') 'Apply observes the newly opened breaker on a fresh final capture without enqueue'
+  Write-Output 'PASS ordinary production history captures: Report=1 Apply=2 fresh final breaker no enqueue'
+  if ($RegressionOnly -eq 'HistoryCaptureOnly') { return }
   $whole = Invoke-OrdinaryProductionHistoryCli $fullPath $providerPaths 'complete-full'
   Assert-OrdinaryProductionHistoryWhole $whole $small $fullPath $smallPath $lateJson 'complete'
   Assert-True ($whole.status -ceq 'refused' -and $whole.reason -ceq 'PIPELINE_BREAKER_OPEN' -and
@@ -3930,9 +3991,9 @@ try {
   $env:LANDING_PREFLIGHT_MOCK_LOG = Join-Path $testRoot "mock-gh.log"
   Set-RealDeployJobFixtures
 
-  if ($RegressionOnly -in @('All', 'OrdinaryProductionHistoryOnly')) {
+  if ($RegressionOnly -in @('All', 'OrdinaryProductionHistoryOnly', 'HistoryCaptureOnly')) {
     Test-OrdinaryProductionHistory
-    if ($RegressionOnly -eq 'OrdinaryProductionHistoryOnly') { return }
+    if ($RegressionOnly -ne 'All') { return }
   }
 
   # #8526: synthetic queued, pre-merge observation through the real Report adapter.

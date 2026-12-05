@@ -1410,7 +1410,7 @@ function Get-PlatformDeployObservation {
   return New-IncompleteDeployObservation "NO_EXECUTED_STAGING" @($nonAuthority)
 }
 
-function Get-ProductionObservation {
+function Get-ProductionObservation([ref]$RoundHistory) {
   $owner, $name = $Repository.Split("/")
   $query = @'
 query($owner:String!, $name:String!, $pr:Int!, $cursor:String) {
@@ -1579,7 +1579,10 @@ query($owner:String!, $name:String!, $pr:Int!, $cursor:String) {
   $deploy = Get-PlatformDeployObservation
   $changeScope = Get-HostedChangeScopeObservation ([string]$pull.headRefOid) ([object[]]@($changeScopeCheckCandidates))
 
+  # Share this bounded capture within the round, never with a subsequent
+  # authority observation or the locked reservation and append transactions.
   $history = Read-ExactHeadReviewHistory -Path $HistoryPath -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes -RequireTerminated
+  $RoundHistory.Value = $history
   $breaker = Get-PipelineBreakerObservation $history
   $queueSources = if ((Get-StandingRepairCircuit $breaker) -and
       [IO.Path]::GetFullPath($HistoryPath) -ceq [IO.Path]::GetFullPath($standingRepairLedgerPath)) {
@@ -3773,7 +3776,8 @@ function Get-FixtureScenario {
 
 $fixtureScenario = if ($AuthorityFixture -or $AuthorityScenario) { Get-FixtureScenario } else { $null }
 $observationIndex = 0
-function Get-AuthorityObservation {
+function Get-AuthorityObservation([ref]$RoundHistory) {
+  $RoundHistory.Value = $null
   if ($fixtureScenario) {
     $observations = @($fixtureScenario.observations)
     if ($observationIndex -ge $observations.Count) {
@@ -3782,11 +3786,14 @@ function Get-AuthorityObservation {
     $observation = $observations[$observationIndex]
     $script:observationIndex += 1
     $expectedHead = if ($observation.pr) { [string]$observation.pr.head } else { "" }
+    if ($expectedHead -cmatch '^[a-f0-9]{40}$') {
+      $RoundHistory.Value = Read-ExactHeadReviewHistory -Path $HistoryPath -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes -RequireTerminated
+    }
     $sourceScope = if ($observation.PSObject.Properties["changeScope"]) { $observation.changeScope } else { $null }
     $observation | Add-Member -NotePropertyName changeScope -NotePropertyValue (ConvertTo-EffectiveChangeScope $sourceScope $expectedHead) -Force
     return $observation
   }
-  return Get-ProductionObservation
+  return Get-ProductionObservation $RoundHistory
 }
 
 function Get-ImmediateQueueObservation {
@@ -3941,9 +3948,9 @@ function Test-NonHoldPreflightObservation($Observation, $Review, [switch]$Prereq
   [pscustomobject][ordered]@{ status = "eligible"; reason = "ALL_AUTHORITY_CURRENT"; repair = $false }
 }
 
-function Get-ReviewReduction([string]$Head) {
-  $history = Read-ExactHeadReviewHistory -Path $HistoryPath -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes -RequireTerminated
-  Reduce-ExactHeadReview -Pr $Pr -CurrentHead $Head -History $history
+function Get-ReviewReduction([string]$Head, $RoundHistory) {
+  if ($null -eq $RoundHistory) { return $null }
+  Reduce-ExactHeadReview -Pr $Pr -CurrentHead $Head -History $RoundHistory
 }
 
 function Test-StandingRepairReview($Review, [string]$Head) {
@@ -4715,12 +4722,14 @@ $script:decision7643Evaluation = $null
 $script:standingRepairEvaluation = $null
 $script:enqueueAttempts = 0
 $script:dequeueAttempts = 0
-$initial = Get-AuthorityObservation
+$roundHistory = $null
+$initial = Get-AuthorityObservation ([ref]$roundHistory)
 $initialReview = if ($initial.pr -and [string]$initial.pr.head -cmatch "^[a-f0-9]{40}$") {
-  Get-ReviewReduction ([string]$initial.pr.head)
+  Get-ReviewReduction ([string]$initial.pr.head) $roundHistory
 } else {
   $null
 }
+$roundHistory = $null
 $initialDecision = Test-PreflightObservation $initial $initialReview
 $initialFrontier = $script:frontierEvaluation
 $initialDecision7643 = $script:decision7643Evaluation
@@ -4778,13 +4787,14 @@ if ($MutationDisabled) {
   return
 }
 
-$final = Get-AuthorityObservation
+$final = Get-AuthorityObservation ([ref]$roundHistory)
 if ($null -eq $final.pr -or [string]$final.pr.head -cne [string]$initial.pr.head) {
   New-PreflightResult "unknown" "HEAD_MOVED_BETWEEN_READS" 0 $initial $final $initialReview |
     ConvertTo-Json -Depth 100
   return
 }
-$finalReview = Get-ReviewReduction ([string]$final.pr.head)
+$finalReview = Get-ReviewReduction ([string]$final.pr.head) $roundHistory
+$roundHistory = $null
 $script:frontierEvaluation = $null
 $script:decision7643Evaluation = $null
 $script:standingRepairEvaluation = $null
@@ -4950,14 +4960,15 @@ if ($repairAdmission) {
   }
   try {
     if ($standingAdmission -and $fixtureScenario.standingAuditThrows -eq $true) { throw 'synthetic audit error' }
-    $auditObservation = Get-AuthorityObservation
+    $auditObservation = Get-AuthorityObservation ([ref]$roundHistory)
     $auditEvaluation = if ($standingAdmission) {
-      Test-StandingRepairAdmission $auditObservation (Get-ReviewReduction ([string]$final.pr.head)) $mutationResult $immediateQueue
+      Test-StandingRepairAdmission $auditObservation (Get-ReviewReduction ([string]$final.pr.head) $roundHistory) $mutationResult $immediateQueue
     } elseif ($decision7643Admission) {
       Test-Decision7643LandingAdapter $auditObservation $mutationResult $immediateQueue
     } else {
       Test-BreakerRepairFrontier $auditObservation $mutationResult $immediateQueue
     }
+    $roundHistory = $null
   } catch {
     if (-not $standingAdmission) { throw }
     Write-StandingRepairPark 'STANDING_REPAIR_POST_SUBMIT_UNCONFIRMED' $initial $final $finalReview
