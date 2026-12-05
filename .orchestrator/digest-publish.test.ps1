@@ -11,8 +11,9 @@ function Get-DigestHeaderStamp([string]$Body){
 function Test-SameDigestPublication([string]$DryBody,[string]$PostedBody,[string]$ReceiptStamp){
   $dryStamp=Get-DigestHeaderStamp $DryBody
   $postedStamp=Get-DigestHeaderStamp $PostedBody
-  return ($null -ne $dryStamp -and $null -ne $postedStamp -and $postedStamp.Value -ceq $ReceiptStamp -and
-    $DryBody.Remove($dryStamp.Index,$dryStamp.Length) -ceq $PostedBody.Remove($postedStamp.Index,$postedStamp.Length))
+  return ($null -ne $dryStamp -and $null -ne $postedStamp -and
+    [string]::Equals($postedStamp.Value,$ReceiptStamp,[StringComparison]::Ordinal) -and
+    [string]::Equals($DryBody.Remove($dryStamp.Index,$dryStamp.Length),$PostedBody.Remove($postedStamp.Index,$postedStamp.Length),[StringComparison]::Ordinal))
 }
 try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'dispatch.jsonl';$cost=Join-Path $root 'cost.jsonl';$now=[datetimeoffset]::UtcNow
   $rows=@(
@@ -232,6 +233,9 @@ exit 0
   $laterPost=$actualPost.Remove($stamp.Index,$stamp.Length).Insert($stamp.Index,$otherStamp)
   Assert-Digest (Test-SameDigestPublication $dryBody $laterPost $otherStamp) 'distinct valid observation time should not change the generated comparison'
   Assert-Digest (-not (Test-SameDigestPublication $dryBody $laterPost $postResult.ts)) 'mismatched post receipt accepted'
+  $invisible=[char]0x200B
+  Assert-Digest (-not (Test-SameDigestPublication $dryBody ($laterPost+$invisible) $otherStamp)) 'different body bytes accepted under linguistic equality'
+  Assert-Digest (-not (Test-SameDigestPublication $dryBody $laterPost ($otherStamp+$invisible))) 'different receipt bytes accepted under linguistic equality'
   Assert-Digest (-not (Test-SameDigestPublication $dryBody $actualPost.Replace('Cycle digest','Synthetic wrong title') $postResult.ts)) 'changed header title accepted'
   $badStamp='2026-02-31T00:00:00Z'
   $invalidPost=$actualPost.Remove($stamp.Index,$stamp.Length).Insert($stamp.Index,$badStamp)
