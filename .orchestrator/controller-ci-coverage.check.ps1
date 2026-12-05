@@ -111,8 +111,8 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
   }
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1')
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
-  $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1')
-  Assert-Ci (@($Manifest.items).Count-eq17-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
+  Assert-Ci (@($Manifest.items).Count-eq18-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
@@ -240,7 +240,7 @@ $dispatchBaseline=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob'
 # no-write preparation, v3 capacity evidence and consumed forecast bytes.
 $dispatchReviewRetirement=@{
   baselineSha256='011bfa85488aaefa4c4c8b3f852fbf60490cdc15c063b71dfb194cb9bedd2a31'
-  replacementSha256='1444f91940fac5d74099016f54521888c045a1556bea8665d060b089546ce70a'
+  replacementSha256='feedc01e7bffb742120ad664b9314bcef22b1b3eec1a2e81cbe5520ac3847890'
   helpers=@('function:Set-StrictForecast','function:Get-StrictInventory','function:New-StrictPrelog','function:Complete-StrictRecovery')
 }
 function Get-DispatchReviewBlock([string]$Source,[string]$Start,[string]$End) {
@@ -260,7 +260,7 @@ function Get-DispatchReviewRetirement([string]$Source,[string]$Baseline,$Binding
   }
   $retired=Get-DispatchAssertionCensus $old
   $bound=Get-DispatchAssertionCensus $replacement
-  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 15) 'review retirement/replacement assertion census changed'
+  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 22) 'review retirement/replacement assertion census changed'
   $oldKeys=Get-DispatchCoverageKeys $old
   $newKeys=Get-DispatchCoverageKeys $Source
   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -310,8 +310,8 @@ $dispatchAssertionMoves=[ordered]@{
   'CommandAst:Assert-True ($claudeHelpProcess.ExitCode -eq 0) "installed Claude CLI accepts the exact disallowed-tool argument shape"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: installed Claude --help exit')
   'CommandAst:Assert-True ((Get-Content -Raw -LiteralPath $claudeHelpOutput) -match "--disallowedTools") "installed Claude help confirms the supported disallowed-tools option"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: hosted option check missing --disallowedTools')
 }
-# Only the unscoped review block changes: 152 - 47 retired + 15 replacements = 120.
-$dispatchAssertionParts=@{'unscoped'=120;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
+# The unscoped review block retains its 15 replacements and adds seven paced-route controls.
+$dispatchAssertionParts=@{'unscoped'=127;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline
@@ -347,7 +347,7 @@ foreach($replacementMutant in @(
 )) {
   Refuses-Coverage { Assert-DispatchCoverageKeys $replacementMutant $dispatchBaseline }
 }
-Write-Output 'PASS review proof retirement: 47 exact strict assertions and four helpers bound to 15 direct-review assertions; missing/unused/duplicate bindings and omitted/duplicate/changed-predicate/misowned replacements refused'
+Write-Output 'PASS review proof retirement: 47 exact strict assertions and four helpers bound to 15 direct-review and seven paced-route assertions; missing/unused/duplicate bindings and omitted/duplicate/changed-predicate/misowned replacements refused'
 $assertOnly="`n  Assert-True (`$codex.laneRole -eq `"review`") `"omitted lane role defaults to review without prompting`"`n"
 Assert-Ci ($dispatchSource.Contains($assertOnly)) 'dispatch Assert-only mutant anchor missing'
 Assert-Ci (@(Get-DispatchCoverageKeys $dispatchSource.Replace($assertOnly,"`n")) -contains 'call:Assert-True') 'Assert-only mutant control: command-name keys alone stay green'
