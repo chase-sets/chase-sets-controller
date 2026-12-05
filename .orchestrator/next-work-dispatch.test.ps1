@@ -10,7 +10,7 @@ function Assert-NextWork($Condition, [string]$Message) {
 function New-Fixture {
   @{
     schemaVersion = 'next-work/v1'; repository = 'chase-sets/chase-sets'
-    generatedAt = '2026-12-04T22:00:00.000Z'; excludedMilestones = @(8,9)
+    generatedAt = '2026-12-04T22:00:00.000Z'; excludedMilestones = @()
     classes = @{
       product = @(
         @{ issue=11; rank=1; laneClass='product'; action='readiness-check'; boardStatus='In Progress' }
@@ -23,9 +23,9 @@ function New-Fixture {
     }
   }
 }
-function Read-Fixture($Fixture, [int[]]$Milestones = @(9,8)) {
+function Read-Fixture($Fixture) {
   $bytes = [Text.Encoding]::UTF8.GetBytes(($Fixture | ConvertTo-Json -Depth 9))
-  Read-NextWorkDispatchArtifact -Bytes $bytes -PlatformMilestones $Milestones -Now $now
+  Read-NextWorkDispatchArtifact -Bytes $bytes -Now $now
 }
 function Assert-Refuses([string]$Code, [scriptblock]$Action) {
   $observed = $null
@@ -52,10 +52,8 @@ $absent = Get-NextWorkDispatchOrder $artifact 98 @()
 Assert-NextWork ($absent.RequiresReason -and $null -eq $absent.LaneClass) 'Classless issue did not require reason'
 Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Get-NextWorkDispatchOrder $artifact 14 @() }
 
-Assert-Refuses 'NEXT_WORK_INVALID' { Read-Fixture $fixture @(8) }
-Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.excludedMilestones=@(8,8,9); Read-Fixture $f }
-$noExclusions=New-Fixture; $noExclusions.excludedMilestones=@()
-Assert-NextWork ($null -ne (Read-Fixture $noExclusions @())) 'No platform exclusions refused'
+Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.excludedMilestones=@(8); Read-Fixture $f }
+Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.excludedMilestones=$null; Read-Fixture $f }
 Assert-Refuses 'NEXT_WORK_STALE' { $f=New-Fixture; $f.generatedAt='2026-12-04T21:59:59.999Z'; Read-Fixture $f }
 Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.generatedAt='2026-12-04T22:30:00.001Z'; Read-Fixture $f }
 Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.repository='Chase-Sets/chase-sets'; Read-Fixture $f }
@@ -66,14 +64,14 @@ Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.classes.ops=$f.classes.o
 Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.classes.ops[0].issue='21'; Read-Fixture $f }
 Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.classes.ops[0].action='unknown'; Read-Fixture $f }
 Assert-Refuses 'NEXT_WORK_INVALID' { $f=New-Fixture; $f.classes.ops[0].laneClass='product'; Read-Fixture $f }
-Assert-Refuses 'NEXT_WORK_INVALID' { Read-NextWorkDispatchArtifact -Bytes ([byte[]]@(255)) -PlatformMilestones @() -Now $now }
+Assert-Refuses 'NEXT_WORK_INVALID' { Read-NextWorkDispatchArtifact -Bytes ([byte[]]@(255)) -Now $now }
 Assert-Refuses 'NEXT_WORK_INVALID' {
   $raw = '[' + [Text.Encoding]::UTF8.GetString($fixtureBytes) + ']'
-  Read-NextWorkDispatchArtifact -Bytes ([Text.Encoding]::UTF8.GetBytes($raw)) -PlatformMilestones @(8,9) -Now $now
+  Read-NextWorkDispatchArtifact -Bytes ([Text.Encoding]::UTF8.GetBytes($raw)) -Now $now
 }
 Assert-Refuses 'NEXT_WORK_INVALID' {
   $raw = '{"schemaVersion":"next-work/v0",' + [Text.Encoding]::UTF8.GetString($fixtureBytes).Substring(1)
-  Read-NextWorkDispatchArtifact -Bytes ([Text.Encoding]::UTF8.GetBytes($raw)) -PlatformMilestones @(8,9) -Now $now
+  Read-NextWorkDispatchArtifact -Bytes ([Text.Encoding]::UTF8.GetBytes($raw)) -Now $now
 }
 
 Write-Output 'next-work selector checks passed'
@@ -129,3 +127,40 @@ Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' {
   Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original'))) @($invalid) $true
 }
 Write-Output 'maps live lanes to issues or refuses: 13 checks passed'
+
+$ledger = Join-Path ([IO.Path]::GetTempPath()) ("next-work-routing-" + [guid]::NewGuid().ToString('N') + '.jsonl')
+$encoding = [Text.UTF8Encoding]::new($false)
+$live = @($relaunch.label)
+try {
+  $lines = @(
+    '{"kind":"next-work-selection","schema":"next-work-selection/v1","label":"original","issue":999}',
+    '{"kind":"dispatch","label":"original","issue":998}',
+    ($original | ConvertTo-Json -Compress -Depth 9),
+    ($relaunch | ConvertTo-Json -Compress -Depth 9).Replace('dispatchRoutingSchema','dispatch\u0052outingSchema'),
+    ((New-RoutingRow 'unrelated' 'unrelated' 42) | ConvertTo-Json -Compress -Depth 9)
+  )
+  $baseline = ($lines -join "`r`n") + "`r`n"
+  [IO.File]::WriteAllText($ledger, $baseline, $encoding)
+  $writer = [IO.File]::Open($ledger, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+  try {
+    $actual = @(Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live)
+    Assert-NextWork ($actual.Count -eq 2 -and $actual[1].label -ceq $relaunch.label) 'Did not capture exact routing while canonical append is open'
+    $actualJoin = Get-NextWorkCoveredIssues (New-Census @((New-LiveOwner 'original.wd1.next'))) $actual $true
+    Assert-NextWork ($actualJoin.CoveredIssues.Count -eq 1 -and $actualJoin.CoveredIssues[0] -eq 11) 'Selection row spoofed the issue or escaped routing key was skipped'
+    $writer.Write($encoding.GetBytes("{`"kind`":`"log-note`"}`n"))
+    $writer.Flush()
+  } finally { $writer.Dispose() }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live -MaxBytes 20 }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live -MaxRows 2 }
+  foreach ($suffix in @('{"kind":"dispatch"',"[false]`n",($lines[2].Replace('"label":','"label":"forged","label":')+"`n"),($lines[2].Replace('"attemptId":','"attemptId":"forged","attemptId":')+"`n"))) {
+    [IO.File]::WriteAllText($ledger, $baseline + $suffix, $encoding)
+    Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live }
+  }
+  [IO.File]::WriteAllBytes($ledger, [byte[]]@(255, 10))
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live }
+} finally {
+  Remove-Item -LiteralPath $ledger -ErrorAction SilentlyContinue
+}
+Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live }
+Assert-NextWork (@(Read-NextWorkRoutingRows -Path $ledger -LiveLabels @()).Count -eq 0) 'No live labels should need no history read'
+Write-Output 'next-work routing ledger checks passed'

@@ -11,7 +11,6 @@ function Test-NextWorkMembers($Value, [string[]]$Names) {
 function Read-NextWorkDispatchArtifact {
   param(
     [byte[]]$Bytes,
-    [Parameter(Mandatory)][AllowEmptyCollection()][int[]]$PlatformMilestones,
     [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
   )
 
@@ -32,11 +31,9 @@ function Read-NextWorkDispatchArtifact {
       $generated -gt $Now) { throw 'NEXT_WORK_INVALID' }
   if ($Now - $generated -gt [TimeSpan]::FromMinutes(30)) { throw 'NEXT_WORK_STALE' }
 
-  $excluded = [Collections.Generic.HashSet[int]]::new()
-  foreach ($number in $doc.excludedMilestones) {
-    if (-not (Test-DispatchJsonInteger $number 1) -or -not $excluded.Add([int]$number)) { throw 'NEXT_WORK_INVALID' }
-  }
-  if (-not $excluded.SetEquals([int[]]@($PlatformMilestones))) { throw 'NEXT_WORK_INVALID' }
+  # The current producer excludes held issues by native label. Dispatch must
+  # not allow an operator-supplied milestone filter to hide higher-ranked work.
+  if ($doc.excludedMilestones.Count -ne 0) { throw 'NEXT_WORK_INVALID' }
 
   $laneClasses = @('product','ops','other')
   $actions = [Collections.Generic.HashSet[string]]::new([string[]]@(
@@ -88,6 +85,86 @@ function Get-NextWorkDispatchOrder {
     }
   }
   [pscustomobject]@{ LaneClass = $null; Action = $null; FrontierRank = $null; SkippedAbove = [int[]]@(); RequiresReason = $true }
+}
+
+function Select-NextWorkRoutingLines([byte[]]$Bytes, [string[]]$LiveLabels, [int]$MaxRows) {
+  if (-not ('ChaseSets.NextWorkRoutingLines' -as [type])) {
+    # Keep the bounded, native JSON walk off the PowerShell per-row pipeline.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+
+namespace ChaseSets {
+    public static class NextWorkRoutingLines {
+        public static string[] Select(byte[] bytes, string[] liveLabels, int maxRows) {
+            var labels = new HashSet<string>(liveLabels, StringComparer.Ordinal);
+            var attempts = new HashSet<string>(StringComparer.Ordinal);
+            var routed = new List<(string Attempt, string Line)>();
+            using var reader = new StringReader(new UTF8Encoding(false, true).GetString(bytes));
+            int count = 0;
+            for (string line; (line = reader.ReadLine()) != null;) {
+                if (++count > maxRows || line.Length > 2097152) throw new InvalidDataException();
+                using var doc = JsonDocument.Parse(line);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException();
+                if (!doc.RootElement.TryGetProperty("dispatchRoutingSchema", out _)) continue;
+                string label = null, attempt = null;
+                // A duplicate could hide a matching label or attempt from selection.
+                foreach (var property in doc.RootElement.EnumerateObject()) {
+                    if (property.NameEquals("label")) {
+                        if (label != null || property.Value.ValueKind != JsonValueKind.String) throw new InvalidDataException();
+                        label = property.Value.GetString();
+                    } else if (property.NameEquals("attemptId")) {
+                        if (attempt != null || property.Value.ValueKind != JsonValueKind.String) throw new InvalidDataException();
+                        attempt = property.Value.GetString();
+                    }
+                }
+                if (String.IsNullOrEmpty(label) || String.IsNullOrEmpty(attempt)) throw new InvalidDataException();
+                routed.Add((attempt, line));
+                if (labels.Contains(label)) attempts.Add(attempt);
+            }
+            var selected = new List<string>();
+            foreach (var row in routed) if (attempts.Contains(row.Attempt)) selected.Add(row.Line);
+            return selected.ToArray();
+        }
+    }
+}
+'@
+  }
+  [ChaseSets.NextWorkRoutingLines]::Select($Bytes, $LiveLabels, $MaxRows)
+}
+
+function Read-NextWorkRoutingRows {
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$LiveLabels,
+    [ValidateRange(1,134217728)][int]$MaxBytes = 134217728,
+    [ValidateRange(1,150000)][int]$MaxRows = 150000
+  )
+
+  try {
+    if ($LiveLabels.Count -eq 0) { return }
+    # Match the canonical append writer's sharing contract. Parse only after
+    # closing the live file, and never accept growth during capture or a torn row.
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      $length = $stream.Length
+      if ($length -gt $MaxBytes) { throw 'byte limit' }
+      $bytes = [byte[]]::new([int]$length)
+      $stream.ReadExactly($bytes)
+      if ($stream.Length -ne $length -or ($length -gt 0 -and $bytes[-1] -ne 10)) { throw 'moved or partial snapshot' }
+    } finally { $stream.Dispose() }
+
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($line in (Select-NextWorkRoutingLines $bytes $LiveLabels $MaxRows)) {
+      $row = ConvertFrom-DispatchClosedJson $line
+      if ($null -eq $row) { throw 'invalid routing row' }
+      $rows.Add($row)
+    }
+    return $rows.ToArray()
+  } catch { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
 }
 
 function Get-NextWorkCoveredIssues {
@@ -151,4 +228,4 @@ function Get-NextWorkCoveredIssues {
   [pscustomobject]@{ ActiveLanes = $mapped.ToArray(); CoveredIssues = [int[]]@($covered | Sort-Object) }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Get-NextWorkCoveredIssues
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues
