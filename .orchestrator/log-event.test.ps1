@@ -38,6 +38,26 @@ function Test-NextWorkSelectionPair {
   Assert-Log ($selectionRow.schema -ceq 'next-work-selection/v1' -and $selectionRow.kind -ceq 'next-work-selection' -and
     $selectionRow.skippedAbove.Count -eq 1 -and $selectionRow.skippedAbove[0] -eq 90) 'adjacent selection retains exact schema and skip evidence'
 
+  Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Force -DisableNameChecking
+  $beforePairPath = Join-Path $root 'next-work-dispatch-only.jsonl'
+  [IO.File]::WriteAllLines($beforePairPath, [string[]]@($lines[0], $lines[1]), [Text.UTF8Encoding]::new($false))
+  $withoutSelection = Read-ExactHeadReviewHistory -Path $beforePairPath
+  $withSelection = Read-ExactHeadReviewHistory -Path $pairPath
+  Assert-Log ($withoutSelection.complete -and $withSelection.complete -and $withSelection.rows.Count -eq 3 -and
+    $withSelection.rows[1].rawSha256 -ceq $withoutSelection.rows[1].rawSha256) 'selection preserves readable history and routing row identity'
+  $query = Join-Path $PSScriptRoot 'dispatch-count-history.ps1'
+  $attempts = & $query -DispatchIssue 123 -DispatchCandidateState open -DispatchAuthority clear -DispatchLogPath $pairPath | ConvertFrom-Json
+  Assert-Log ($attempts.state -ceq 'BELOW_THRESHOLD' -and $attempts.dispatchCount -eq 1) 'selection is not a second dispatch attempt'
+  $beforeReview = Reduce-ExactHeadReview -Pr 321 -CurrentHead ('a'*40) -History $withoutSelection
+  $afterReview = Reduce-ExactHeadReview -Pr 321 -CurrentHead ('a'*40) -History $withSelection
+  Assert-Log ($afterReview.state -ceq $beforeReview.state -and $afterReview.reason -ceq $beforeReview.reason -and
+    $null -eq $afterReview.latest) 'selection does not acquire exact-head review authority'
+  $beforeIntegration = Reduce-LandedIntegrationAuthority $withoutSelection 321 'synthetic/branch' ('a'*40)
+  $afterIntegration = Reduce-LandedIntegrationAuthority $withSelection 321 'synthetic/branch' ('a'*40)
+  Assert-Log ($afterIntegration.state -ceq $beforeIntegration.state -and $afterIntegration.reason -ceq $beforeIntegration.reason -and
+    -not $afterIntegration.globalUnknown -and $afterIntegration.authorityRows.Count -eq 0) 'selection does not acquire integration authority'
+  Write-Output 'PASS next-work reader compatibility: one dispatch and unchanged review and integration authority'
+
   $planning = $routeArgs.Clone(); $planning.LaneRole='planning'; $planning.Remove('Issue')
   $planningSelection = @{}; foreach ($field in $sample.Keys) {$planningSelection[$field]=$null}
   $planningSelection.enforcement='exempt:planning'; $planning.NextWorkSelection=$planningSelection|ConvertTo-Json -Compress
