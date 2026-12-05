@@ -1,6 +1,6 @@
 # Watcher failure and lane recovery
 
-Read for a watcher failure, membership transition or refused relaunch only.
+Read this section for a watcher failure, membership transition or refused relaunch.
 `lane-stall-watchdog-batch.ps1` and `lane-stall-watchdog.ps1` own result schemas.
 
 The native PS7 batch defaults to 120-second polls, three unchanged observations,
@@ -32,3 +32,25 @@ label, canonical runtime/transcript and launcher/child creation identity. Only
 exact owner exit releases occupancy. Reused PID alone, malformed/legacy-live
 records, multiple candidates or possible descendants retain unknown occupancy.
 Never infer safety from transcript silence or wrapper exit.
+
+## Fresh-lane pacing
+
+Evaluate each prepared fresh-lane route with `capacity-pacing.ps1` and
+`-CandidateProject chase-sets -CandidateKind product-lane`, passing its
+exact `-CandidateModel` and `-CandidateEffort`. It reads fresh
+`GET http://127.0.0.1:8318/api/work`: burn permits ready work subject to
+existing gates, pace needs measured exact-cohort fit, idle admits no fresh work.
+Unknown advice or census means zero. No local burn or headroom math.
+Provider `newLaneAllowance` is for this candidate only. Require the pacing
+result's candidate provider/model/effort and
+`registryAuthorityDigest` to match `-PrepareRoute` (the digest is under
+`routing`). Positive allowance and ready work calls for dispatch. Launch with
+the same request plus `-ExpectedPacedRoute` set to its `pacedRouteIdentity`.
+On `PACED_ROUTE_CHANGED`, prepare and pace again before retrying. Prepare and
+pace separately for each fresh start. Require live unambiguous ownership,
+safe memory/verifier capacity, healthy queue/deploy. Product/reviews/repairs
+first; backfill before scaling. Model-routing owns quotas.
+
+`dispatch-lane.ps1` declares each acknowledged model child under `chase-sets`,
+attaches the root session and ends the same launch ID. Do not post a second
+declaration for a dispatched lane. Declaration failures warn, never block.

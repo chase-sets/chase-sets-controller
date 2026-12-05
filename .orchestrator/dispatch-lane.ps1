@@ -90,6 +90,8 @@ param(
   # Optional route inspection: run admission and the capacity resolver, print
   # JSON, and write no LKG cache, output, ledger row, snapshot or process.
   [switch]$PrepareRoute,
+  # Fresh scaling only: bind the launch to the route evaluated by pacing.
+  [ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedPacedRoute,
   # Permit reusing an existing non-empty output stem (e.g. an intentional
   # same-label resume after the prior process was confirmed dead).
   [switch]$Force,
@@ -174,16 +176,23 @@ if ($ReviewArtifact -and $LaneRole -cne 'review') { throw 'dispatch-lane: -Revie
 if ($PrepareRoute -and ($IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or $ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath)) {
   throw 'dispatch-lane: -PrepareRoute prepares fresh dispatch routes only'
 }
+if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and
+    ($PrepareRoute -or $IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or
+     $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0)) {
+  throw 'dispatch-lane: -ExpectedPacedRoute applies only to a fresh launch'
+}
 
 . (Join-Path $PSScriptRoot 'routing-data.ps1') -Library -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath
 
 function Resolve-DispatchRouting {
   if ([bool]$Model -ne [bool]$Effort) { throw 'dispatch-lane: explicit -Model and -Effort must be supplied together' }
+  # A paced route must compare before even refreshing the routing cache.
+  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute
   if (-not $Model) {
     if ($Row -lt 1) { throw 'dispatch-lane: row-based selection requires -Row 1..15' }
-    return Resolve-RoutingSelection -Row $Row -Harness $Harness -Slot $Slot -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$PrepareRoute
+    return Resolve-RoutingSelection -Row $Row -Harness $Harness -Slot $Slot -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$readOnly
   }
-  return Resolve-RoutingSelection -Row $Row -Harness $Harness -Model $Model -Effort $Effort -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$PrepareRoute
+  return Resolve-RoutingSelection -Row $Row -Harness $Harness -Model $Model -Effort $Effort -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$readOnly
 }
 
 $routingExplicit = [bool]$Model
@@ -881,6 +890,17 @@ if ($null -ne $capacity.capacityFlip) {
   $Placement=[string]$dispatchRouting.placement
 }
 $dispatchRouting.placement=$Placement
+$pacedRouteIdentity = if ($PrepareRoute -or $PSBoundParameters.ContainsKey('ExpectedPacedRoute')) {
+  Get-RoutingPayloadDigest ([ordered]@{
+    format='paced-dispatch-route/v1'
+    laneRole=$LaneRole; label=$Label; worktree=$worktreeResolved; branch=$admissionBranch; head=$admissionHead
+    harness=$Harness; model=$Model; effort=$Effort; row=[int]$Row; placement=$Placement; slot=$dispatchRouting.slot
+    policyGeneration=$dispatchRouting.policyGeneration; registryAuthorityDigest=$dispatchRouting.registryAuthorityDigest
+  })
+}
+if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and $ExpectedPacedRoute -cne $pacedRouteIdentity) {
+  throw 'PACED_ROUTE_CHANGED: prepare and pace the exact route again before launching'
+}
 # A fresh route's harness is final once the capacity flip is resolved. Refuse
 # a Claude settings conflict before optional route inspection or a dry-run plan.
 if (-not $InterruptedIntegrationResumePath -and $Harness -eq "claude") {
@@ -893,6 +913,7 @@ function Write-DispatchPreparedRoute {
     worktree = $worktreeResolved; branch = $admissionBranch; head = $admissionHead; identityMode = $admissionIdentityMode
     harness = $Harness; model = $Model; effort = $Effort; row = [int]$Row; placement = $Placement
     routing = $dispatchRouting
+    pacedRouteIdentity = $pacedRouteIdentity
     capacityForecastStatus = $capacity.capacityForecastStatus
     capacityDecisionDigest = $capacity.capacityDecisionDigest
     capacityFlip = $capacity.capacityFlip
@@ -1443,9 +1464,32 @@ try {
     $resumeAdmission = $null
   }
   Write-Output "dispatch-lane: pid $($process.Id)"
+  $agentPoolsWork = $null
+  if ($ownershipRecord.state -ceq 'started' -and -not $ExecutablePath -and -not $LongProductGate) {
+    try {
+      . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+      $controllerLane = $ReviewTarget -ceq 'controller'
+      if ($LaneRole -cne 'review') {
+        $controllerMarker = @(& git -C $worktreeResolved ls-tree --name-only $admissionHead -- '.orchestrator/controller-release-battery.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'AgentPools work project could not be identified' }
+        $controllerLane = $controllerMarker.Count -gt 0
+      }
+      $agentPoolsWork = Start-AgentPoolsLaneWork $launchId $controllerLane $Harness $Model $Effort $stdoutPath $runtimeRoot $ownershipRecord
+      Wait-AgentPoolsLaneRoot $agentPoolsWork $process
+    } catch {
+      Write-Warning "AgentPools declaration observation failed (launch $launchId); continuing the lane." -WarningAction Continue
+    }
+  }
   $process.WaitForExit()
   $childExitCode = $process.ExitCode
-  Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
+  try {
+    Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
+  } finally {
+    if ($agentPoolsWork) {
+      try { Complete-AgentPoolsLaneWork $agentPoolsWork }
+      catch { Write-Warning "AgentPools terminal declaration failed (launch $launchId)." -WarningAction Continue }
+    }
+  }
   if ($Harness -eq "claude" -and $childExitCode -eq 0) {
     $audit = Test-ClaudeStreamJsonCompletion $stdoutPath
     if (-not $audit.accepted) {

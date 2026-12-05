@@ -871,6 +871,33 @@ try {
         }
       ) -join "`n"
     }
+    # The allowance for a prepared Codex route must not follow a later Claude flip.
+    $paced=$controllerArgs.Clone();$paced.Remove('PrepareRoute');$paced.Remove('ReviewTarget')
+    $paced.LaneRole='planning';$paced.Label='synthetic-paced-planning'
+    $preparePaced=$paced.Clone();$preparePaced.PrepareRoute=$true
+    $forecast.balance.steps=0
+    [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+    $preparedPaced=& $controllerLauncher @preparePaced | ConvertFrom-Json -DateKind String
+    Assert-True ($preparedPaced.harness -ceq 'codex' -and $preparedPaced.pacedRouteIdentity -cmatch '\A[0-9a-f]{64}\z') 'fresh preparation binds the exact candidate allowed by pacing'
+    $paced.ExpectedPacedRoute=$preparedPaced.pacedRouteIdentity
+    $forecast.balance.steps=1
+    [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+    $drifted=& $controllerLauncher @preparePaced | ConvertFrom-Json -DateKind String
+    Assert-True ($drifted.harness -ceq 'claude') 'fresh planning route actually changed providers'
+    $beforeDrift=Get-ControllerReviewInventory
+    Assert-Throws { & $controllerLauncher @paced } 'PACED_ROUTE_CHANGED' 'stale Codex allowance must not start a Claude lane'
+    Assert-True ((Get-ControllerReviewInventory) -ceq $beforeDrift) 'route drift changed ledger, output, ownership, snapshot or registry cache'
+    $forecast.balance.steps=0
+    [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+    $tampered=$paced.Clone();$tampered.ExpectedPacedRoute='0'*64
+    $beforeTamper=Get-ControllerReviewInventory
+    Assert-Throws { & $controllerLauncher @tampered } 'PACED_ROUTE_CHANGED' 'a nonmatching binding must not start a stable route'
+    Assert-True ((Get-ControllerReviewInventory) -ceq $beforeTamper) 'nonmatching binding changed dispatch inventory'
+    & $controllerLauncher @paced | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0 -and (Get-Content -LiteralPath (Join-Path $controllerRuntime 'synthetic-paced-planning.jsonl') -Raw) -match 'SYNTHETIC_CONTROLLER_STARTED') 'unchanged prepared route reaches inert normal launch'
+    Write-Output 'PASS paced Codex route blocked a Claude flip before writes; stable route launched'
+    $forecast.balance.steps=1
+    [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
     $beforeInventory=Get-ControllerReviewInventory
     $preparedFlip=& $controllerLauncher @prepareFlip | ConvertFrom-Json -DateKind String
     Assert-True ($preparedFlip.prepared -and $preparedFlip.harness -ceq 'claude' -and $preparedFlip.model -ceq 'claude-opus-5-5' -and
