@@ -10,7 +10,7 @@ try {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination $root
   $import="Import-Module (Join-Path `$PSScriptRoot 'dispatch-ledger-reader.psm1') -Force -DisableNameChecking"
   $sources=[ordered]@{
-    'lane-stall-watchdog.ps1'=@('$Path','$resolved','$path','$Path','$AckPath','$file.FullName','$file.FullName','$specPath','$ObservationFixture','$ackPath')
+    'lane-stall-watchdog.ps1'=@('$Path','$resolved','$path','$Path','$AckPath','$file.FullName','$file.FullName','$specPath','$ObservationFixture','$specPath','$ackPath')
     'lane-stall-watchdog-batch.ps1'=@('(Native-Path $LanesPath)')
   }
   $payload='{"schemaVersion":4,"synthetic":true}'

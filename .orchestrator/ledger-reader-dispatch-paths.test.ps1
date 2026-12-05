@@ -74,7 +74,7 @@ try {
     Check ($writes.Count -eq 1 -and $writes[0].Extent.Text -ceq "[IO.File]::Open($writePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)") "create-only writer overload unchanged $name"
     $history=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Read-ExactHeadReviewHistory'},$true))
     if($name -ceq 'dispatch-lane.ps1') {
-      Check ($history.Count -eq 1 -and $history[0].Extent.Text -ceq "Read-ExactHeadReviewHistory -Path (Join-Path `$PSScriptRoot 'dispatch-log.jsonl')") 'canonical launcher history owner retained'
+      Check ($history.Count -eq 0) 'retired launcher history prelog stays retired'
       $priority=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-LanePriority'},$true))
       Check ($priority.Count -eq 1) 'complete actual priority body'
       [IO.File]::WriteAllText($probe,$import+"`n"+$priority[0].Extent.Text)
@@ -92,7 +92,7 @@ try {
       }
     } else {
       Check ($history.Count -eq 3) 'three landed dispatcher history owner calls retained'
-      foreach($call in $history){Check ($call.Extent.Text -ceq 'Read-ExactHeadReviewHistory -Path $HistoryPath') 'history not relabeled non-dispatch'}
+      foreach($call in $history){Check ($call.Extent.Text -ceq 'Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated') 'history remains under strict dispatch authority'}
     }
   }
   Write-Output "PASS ledger-reader-dispatch-paths checks=$script:checks native=$total aliases=7 guardRemoval=RED"

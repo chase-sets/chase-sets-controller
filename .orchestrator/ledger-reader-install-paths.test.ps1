@@ -12,7 +12,7 @@ try {
   $expected=[ordered]@{
     'install-controller-skills.ps1'=@('$SourcePath','$DestinationPath','$recordPath','$milestoneSkillPath',
       '$source','$helperPath','$identityDestination','$helperDestination','$helperDestination','$destination','$destination')
-    'controller-install-lock.psm1'=@('$ownerPath','$ClaimPath')
+    'controller-install-lock.psm1'=@('$ownerPath','$ClaimPath','$Path','$source','$Path')
     'check-controller-skill-freshness.ps1'=@('$Path','$markerPath','$releaseRecord')
   }
   $asts=@{}
@@ -46,9 +46,19 @@ try {
       $bindings='$SourcePath=$DestinationPath=$recordPath=$milestoneSkillPath=$source=$helperPath=$identityDestination=$helperDestination=$destination=$ownerPath=$ClaimPath=$Path=$markerPath=$releaseRecord=$ProbePath'
       $probe=Join-Path $root 'probe.ps1'
       [IO.File]::WriteAllText($probe,('param([string]$ProbePath)'+"`n"+$import+"`n"+$bindings+"`n"+$read.Extent.Text))
-      $result=& $probe $positive
       $isStream=$read -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $read.Member.Value -ceq 'Open'
-      if($isStream){
+      $isNewArchive=$file -ceq 'controller-install-lock.psm1' -and $index -eq 4
+      if($isNewArchive){
+        $target=Join-Path $root 'new-archive.md'
+        $result=& $probe $target
+        try {
+          Check ($isStream -and $result.CanWrite -and -not $result.CanRead) 'archive creates a new write-only handle'
+        } finally {$result.Dispose()}
+        $overwrote=$true
+        try {$result=& $probe $target;$result.Dispose()}catch{$overwrote=$false}
+        Check (-not $overwrote) 'archive cannot overwrite existing bytes'
+      } else {$result=& $probe $positive}
+      if($isStream -and -not $isNewArchive){
         try {
           Check ($result.CanRead -and -not $result.CanWrite) 'owner/claim read-only access unchanged'
           $buffer=[IO.MemoryStream]::new()
@@ -58,6 +68,8 @@ try {
           try {$other=[IO.File]::Open($positive,'Open','Write','ReadWrite,Delete');$other.Dispose()}catch{$blocked=$true}
           Check ($blocked -eq ($original -ceq '$ClaimPath')) 'owner readwrite/delete sharing versus claim delete-only sharing unchanged'
         } finally {$result.Dispose()}
+      } elseif($isNewArchive) {
+        Check ((Get-Item -LiteralPath $target).Length -eq 0) 'standalone archive handle writes no bytes'
       } elseif($read -is [Management.Automation.Language.CommandAst]) {
         if($read.GetCommandName() -ceq 'Get-FileHash') {Check ($result.Hash -ceq $hash) 'actual SHA256 expression'}
         else {Check ($result -ceq $json) 'actual text expression'}
@@ -75,7 +87,7 @@ try {
       }
     }
   }
-  Check ($readCount -eq 16) 'sixteen native path expressions covered'
+  Check ($readCount -eq 19) 'nineteen native path expressions covered'
   $lockText=$asts['controller-install-lock.psm1'].Extent.Text
   Check ($lockText.Contains('([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)')) 'snapshot sharing flags retained'
   Check ($lockText.Contains('$openAttempt -ge 8 -or $openDeadline.ElapsedMilliseconds -ge 1000')) 'snapshot retry/deadline bound retained'
