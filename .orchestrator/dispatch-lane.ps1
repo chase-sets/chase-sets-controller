@@ -87,6 +87,8 @@ param(
   [Parameter(Mandatory)][string]$Label,
   # Resolve, validate, and print the launch plan as JSON without launching.
   [switch]$DryRun,
+  # Read the current product frontier before a fresh implementation launch.
+  [string]$NextWorkPath,
   # Optional route inspection: run admission and the capacity resolver, print
   # JSON, and write no LKG cache, output, ledger row, snapshot or process.
   [switch]$PrepareRoute,
@@ -173,6 +175,10 @@ if ($LongProductGate -and $TestArgumentList) {
 if (($ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath) -and
     (-not $ExecutablePath -or -not $ResumeAdmissionObservedPath -or -not $ResumeAdmissionContinuePath)) { throw 'dispatch-lane: resume admission barrier requires paired isolated test paths and executable override' }
 if ($ReviewArtifact -and $LaneRole -cne 'review') { throw 'dispatch-lane: -ReviewArtifact requires -LaneRole review' }
+$nextWorkRequested = $PSBoundParameters.ContainsKey('NextWorkPath')
+if ($nextWorkRequested -and ([string]::IsNullOrWhiteSpace($NextWorkPath) -or $LaneRole -cne 'implementation' -or
+    $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
+    $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0)) { throw 'NEXT_WORK_INVALID' }
 if ($PrepareRoute -and ($IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or $ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath)) {
   throw 'dispatch-lane: -PrepareRoute prepares fresh dispatch routes only'
 }
@@ -186,8 +192,8 @@ if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and
 
 function Resolve-DispatchRouting {
   if ([bool]$Model -ne [bool]$Effort) { throw 'dispatch-lane: explicit -Model and -Effort must be supplied together' }
-  # A paced route must compare before even refreshing the routing cache.
-  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute
+  # A paced or ranked route must pass admission before refreshing the cache.
+  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute -or $nextWorkRequested
   if (-not $Model) {
     if ($Row -lt 1) { throw 'dispatch-lane: row-based selection requires -Row 1..15' }
     return Resolve-RoutingSelection -Row $Row -Harness $Harness -Slot $Slot -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$readOnly
@@ -551,6 +557,12 @@ if (($TestRuntimeRoot -or $TestTempRoot -or $TestClaudeManagedPolicyRoot) -and -
 foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
   if (-not (Test-Path -LiteralPath $testRoot -PathType Container)) {
     throw "dispatch-lane: runtime root does not exist: $testRoot"
+  }
+}
+$nextWorkSelection = if ($nextWorkRequested) {
+  Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+  Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') -ReadCensus {
+    Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus
   }
 }
 $providerCredentialNames = @(
@@ -1215,7 +1227,9 @@ try {
       elseif ($integrationResume) { 'exempt:resume' }
       elseif ($integrationTarget) { 'exempt:integration' }
     }
-    if ($selectionExemption) {
+    if ($nextWorkSelection) {
+      $routingSelection.NextWorkSelection = $nextWorkSelection | ConvertTo-Json -Compress
+    } elseif ($selectionExemption) {
       $routingSelection.NextWorkSelection = [ordered]@{
         enforcement=$selectionExemption; laneClass=$null; action=$null; frontierRank=$null
         nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null; outOfOrderReason=$null; outOfOrderEvidence=$null

@@ -228,4 +228,39 @@ function Get-NextWorkCoveredIssues {
   [pscustomobject]@{ ActiveLanes = $mapped.ToArray(); CoveredIssues = [int[]]@($covered | Sort-Object) }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues
+function Resolve-NextWorkDispatchSelection {
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [Parameter(Mandatory)][ValidateRange(1,[int]::MaxValue)][int]$Issue,
+    [Parameter(Mandatory)][string]$HistoryPath,
+    [Parameter(Mandatory)][scriptblock]$ReadCensus,
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+  )
+
+  try {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+      if ($stream.Length -le 0 -or $stream.Length -gt 16MB) { throw 'artifact size' }
+      $bytes = [byte[]]::new([int]$stream.Length)
+      $stream.ReadExactly($bytes)
+      if ($stream.ReadByte() -ne -1) { throw 'artifact moved' }
+    } finally { $stream.Dispose() }
+  } catch { throw 'NEXT_WORK_INVALID' }
+  $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
+
+  try { $census = & $ReadCensus } catch { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+  if ($census.health.status -cne 'ok' -or $census.activeLanes -isnot [array]) { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+  $labels = @($census.activeLanes | ForEach-Object { $_.label })
+  $rows = @(Read-NextWorkRoutingRows -Path $HistoryPath -LiveLabels $labels)
+  $mapped = Get-NextWorkCoveredIssues $census $rows $true
+  $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
+  if ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
+
+  [ordered]@{
+    enforcement='enforced'; laneClass=$order.LaneClass; action=$order.Action; frontierRank=$order.FrontierRank
+    nextWorkGeneratedAt=$artifact.GeneratedAt; nextWorkSha256=$artifact.Sha256; skippedAbove=$order.SkippedAbove
+    outOfOrderReason=$null; outOfOrderEvidence=$null
+  }
+}
+
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection

@@ -74,6 +74,7 @@ try {
   $routingScriptRoot=$PSScriptRoot
   $cases=@(
     @{role='implementation';mode='fresh';enforcement=$null},
+    @{role='implementation';mode='ranked';enforcement='enforced'},
     @{role='implementation';mode='relaunch';enforcement='exempt:relaunch';noIssue=$true},
     @{role='implementation';mode='incomplete-relaunch';enforcement=$null},
     @{role='implementation';mode='resume';enforcement='exempt:resume'},
@@ -98,6 +99,10 @@ try {
       $Harness='codex';$Model='gpt-6.1-sol';$Effort='high';$Row=4;$Placement='provisional'
       if($LaneRole -cne 'implementation'){$Row=0;$Placement='';$admissionBranch=''}
       $Issue=908526;$PSBoundParameters['Issue']=$Issue
+      $nextWorkSelection=if($Case.mode -ceq 'ranked'){
+        [ordered]@{enforcement='enforced';laneClass='product';action='implement';frontierRank=1
+          nextWorkGeneratedAt='2026-12-04T22:00:00.000Z';nextWorkSha256=('b'*64);skippedAbove=@();outOfOrderReason=$null;outOfOrderEvidence=$null}
+      }
       $capacity=[pscustomobject]@{forecastBytes=$null;capacityForecastStatus='not-evaluated';capacityDecisionDigest=$null;capacityFlip=$null;capacityShadowFlip=$null;capacityFlipSkip=$null}
       $dispatchRouting=[pscustomobject]@{policyGeneration=1L;registryAuthorityDigest='synthetic';family='sol';slot='explicit';usedLastKnownGood=$false}
       $RoutingStateRoot=$env:CHASE_SETS_ROUTING_DATA_ROOT;$RoutingLkgPath=$env:CHASE_SETS_ROUTING_LKG_PATH
@@ -117,7 +122,11 @@ try {
         Assert-True ($selection.kind -ceq 'next-work-selection' -and $selection.schema -ceq 'next-work-selection/v1' -and
           $selection.enforcement -ceq $Case.enforcement -and $selection.laneRole -ceq $LaneRole -and
           $selection.attemptId -ceq $route.attemptId -and $selection.label -ceq $route.label -and
-          $selection.issue -eq $route.issue -and $selection.ts -ceq $route.ts) "$($Case.mode) did not write one adjacent, identity-bound exempt selection"
+          $selection.issue -eq $route.issue -and $selection.ts -ceq $route.ts) "$($Case.mode) did not write one adjacent, identity-bound selection"
+        if($Case.mode -ceq 'ranked'){
+          Assert-True ($selection.frontierRank -eq 1 -and $selection.action -ceq 'implement' -and
+            $selection.nextWorkSha256 -ceq ('b'*64) -and $selection.skippedAbove -is [array]) 'ranked receipt lost the frontier or evidence binding'
+        }
       }
       $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($route.ts).ToUniversalTime()
       if($routeTime -lt $start.AddTicks(-($start.Ticks % [timespan]::TicksPerMillisecond)) -or $routeTime -ge [datetime]::Parse($recordedAt).ToUniversalTime()){throw 'launch-route-before-ownership-record: real statement timing no longer brackets routing'}
@@ -144,6 +153,18 @@ try {
     } $case
   }
   Write-Output 'PASS launch-label-issue-resolution real launcher statement -> logger, all roles, explicit Issue wins (synthetic)'
+  $guardRoot=Join-Path $routingRoot 'ranked-refusal'
+  [void][IO.Directory]::CreateDirectory($guardRoot)
+  $guardArgs=@{Harness='codex';Model='gpt-6.1-sol';Effort='high';Row=4;Placement='provisional';LaneRole='implementation';Issue=908526
+    PromptFile=(Join-Path $guardRoot 'never-read.prompt.txt');Worktree=$guardRoot;Label='ranked-refusal';DryRun=$true
+    ExecutablePath=(Join-Path $PSHOME 'pwsh.exe');TestRuntimeRoot=$guardRoot;TestTempRoot=$guardRoot
+    NextWorkPath=(Join-Path $guardRoot 'absent.json');RoutingStateRoot=$env:CHASE_SETS_ROUTING_DATA_ROOT;RoutingLkgPath=$env:CHASE_SETS_ROUTING_LKG_PATH}
+  $guardResult=@();$guardError=$null
+  try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @guardArgs) }
+  catch { $guardError=$_.Exception.Message }
+  Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
+    -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'invalid frontier reached the launch plan or wrote runtime bytes'
+  Write-Output 'PASS ranked launch refuses missing artifact before plan or runtime writes'
 } finally {
   if([IO.Path]::GetFullPath($routingRoot).StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $routingRoot -Recurse -Force}
 }

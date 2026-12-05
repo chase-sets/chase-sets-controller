@@ -164,3 +164,33 @@ try {
 Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $ledger -LiveLabels $live }
 Assert-NextWork (@(Read-NextWorkRoutingRows -Path $ledger -LiveLabels @()).Count -eq 0) 'No live labels should need no history read'
 Write-Output 'next-work routing ledger checks passed'
+
+$frontier = [IO.Path]::GetTempFileName()
+try {
+  [IO.File]::WriteAllBytes($frontier, $fixtureBytes)
+  $inputs = @{Path=$frontier;HistoryPath=$ledger;Now=$now;ReadCensus={ New-Census @() }}
+  $admitted = Resolve-NextWorkDispatchSelection @inputs -Issue 11
+  Assert-NextWork ($admitted.enforcement -ceq 'enforced' -and $admitted.frontierRank -eq 1 -and
+    $admitted.nextWorkSha256 -ceq $artifact.Sha256 -and $admitted.skippedAbove.Count -eq 0) 'top result did not bind the supplied artifact'
+  $prOpen = Resolve-NextWorkDispatchSelection @inputs -Issue 12
+  Assert-NextWork ($prOpen.action -ceq 'pr-open' -and $prOpen.skippedAbove[0] -eq 11) 'open PR lost required skipped evidence'
+  Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
+  Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Resolve-NextWorkDispatchSelection @inputs -Issue 14 }
+  Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 98 }
+  $inputs.ReadCensus = { New-Census @() 'partial' }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
+  $inputs.ReadCensus = { New-Census @((New-LiveOwner 'original')) }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
+  [IO.File]::WriteAllText($ledger, (($original | ConvertTo-Json -Compress) + "`n"), $encoding)
+  $coveredLower = Resolve-NextWorkDispatchSelection @inputs -Issue 13
+  Assert-NextWork ($coveredLower.frontierRank -eq 3 -and $coveredLower.skippedAbove.Count -eq 0) 'exact covered owner did not unblock the next item'
+  $inputs.Now = $now.AddMilliseconds(1)
+  $inputs.ReadCensus = { throw 'must not read census after stale input' }
+  Assert-Refuses 'NEXT_WORK_STALE' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
+  [IO.File]::WriteAllBytes($frontier, [byte[]]::new(16MB + 1))
+  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
+} finally {
+  [IO.File]::Delete($ledger)
+  [IO.File]::Delete($frontier)
+}
+Write-Output 'next-work admission and receipt checks passed'
