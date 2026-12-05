@@ -120,6 +120,7 @@ param(
   [string]$ResumedPartial,
   [string]$WatchdogObservedAt,
   [ValidateSet('watchdog-dispatch-routing/v1','watchdog-dispatch-routing/v2','watchdog-dispatch-routing/v3')][string]$DispatchRoutingSchema,
+  [string]$NextWorkSelection,
   [Parameter(DontShow)][switch]$StrictControllerLaunch,
   [object]$CapacityForecastStatus,
   [object]$CapacityDecisionDigest,
@@ -607,8 +608,9 @@ $canonicalKinds = @(
   "verify-complete", "repair-complete", "enqueue", "dequeue", "landed",
     "deploy-verified", "stall", "landing-stall", "breaker-open", "breaker-clear",
   "decision-filed", "decision-resolved", "scale", "escaped-defect",
-    "rule-change", "gc", "todd-action"
+  "rule-change", "gc", "todd-action", "next-work-selection"
   )
+if ($Kind -ieq 'next-work-selection') { throw 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR' }
 if ($Kind -notin $canonicalKinds) {
   $hint = $canonicalKinds | Where-Object { $k = $_; ($Kind -split "[-_]" | Where-Object { $k -match [regex]::Escape($_) }).Count -gt 0 } | Select-Object -First 3
   $hintText = if ($hint) { " Closest canon: $($hint -join ', ')." } else { "" }
@@ -1081,6 +1083,66 @@ if ($briefPresent) {
 }
 $line = $entry | ConvertTo-Json -Compress -Depth $(if($briefPresent){20}else{8})
 if ($toddAction) { Assert-ToddActionRow ($line | ConvertFrom-Json -DateKind String) }
+$appendText = $line + [Environment]::NewLine
+if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
+  if (-not [string]::Equals($entry.dispatchRoutingSchema, 'watchdog-dispatch-routing/v3', 'Ordinal') -or
+      $entry.laneRole -cnotin @('implementation','planning') -or
+      [string]::IsNullOrEmpty($NextWorkSelection) -or $NextWorkSelection.Length -gt 65536) {
+    throw 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
+  }
+  $selectionFields = @('enforcement','laneClass','action','frontierRank','nextWorkGeneratedAt',
+    'nextWorkSha256','skippedAbove','outOfOrderReason','outOfOrderEvidence')
+  $selection = ConvertFrom-DispatchClosedJson $NextWorkSelection
+  $names = [Collections.Generic.HashSet[string]]::new([string[]]$selectionFields, [StringComparer]::Ordinal)
+  if ($selection -isnot [pscustomobject] -or -not $names.SetEquals([string[]]$selection.PSObject.Properties.Name) -or
+      $selection.enforcement -isnot [string] -or
+      [Array]::IndexOf(@('enforced','unavailable','exempt:relaunch','exempt:resume','exempt:integration','exempt:planning'), $selection.enforcement) -lt 0 -or
+      (($entry.laneRole -ceq 'planning') -ne [string]::Equals($selection.enforcement, 'exempt:planning', 'Ordinal'))) {
+    throw 'NEXT_WORK_SELECTION_INVALID'
+  }
+  if ([string]::Equals($selection.enforcement, 'enforced', 'Ordinal')) {
+    $generated = [DateTimeOffset]::MinValue
+    if (-not (Test-DispatchJsonInteger $entry.issue 1) -or
+        $selection.nextWorkGeneratedAt -isnot [string] -or
+        -not [DateTimeOffset]::TryParseExact($selection.nextWorkGeneratedAt, "yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
+          [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$generated) -or
+        $selection.nextWorkSha256 -isnot [string] -or $selection.nextWorkSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+        $selection.skippedAbove -isnot [array]) { throw 'NEXT_WORK_SELECTION_INVALID' }
+    $ranked = $null -ne $selection.laneClass
+    if (($ranked -and ($selection.laneClass -isnot [string] -or [Array]::IndexOf(@('product','ops','other'), $selection.laneClass) -lt 0 -or
+          $selection.action -isnot [string] -or [Array]::IndexOf(@('implement','readiness-check','pr-open'), $selection.action) -lt 0 -or
+          -not (Test-DispatchJsonInteger $selection.frontierRank 1))) -or
+        (-not $ranked -and ($null -ne $selection.action -or $null -ne $selection.frontierRank -or $selection.skippedAbove.Count -ne 0)) -or
+        ($ranked -and $selection.skippedAbove.Count -ge $selection.frontierRank)) { throw 'NEXT_WORK_SELECTION_INVALID' }
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    foreach ($number in $selection.skippedAbove) {
+      if (-not (Test-DispatchJsonInteger $number 1) -or $number -eq $entry.issue -or -not $seen.Add([int]$number)) {
+        throw 'NEXT_WORK_SELECTION_INVALID'
+      }
+    }
+    $requiresReason = -not $ranked -or ($selection.skippedAbove.Count -gt 0 -and $selection.action -cne 'pr-open')
+    if ($null -ne $selection.outOfOrderReason) {
+      if ($selection.outOfOrderReason -isnot [string] -or
+          [Array]::IndexOf(@('footprint-conflict','breaker-repair','todd-named','not-dispatchable','unblocks-product','p0-emergency'), $selection.outOfOrderReason) -lt 0 -or
+          $selection.outOfOrderEvidence -isnot [string] -or [string]::IsNullOrWhiteSpace($selection.outOfOrderEvidence) -or
+          $selection.outOfOrderEvidence.Length -gt 4096 -or $selection.outOfOrderEvidence -match '[\x00-\x1f\x7f]') {
+        throw 'NEXT_WORK_SELECTION_INVALID'
+      }
+    } elseif ($requiresReason -or $null -ne $selection.outOfOrderEvidence) { throw 'NEXT_WORK_SELECTION_INVALID' }
+  } else {
+    if ([string]::Equals($selection.enforcement, 'unavailable', 'Ordinal') -and -not (Test-DispatchJsonInteger $entry.issue 1)) {
+      throw 'NEXT_WORK_SELECTION_INVALID'
+    }
+    foreach ($name in $selectionFields | Where-Object { $_ -ne 'enforcement' }) {
+      if ($null -ne $selection.$name) { throw 'NEXT_WORK_SELECTION_INVALID' }
+    }
+  }
+  $selectionEntry = [ordered]@{ts=$entry.ts;kind='next-work-selection';schema='next-work-selection/v1'
+    attemptId=$entry.attemptId;label=$entry.label;issue=$entry.issue;laneRole=$entry.laneRole}
+  foreach ($name in $selectionFields) { $selectionEntry[$name] = $selection.$name }
+  # Publish the two lines through the existing locked stream as one byte buffer.
+  $appendText += ($selectionEntry | ConvertTo-Json -Compress -Depth 4) + [Environment]::NewLine
+}
 
 $dispatchHistory = if ($dispatchDecisionPresent) { & {
   . (Join-Path $PSScriptRoot 'dispatch-count-history.ps1') -Library
@@ -1265,7 +1327,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -Body {
     })}else{@($history.rows|Where-Object{$null-ne$_.value.PSObject.Properties['watchdogSchema']-and[string]$_.value.watchdogSchema-ceq'watchdog-relaunch/v1'-and[string]$_.value.observationIdentity-ceq$ObservationIdentity})}
     if ($duplicate.Count -gt 0) { $script:integrationDuplicate=$true; return }
   }
-  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)
+  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($appendText)
   $stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target))
   try {
     $stream.Write($bytes, 0, $bytes.Length)
