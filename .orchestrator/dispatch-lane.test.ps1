@@ -72,12 +72,29 @@ try {
   $block=$calls[0].Parent
   while($block -isnot [Management.Automation.Language.IfStatementAst]){$block=$block.Parent}
   $routingScriptRoot=$PSScriptRoot
-  foreach($role in @('implementation','planning','review','decision')){
+  $cases=@(
+    @{role='implementation';mode='fresh';enforcement=$null},
+    @{role='implementation';mode='relaunch';enforcement='exempt:relaunch';noIssue=$true},
+    @{role='implementation';mode='incomplete-relaunch';enforcement=$null},
+    @{role='implementation';mode='resume';enforcement='exempt:resume'},
+    @{role='implementation';mode='integration-relaunch';enforcement='exempt:relaunch';noIssue=$true},
+    @{role='implementation';mode='integration';enforcement='exempt:integration'},
+    @{role='planning';mode='planning';enforcement='exempt:planning'},
+    @{role='review';mode='review';enforcement=$null},
+    @{role='decision';mode='decision';enforcement=$null}
+  )
+  foreach($case in $cases){
     & {
-      param($LaneRole)
+      param($Case)
+      $LaneRole=$Case.role
       $PSScriptRoot=$routingScriptRoot
       $runtimeRoot=$routingRoot;$worktreeResolved=$routingRoot;$admissionLane='synthetic-seat';$admissionBranch='synthetic/8526';$admissionHead='a'*40
-      $Label='123-impl-g1';$SemanticAttemptId='123-impl-g1';$stdoutPath=Join-Path $routingRoot "$Label.jsonl"
+      $Label="123-impl-g1-$($Case.mode)";$SemanticAttemptId='123-impl-g1';$stdoutPath=Join-Path $routingRoot "$Label.jsonl"
+      $integrationResume=$null;$integrationTarget=$null;$WatchdogRelaunchCount=0;$ResumeOfLaunchId='';$StartRequestIdentity=''
+      if($Case.mode -cin @('relaunch','incomplete-relaunch','integration-relaunch')){$WatchdogRelaunchCount=1}
+      if($Case.mode -cin @('relaunch','integration-relaunch')){$ResumeOfLaunchId=[guid]::NewGuid().ToString();$StartRequestIdentity='b'*64}
+      if($Case.mode -ceq 'resume'){$integrationResume=[pscustomobject]@{sources=@{attemptId=$SemanticAttemptId}}}
+      if($Case.mode -cin @('integration','integration-relaunch')){$integrationTarget=[pscustomobject]@{repository='chase-sets/chase-sets'}}
       $Harness='codex';$Model='gpt-6.1-sol';$Effort='high';$Row=4;$Placement='provisional'
       if($LaneRole -cne 'implementation'){$Row=0;$Placement='';$admissionBranch=''}
       $Issue=908526;$PSBoundParameters['Issue']=$Issue
@@ -87,27 +104,33 @@ try {
       $ledger=Join-Path $routingRoot 'dispatch-log.jsonl'
       $before=if (Test-Path -LiteralPath $ledger) { @(Get-Content -LiteralPath $ledger).Count } else { 0 }
       $launcherStartedAt=[datetime]::UtcNow.ToString('o')
-      & ([scriptblock]::Create("param(`$Issue)`n`$PSScriptRoot='$($routingScriptRoot.Replace("'","''"))';`n"+$block.Extent.Text)) -Issue $Issue
+      $routeStatement=[scriptblock]::Create("param(`$Issue)`n`$PSScriptRoot='$($routingScriptRoot.Replace("'","''"))';`n"+$block.Extent.Text)
+      if($Case.noIssue){& $routeStatement}else{& $routeStatement -Issue $Issue}
       $recordedAt=[datetime]::UtcNow.ToString('o')
       $rows=@(Get-Content -LiteralPath $ledger|ConvertFrom-Json -DateKind String)
       $added=@($rows | Select-Object -Skip $before)
       $route=$added[0]
-      $wantCount=if ($LaneRole -ceq 'planning') { 2 } else { 1 }
-      Assert-True ($added.Count -eq $wantCount -and $route.kind -ceq 'dispatch') "unexpected routing/selection row count for $LaneRole"
-      if ($LaneRole -ceq 'planning') {
+      $wantCount=if ($Case.enforcement) { 2 } else { 1 }
+      Assert-True ($added.Count -eq $wantCount -and $route.kind -ceq 'dispatch') "unexpected routing/selection row count for $($Case.mode)"
+      if ($Case.enforcement) {
         $selection=$added[1]
         Assert-True ($selection.kind -ceq 'next-work-selection' -and $selection.schema -ceq 'next-work-selection/v1' -and
-          $selection.enforcement -ceq 'exempt:planning' -and $selection.laneRole -ceq 'planning' -and
+          $selection.enforcement -ceq $Case.enforcement -and $selection.laneRole -ceq $LaneRole -and
           $selection.attemptId -ceq $route.attemptId -and $selection.label -ceq $route.label -and
-          $selection.issue -eq $route.issue -and $selection.ts -ceq $route.ts) 'planning did not write one adjacent, identity-bound exempt selection'
+          $selection.issue -eq $route.issue -and $selection.ts -ceq $route.ts) "$($Case.mode) did not write one adjacent, identity-bound exempt selection"
       }
       $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($route.ts).ToUniversalTime()
       if($routeTime -lt $start.AddTicks(-($start.Ticks % [timespan]::TicksPerMillisecond)) -or $routeTime -ge [datetime]::Parse($recordedAt).ToUniversalTime()){throw 'launch-route-before-ownership-record: real statement timing no longer brackets routing'}
-      if($route.laneRole -cne $LaneRole -or $route.issue -ne 908526){throw "launch-label-issue-resolution: $LaneRole routing did not preserve explicit Issue over label"}
+      $expectedIssue=if(-not $Case.noIssue){908526}
+      if($route.laneRole -cne $LaneRole -or $route.issue -ne $expectedIssue){throw "launch-label-issue-resolution: $LaneRole routing did not preserve the supplied issue"}
       . (Join-Path $routingScriptRoot 'dispatch-ownership.ps1')
       # Every role writes the v3 routing row (#9282); planning and review rows carry and validate the five capacity fields.
       if($route.dispatchRoutingSchema -cne 'watchdog-dispatch-routing/v3' -or -not (Test-DispatchRoutingLedgerEvidence $route)){throw "launch-label-issue-resolution: capacity v3 issue evidence was not preserved for $LaneRole"}
       if($LaneRole -cne 'implementation' -and ($null -ne $route.placement -or $route.placementSource -cne 'row-0-explicit' -or $route.branch -cne '' -or $route.head -cne $admissionHead)){throw 'launch-label-issue-resolution: absent placement or detached head was fabricated'}
+      if($Case.noIssue){
+        Write-Output "PASS launch-route-before-ownership-record real launcher role=$LaneRole mode=$($Case.mode) issue=null"
+        return
+      }
       . (Join-Path $routingScriptRoot 'velocity-metrics.ps1')
       $instant=[datetime]::UtcNow;$stamp=$instant.ToString('o')
       $facts=[pscustomobject]@{complete=$true;gaps=@();merges=@();lastProductMergeAt=$stamp;productPrs=@();issueKinds=[pscustomobject]@{};ownershipStatus='ok';dispatchRows=$rows
@@ -117,8 +140,8 @@ try {
         }
       $report=Get-VelocityReport $facts $instant @()
       if(@($report.metrics.flowingProductIssues).Count -ne 1 -or $report.metrics.flowingProductIssues[0] -ne 908526 -or @($report.metrics.readyNotInFlight).Count){throw "launch-issue-no-host-row: role=$LaneRole flowing=$($report.metrics.flowingProductIssues -join ',') idle=$($report.metrics.readyNotInFlight -join ',') gaps=$($report.gaps -join ',')"}
-      Write-Output "PASS launch-route-before-ownership-record real launcher role=$LaneRole issue=908526"
-    } $role
+      Write-Output "PASS launch-route-before-ownership-record real launcher role=$LaneRole mode=$($Case.mode) issue=908526"
+    } $case
   }
   Write-Output 'PASS launch-label-issue-resolution real launcher statement -> logger, all roles, explicit Issue wins (synthetic)'
 } finally {

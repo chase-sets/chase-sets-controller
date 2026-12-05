@@ -1209,9 +1209,15 @@ try {
     if ($PSBoundParameters.ContainsKey('Issue')) { $routingIssue.Issue = $Issue }
     elseif ($ReviewTarget -ceq 'controller') { $routingIssue.Issue = $ControllerIssue }
     $routingSelection = @{}
-    if ($LaneRole -ceq 'planning') {
+    $selectionExemption = if ($LaneRole -ceq 'planning') { 'exempt:planning' }
+    elseif ($LaneRole -ceq 'implementation') {
+      if ($WatchdogRelaunchCount -gt 0 -and $ResumeOfLaunchId -and $SemanticAttemptId -and $StartRequestIdentity) { 'exempt:relaunch' }
+      elseif ($integrationResume) { 'exempt:resume' }
+      elseif ($integrationTarget) { 'exempt:integration' }
+    }
+    if ($selectionExemption) {
       $routingSelection.NextWorkSelection = [ordered]@{
-        enforcement='exempt:planning'; laneClass=$null; action=$null; frontierRank=$null
+        enforcement=$selectionExemption; laneClass=$null; action=$null; frontierRank=$null
         nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null; outOfOrderReason=$null; outOfOrderEvidence=$null
       } | ConvertTo-Json -Compress
     }
