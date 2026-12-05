@@ -790,8 +790,19 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
 
   $moving=New-GraphQueue -TargetFileCount 1
   $after=($moving | Where-Object name -CEQ 'target-910001-after')
-  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'DIRTY' 1
-  Invoke-GraphControl 'direct-merge-state-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'CLEAN' 1
+  Invoke-GraphControl 'direct-mergeable-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+
+  $moving=New-GraphQueue -TargetFileCount 1
+  $after=($moving | Where-Object name -CEQ 'target-910001-after')
+  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1
+  Invoke-GraphControl 'direct-merge-state-status-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+
+  $nonString=New-GraphQueue -TargetFileCount 1
+  foreach($step in @($nonString|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+    $step.payload.data.repository.pullRequest.mergeable=@('MERGEABLE')
+  }
+  Invoke-GraphControl 'direct-mergeable-array' $nonString $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'
 
   $unknown=New-GraphQueue -TargetFileCount 1
   foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
