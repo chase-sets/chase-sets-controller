@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "suite-parts.ps1")
 Assert-SuiteSelection $Part @('candidate','exact-head','executed-red','focused-mutants') $PSBoundParameters @('SuiteResultOut')
-$expectedLandingPreflightBlob = "a860cc543ec010ba52f0bd048a0ac9d38da4d9d8"
+$expectedLandingPreflightBlob = "cfe422eba7fbb3b92b4c2430777049482fd0b332"
 $controller = [IO.Path]::GetFullPath($ControllerRoot)
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("issue-6254-guard-evidence-" + [guid]::NewGuid().ToString("N"))
 $cloneRoot = Join-Path $testRoot "controller"
@@ -93,8 +93,8 @@ $mutations = @(
   [ordered]@{
     guardId = "LP-D15-RUN-LIST-EXIT"
     mutantId = "D15"
-    find = 'if ($listResult.exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($listResult.stdout)) {'
-    replace = 'if ([string]::IsNullOrWhiteSpace($listResult.stdout)) {'
+    find = 'if ($listResult.exitCode -ne 0) {'
+    replace = 'if ($listResult.exitCode -ne 0 -and [string]::IsNullOrWhiteSpace($listResult.stdout)) {'
   },
   [ordered]@{
     guardId = "LP-F1-EXECUTED-UNRECOGNIZED"
