@@ -75,6 +75,7 @@ try {
   $cases=@(
     @{role='implementation';mode='fresh';enforcement=$null},
     @{role='implementation';mode='ranked';enforcement='enforced'},
+    @{role='implementation';mode='unavailable';enforcement='unavailable'},
     @{role='implementation';mode='relaunch';enforcement='exempt:relaunch';noIssue=$true},
     @{role='implementation';mode='incomplete-relaunch';enforcement=$null},
     @{role='implementation';mode='resume';enforcement='exempt:resume'},
@@ -102,6 +103,11 @@ try {
       $nextWorkSelection=if($Case.mode -ceq 'ranked'){
         [ordered]@{enforcement='enforced';laneClass='product';action='implement';frontierRank=1
           nextWorkGeneratedAt='2026-12-04T22:00:00.000Z';nextWorkSha256=('b'*64);skippedAbove=@();outOfOrderReason=$null;outOfOrderEvidence=$null}
+      } elseif($Case.mode -ceq 'unavailable'){
+        $stderrPath=Join-Path $routingRoot 'producer.stderr'
+        [IO.File]::WriteAllText($stderrPath,'synthetic provider failure')
+        Import-Module (Join-Path $routingScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+        Resolve-NextWorkUnavailableSelection -Path $stderrPath
       }
       $capacity=[pscustomobject]@{forecastBytes=$null;capacityForecastStatus='not-evaluated';capacityDecisionDigest=$null;capacityFlip=$null;capacityShadowFlip=$null;capacityFlipSkip=$null}
       $dispatchRouting=[pscustomobject]@{policyGeneration=1L;registryAuthorityDigest='synthetic';family='sol';slot='explicit';usedLastKnownGood=$false}
@@ -126,6 +132,10 @@ try {
         if($Case.mode -ceq 'ranked'){
           Assert-True ($selection.frontierRank -eq 1 -and $selection.action -ceq 'implement' -and
             $selection.nextWorkSha256 -ceq ('b'*64) -and $selection.skippedAbove -is [array]) 'ranked receipt lost the frontier or evidence binding'
+        } elseif($Case.mode -ceq 'unavailable'){
+          foreach($field in @('laneClass','action','frontierRank','nextWorkGeneratedAt','nextWorkSha256','skippedAbove','outOfOrderReason','outOfOrderEvidence')){
+            Assert-True ($null -eq $selection.$field) "unavailable receipt fabricated $field"
+          }
         }
       }
       $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($route.ts).ToUniversalTime()
@@ -165,6 +175,37 @@ try {
   Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
     -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'invalid frontier reached the launch plan or wrote runtime bytes'
   Write-Output 'PASS ranked launch refuses missing artifact before plan or runtime writes'
+  $stderrPath=Join-Path $routingRoot 'captured.stderr'
+  $guardArgs.Remove('NextWorkPath')
+  $guardArgs.NextWorkUnavailable=$stderrPath
+  $refusals=@(
+    @{name='missing'},
+    @{name='empty';bytes=[byte[]]::new(0)},
+    @{name='blank';bytes=[byte[]](32,13,10)},
+    @{name='non-UTF8';bytes=[byte[]](255)},
+    @{name='oversized';bytes=[byte[]]::new(1MB+1)},
+    @{name='both';bytes=[Text.Encoding]::UTF8.GetBytes('synthetic failure');arguments=@{NextWorkPath=(Join-Path $routingRoot 'frontier.json')}},
+    @{name='review';arguments=@{LaneRole='review'}},
+    @{name='unnumbered';omitIssue=$true}
+  )
+  foreach($case in $refusals){
+    if($case.ContainsKey('bytes')){[IO.File]::WriteAllBytes($stderrPath,$case.bytes)}
+    $attempt=$guardArgs.Clone()
+    if($case.arguments){foreach($key in $case.arguments.Keys){$attempt[$key]=$case.arguments[$key]}}
+    if($case.omitIssue){$attempt.Remove('Issue')}
+    $guardResult=@();$guardError=$null
+    try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @attempt) }
+    catch { $guardError=$_.Exception.Message }
+    Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
+      -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) "unavailable $($case.name) reached the launch plan or wrote runtime bytes"
+  }
+  Write-Output 'PASS unavailable launch refuses invalid evidence and incompatible admission before runtime writes'
+  $guardResult=@();$guardError=$null
+  try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @guardArgs) }
+  catch { $guardError=$_.Exception.Message }
+  Assert-True ($guardError -clike 'dispatch-lane: prompt file not found:*' -and -not $guardResult.Count -and
+    -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'unavailable evidence did not preserve ordinary prompt admission'
+  Write-Output 'PASS captured producer failure reaches ordinary prompt admission without side effects'
 } finally {
   if([IO.Path]::GetFullPath($routingRoot).StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $routingRoot -Recurse -Force}
 }

@@ -89,6 +89,8 @@ param(
   [switch]$DryRun,
   # Read the current product frontier before a fresh implementation launch.
   [string]$NextWorkPath,
+  # Captured stderr from this cycle's observed nonzero next-work producer exit.
+  [string]$NextWorkUnavailable,
   # Optional route inspection: run admission and the capacity resolver, print
   # JSON, and write no LKG cache, output, ledger row, snapshot or process.
   [switch]$PrepareRoute,
@@ -175,10 +177,15 @@ if ($LongProductGate -and $TestArgumentList) {
 if (($ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath) -and
     (-not $ExecutablePath -or -not $ResumeAdmissionObservedPath -or -not $ResumeAdmissionContinuePath)) { throw 'dispatch-lane: resume admission barrier requires paired isolated test paths and executable override' }
 if ($ReviewArtifact -and $LaneRole -cne 'review') { throw 'dispatch-lane: -ReviewArtifact requires -LaneRole review' }
-$nextWorkRequested = $PSBoundParameters.ContainsKey('NextWorkPath')
-if ($nextWorkRequested -and ([string]::IsNullOrWhiteSpace($NextWorkPath) -or $LaneRole -cne 'implementation' -or
+$nextWorkSupplied = $PSBoundParameters.ContainsKey('NextWorkPath')
+$nextWorkFailed = $PSBoundParameters.ContainsKey('NextWorkUnavailable')
+$nextWorkRequested = $nextWorkSupplied -or $nextWorkFailed
+if (($nextWorkSupplied -and $nextWorkFailed) -or
+    ($nextWorkSupplied -and [string]::IsNullOrWhiteSpace($NextWorkPath)) -or
+    ($nextWorkFailed -and [string]::IsNullOrWhiteSpace($NextWorkUnavailable)) -or
+    ($nextWorkRequested -and ($LaneRole -cne 'implementation' -or
     $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
-    $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0)) { throw 'NEXT_WORK_INVALID' }
+    $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0))) { throw 'NEXT_WORK_INVALID' }
 if ($PrepareRoute -and ($IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or $ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath)) {
   throw 'dispatch-lane: -PrepareRoute prepares fresh dispatch routes only'
 }
@@ -561,8 +568,12 @@ foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
 }
 $nextWorkSelection = if ($nextWorkRequested) {
   Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
-  Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') -ReadCensus {
-    Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus
+  if ($nextWorkFailed) {
+    Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable
+  } else {
+    Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') -ReadCensus {
+      Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus
+    }
   }
 }
 $providerCredentialNames = @(

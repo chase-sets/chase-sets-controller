@@ -228,6 +228,40 @@ function Get-NextWorkCoveredIssues {
   [pscustomobject]@{ ActiveLanes = $mapped.ToArray(); CoveredIssues = [int[]]@($covered | Sort-Object) }
 }
 
+function Read-NextWorkBoundedFile([string]$Path, [int]$MaxBytes) {
+  try {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+      $length = $stream.Length
+      if ($length -le 0 -or $length -gt $MaxBytes) { throw 'evidence size' }
+      $bytes = [byte[]]::new([int]$length)
+      $stream.ReadExactly($bytes)
+      if ($stream.ReadByte() -ne -1) { throw 'evidence moved' }
+      return ,$bytes
+    } finally { $stream.Dispose() }
+  } catch { throw 'NEXT_WORK_INVALID' }
+}
+
+function Resolve-NextWorkUnavailableSelection {
+  param([Parameter(Mandatory)][string]$Path)
+
+  # The caller observes the producer exit. Do not infer an outage from a
+  # rejected frontier, or copy raw provider diagnostics into the ledger.
+  $bytes = Read-NextWorkBoundedFile $Path 1MB
+  try {
+    $stderr = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    if ([string]::IsNullOrWhiteSpace($stderr.TrimStart([char]0xfeff)) -or $stderr.Contains([char]0)) {
+      throw 'empty or invalid diagnostic'
+    }
+  } catch { throw 'NEXT_WORK_INVALID' }
+
+  [ordered]@{
+    enforcement='unavailable'; laneClass=$null; action=$null; frontierRank=$null
+    nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null
+    outOfOrderReason=$null; outOfOrderEvidence=$null
+  }
+}
+
 function Resolve-NextWorkDispatchSelection {
   param(
     [Parameter(Mandatory)][string]$Path,
@@ -237,15 +271,7 @@ function Resolve-NextWorkDispatchSelection {
     [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
   )
 
-  try {
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    try {
-      if ($stream.Length -le 0 -or $stream.Length -gt 16MB) { throw 'artifact size' }
-      $bytes = [byte[]]::new([int]$stream.Length)
-      $stream.ReadExactly($bytes)
-      if ($stream.ReadByte() -ne -1) { throw 'artifact moved' }
-    } finally { $stream.Dispose() }
-  } catch { throw 'NEXT_WORK_INVALID' }
+  $bytes = Read-NextWorkBoundedFile $Path 16MB
   $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
 
   try { $census = & $ReadCensus } catch { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
@@ -263,4 +289,4 @@ function Resolve-NextWorkDispatchSelection {
   }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection
