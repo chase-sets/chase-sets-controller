@@ -1409,9 +1409,12 @@ exit $LASTEXITCODE
     return $binding
   }
   function Set9334HistoricalCaptureAbsent($f) {
-    # Historical authority starts with no helper capture. A real seed may or may
-    # not have produced the optional capture, but its dispatcher must succeed.
-    if($f.seed.exit -ne 0){throw "9334 historical fixture seed dispatcher failed (exit=$($f.seed.exit))"}
+    # The child recorded the conflict and exited nominally; the detached lane
+    # itself must not report success. Do not accept an unrelated wrapper failure.
+    $detachedRefusal='dispatch-lane: owed integration consumer failed: landed-integration-consume: exact attached branch changed before owed integration'
+    if($f.seed.exit -ne 1 -or @($f.seed.stderr -split '\r?\n' | Where-Object { [string]::Equals($_,$detachedRefusal,[StringComparison]::Ordinal) }).Count -ne 1){
+      throw "9334 historical fixture did not report the exact detached stop (exit=$($f.seed.exit)) $($f.seed.resultPath)"
+    }
     if(-not [IO.Directory]::Exists($f.runtime)){throw '9334 historical fixture runtime is missing'}
     $hadCapture=[IO.File]::Exists($f.capturePath)
     [IO.File]::Delete($f.capturePath)
