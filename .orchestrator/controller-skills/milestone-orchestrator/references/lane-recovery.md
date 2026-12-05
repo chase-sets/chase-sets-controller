@@ -54,6 +54,10 @@ route preparation and launch. Use rank within each lane class with the product
 floor, ops cap and backfill unchanged. Resolve reported placement defects that
 cycle. Request readiness for higher `readiness-check` entries before moving
 below them; `pr-open` repairs need not wait behind uncovered implementation.
+Use the next fresh frontier after readiness changes. A current structural
+failure is `planning-repair` and no longer blocks lower implementation by rank.
+Missing, stale or unknown readiness remains `readiness-check`: do not edit the
+artifact or claim `not-dispatchable` to skip it.
 Refresh after 30 minutes. Missing, malformed or stale output after exit zero
 is not an outage and cannot activate the fallback.
 

@@ -344,7 +344,12 @@ function Test-PlatformPolicy([string]$Skill) {
 
 Test-PlatformPolicy $milestoneText
 Test-PlatformPolicy ($milestoneText.Replace(' ', '  '))
-Assert-Mutant 'platform-supervision-restored' { Test-PlatformPolicy ($milestoneText.Replace('7. Rebuild the live runnable frontier and backfill product capacity.', '7. Rebuild the frontier and supervise platform loops.')) }
+$productCycle = [regex]::Match($milestoneText, '(?ms)^## 3\..*?(?=^## 4\.)').Value
+$cycleBackfillStep = [regex]::Matches($productCycle, '(?m)^7\. [^\r\n]+')
+Assert-Enforced ($cycleBackfillStep.Count -eq 1) 'platform negative control must find the current product cycle backfill step'
+Assert-Mutant 'platform-supervision-restored' {
+  Test-PlatformPolicy ($milestoneText.Replace($cycleBackfillStep[0].Value, '7. Rebuild the frontier and supervise platform loops.'))
+}
 foreach ($rule in $platformRules) {
   $match = [regex]::Match($milestoneText, (([regex]::Escape($rule[1])) -replace '\\ ', '\s+'))
   Assert-Enforced $match.Success "platform negative control must change its boundary: $($rule[1])"

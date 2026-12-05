@@ -177,6 +177,27 @@ try {
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
   Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Resolve-NextWorkDispatchSelection @inputs -Issue 14 }
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 98 }
+  # The producer turns a current structural failure into planning work. It
+  # leaves missing/stale/unknown readiness as work that still needs checking.
+  $readinessFrontier = New-Fixture
+  $higher = $readinessFrontier.classes.product[0]
+  foreach ($status in @('missing','stale','unknown')) {
+    $higher.readiness = $status
+    $higher.reasons = @()
+    [IO.File]::WriteAllText($frontier, ($readinessFrontier | ConvertTo-Json -Depth 9), $encoding)
+    Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+      Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason not-dispatchable -OutOfOrderEvidence "11:$status"
+    }
+  }
+  $higher.action = 'planning-repair'
+  $higher.readiness = 'not-ready'
+  $higher.reasons = @('STRUCTURAL_NOT_READY')
+  [IO.File]::WriteAllText($frontier, ($readinessFrontier | ConvertTo-Json -Depth 9), $encoding)
+  Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
+  $readyBelowRepair = Resolve-NextWorkDispatchSelection @inputs -Issue 13
+  Assert-NextWork ($readyBelowRepair.enforcement -ceq 'enforced' -and $readyBelowRepair.frontierRank -eq 3 -and
+    $readyBelowRepair.skippedAbove.Count -eq 0 -and $null -eq $readyBelowRepair.outOfOrderReason) 'structural planning repair blocked or overrode the next implementation'
   $opsFrontier = New-Fixture
   $opsFrontier.classes.ops += @{issue=22; rank=2; laneClass='ops'; action='implement'; unlockCount=1}
   [IO.File]::WriteAllText($frontier, ($opsFrontier | ConvertTo-Json -Depth 9), $encoding)
