@@ -206,6 +206,42 @@ try {
   Assert-True ($guardError -clike 'dispatch-lane: prompt file not found:*' -and -not $guardResult.Count -and
     -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'unavailable evidence did not preserve ordinary prompt admission'
   Write-Output 'PASS captured producer failure reaches ordinary prompt admission without side effects'
+
+  $boundaryRoot=Join-Path $routingRoot 'launcher-boundary'
+  $boundaryScripts=Join-Path $boundaryRoot '.orchestrator'
+  [void][IO.Directory]::CreateDirectory($boundaryScripts)
+  foreach($name in @('dispatch-lane.ps1','routing-data.ps1','dispatch-ownership.ps1','integration-dispatch-contract.ps1',
+      'landed-integration-evidence.psm1','dispatch-claude-stream-audit.ps1','fleet-exclusive-admission.psm1','next-work-dispatch.psm1')){
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $boundaryScripts
+  }
+  $boundaryArgs=$guardArgs.Clone()
+  $boundaryArgs.Remove('NextWorkUnavailable')
+  $assertBoundary={
+    param([string]$Expected,[hashtable]$Arguments=$boundaryArgs)
+    $result=@();$failure=$null
+    try { $result=@(& (Join-Path $boundaryScripts 'dispatch-lane.ps1') @Arguments) }
+    catch { $failure=$_.Exception.Message }
+    Assert-True ($failure -clike $Expected -and -not $result.Count -and
+      -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) "ranked boundary expected '$Expected', saw '$failure'"
+  }
+  & $assertBoundary 'NEXT_WORK_REQUIRED'
+  & git -C $boundaryRoot init -q
+  if($LASTEXITCODE -ne 0){throw 'could not initialize the inert launcher fixture'}
+  & git -C $boundaryRoot remote add origin https://github.com/chase-sets/chase-sets-controller.git
+  if($LASTEXITCODE -ne 0){throw 'could not configure the inert controller fixture'}
+  & $assertBoundary 'dispatch-lane: prompt file not found:*'
+  [void][IO.Directory]::CreateDirectory((Join-Path $boundaryRoot 'main'))
+  & $assertBoundary 'NEXT_WORK_REQUIRED'
+
+  $relaunchArgs=$boundaryArgs.Clone()
+  $relaunchArgs.WatchdogRelaunchCount=1
+  & $assertBoundary 'NEXT_WORK_REQUIRED' $relaunchArgs
+  $relaunchArgs.ResumeOfLaunchId=[guid]::NewGuid().ToString()
+  $relaunchArgs.SemanticAttemptId='synthetic-attempt'
+  $relaunchArgs.StartRequestIdentity='a'*64
+  $relaunchArgs.StartAcknowledgementPath=Join-Path $guardRoot "dispatch-start-$($relaunchArgs.StartRequestIdentity).json"
+  & $assertBoundary 'dispatch-lane: prompt file not found:*' $relaunchArgs
+  Write-Output 'PASS ranked input required at the product launcher boundary, not for controller source or watchdog continuation'
 } finally {
   if([IO.Path]::GetFullPath($routingRoot).StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $routingRoot -Recurse -Force}
 }

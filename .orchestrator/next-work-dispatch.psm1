@@ -1,5 +1,25 @@
 . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
 
+function Test-NextWorkControllerCheckout([string]$ContainerRoot) {
+  try {
+    # Installed product layout always requires a frontier. Otherwise exempt
+    # only a launcher rooted in the controller source checkout, not its cwd,
+    # a supplied lane worktree, or an inherited Git repository.
+    if (Test-Path -LiteralPath (Join-Path $ContainerRoot 'main') -ErrorAction Stop) { return $false }
+    if ($env:GIT_DIR -or $env:GIT_COMMON_DIR -or $env:GIT_WORK_TREE -or $env:GIT_CONFIG) { return $false }
+    $root = Get-DispatchCanonicalExistingPath $ContainerRoot
+    if (-not $root) { return $false }
+    $git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $top = @(& $git --no-optional-locks -C $root rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $top.Count -ne 1 -or -not (Test-DispatchSameCanonicalPath $top[0] $root)) { return $false }
+    # --local avoids inherited or injected remote URLs. This is checkout
+    # classification, not a fetch or proof of a remote action.
+    $origin = @(& $git --no-optional-locks -C $root config --local --no-includes --get-all remote.origin.url 2>$null)
+    return $LASTEXITCODE -eq 0 -and $origin.Count -eq 1 -and
+      $origin[0] -cmatch '\A(?:https://github\.com/|git@github\.com:)chase-sets/chase-sets-controller(?:\.git)?\z'
+  } catch { return $false }
+}
+
 function Test-NextWorkMembers($Value, [string[]]$Names) {
   if ($Value -isnot [pscustomobject]) { return $false }
   $actual = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -289,4 +309,4 @@ function Resolve-NextWorkDispatchSelection {
   }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection,Test-NextWorkControllerCheckout

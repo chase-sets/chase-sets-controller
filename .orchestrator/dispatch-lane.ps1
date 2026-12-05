@@ -177,6 +177,7 @@ if ($LongProductGate -and $TestArgumentList) {
 if (($ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath) -and
     (-not $ExecutablePath -or -not $ResumeAdmissionObservedPath -or -not $ResumeAdmissionContinuePath)) { throw 'dispatch-lane: resume admission barrier requires paired isolated test paths and executable override' }
 if ($ReviewArtifact -and $LaneRole -cne 'review') { throw 'dispatch-lane: -ReviewArtifact requires -LaneRole review' }
+$container = Split-Path -Parent $PSScriptRoot
 $nextWorkSupplied = $PSBoundParameters.ContainsKey('NextWorkPath')
 $nextWorkFailed = $PSBoundParameters.ContainsKey('NextWorkUnavailable')
 $nextWorkRequested = $nextWorkSupplied -or $nextWorkFailed
@@ -186,6 +187,13 @@ if (($nextWorkSupplied -and $nextWorkFailed) -or
     ($nextWorkRequested -and ($LaneRole -cne 'implementation' -or
     $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
     $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0))) { throw 'NEXT_WORK_INVALID' }
+$rankedImplementation = $LaneRole -ceq 'implementation' -and $ReviewTarget -ceq 'product' -and $Issue -gt 0 -and
+  -not ($LongProductGate -or $IntegrationTargetPath -or $InterruptedIntegrationResumePath)
+$watchdogContinuation = $WatchdogRelaunchCount -gt 0 -and $ResumeOfLaunchId -and $SemanticAttemptId -and $StartRequestIdentity
+if ($nextWorkRequested -or ($rankedImplementation -and -not $watchdogContinuation)) {
+  Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+  if (-not $nextWorkRequested -and -not (Test-NextWorkControllerCheckout $container)) { throw 'NEXT_WORK_REQUIRED' }
+}
 if ($PrepareRoute -and ($IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or $ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath)) {
   throw 'dispatch-lane: -PrepareRoute prepares fresh dispatch routes only'
 }
@@ -504,7 +512,6 @@ if ($Label -cnotmatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$") {
   throw "dispatch-lane: label must be a safe 1-200 character output stem"
 }
 
-$container = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "dispatch-ownership.ps1")
 . (Join-Path $PSScriptRoot 'integration-dispatch-contract.ps1')
 Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking
@@ -567,7 +574,6 @@ foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
   }
 }
 $nextWorkSelection = if ($nextWorkRequested) {
-  Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
   if ($nextWorkFailed) {
     Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable
   } else {
