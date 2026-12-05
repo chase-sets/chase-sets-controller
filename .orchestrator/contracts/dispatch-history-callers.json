@@ -203,7 +203,7 @@
     },
     {
       "path": ".orchestrator/landing-preflight.ps1",
-      "scope": "Get-ReviewReduction",
+      "scope": "Get-AuthorityObservation",
       "api": "read-exactheadreviewhistory",
       "ordinal": 1,
       "mode": "one-pass-stream",
