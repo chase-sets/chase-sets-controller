@@ -68206,6 +68206,66 @@
       "planSha256": "9a0731027a80f6100913f326d1be7c0687cbe641124b17ff452695b5d249e9f3",
       "result": "PASS",
       "exitCode": 0
+    },
+    {
+      "identity": "check:controller-ci-coverage",
+      "elapsedMs": 26246,
+      "recordedAtUtc": "2026-12-05T21:08:11.9504600Z",
+      "sourceSha256": "df750a2f34a9f74bdaa167470fa27aca9997a2abc39b58c8e8e560269de815cb",
+      "sourceSetSha256": "39fdd1640a4e9e2058c0f96a25d5a70b6c7cfc63c79b359cca02e00f4582c2a4",
+      "controllerHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "checkoutHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "runnerHead": "a612448700c57bcab26e5e13c0d325d99c760dd8",
+      "productSha": "7f11b119d3800a72e51b8269191904d21055a6a2",
+      "runId": "47569162032",
+      "planSha256": "d101fbbfe459154b812a112423b752c88b4fe1fc3b80f5873510eb95149c302a",
+      "result": "PASS",
+      "exitCode": 0
+    },
+    {
+      "identity": "check:controller-ci-sharding",
+      "elapsedMs": 5441,
+      "recordedAtUtc": "2026-12-05T21:09:57.8194496Z",
+      "sourceSha256": "ddd749eb4cf4e2158a8c52ba8f4b0d28740724aa8d11d9da7d431f5400f0698a",
+      "sourceSetSha256": "39fdd1640a4e9e2058c0f96a25d5a70b6c7cfc63c79b359cca02e00f4582c2a4",
+      "controllerHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "checkoutHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "runnerHead": "a612448700c57bcab26e5e13c0d325d99c760dd8",
+      "productSha": "7f11b119d3800a72e51b8269191904d21055a6a2",
+      "runId": "47569162032",
+      "planSha256": "d101fbbfe459154b812a112423b752c88b4fe1fc3b80f5873510eb95149c302a",
+      "result": "PASS",
+      "exitCode": 0
+    },
+    {
+      "identity": "test:controller-ci.test.ps1",
+      "elapsedMs": 6075,
+      "recordedAtUtc": "2026-12-05T21:08:55.4708781Z",
+      "sourceSha256": "5c74ad3612d287aaacb808ef7c68b66f7bb648eef799a24d418563906ae56883",
+      "sourceSetSha256": "39fdd1640a4e9e2058c0f96a25d5a70b6c7cfc63c79b359cca02e00f4582c2a4",
+      "controllerHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "checkoutHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "runnerHead": "a612448700c57bcab26e5e13c0d325d99c760dd8",
+      "productSha": "7f11b119d3800a72e51b8269191904d21055a6a2",
+      "runId": "47569162032",
+      "planSha256": "d101fbbfe459154b812a112423b752c88b4fe1fc3b80f5873510eb95149c302a",
+      "result": "PASS",
+      "exitCode": 0
+    },
+    {
+      "identity": "check:controller-ci-record-durations",
+      "elapsedMs": 4412,
+      "recordedAtUtc": "2026-12-05T21:07:48.2937333Z",
+      "sourceSha256": "8eb1cd44436ea325cd196937604de32076358645db05f0ec03b479f14936e84d",
+      "sourceSetSha256": "39fdd1640a4e9e2058c0f96a25d5a70b6c7cfc63c79b359cca02e00f4582c2a4",
+      "controllerHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "checkoutHead": "918fcadad5c2b6e8ffd1d212e5eda6c333235e98",
+      "runnerHead": "a612448700c57bcab26e5e13c0d325d99c760dd8",
+      "productSha": "7f11b119d3800a72e51b8269191904d21055a6a2",
+      "runId": "47569162032",
+      "planSha256": "d101fbbfe459154b812a112423b752c88b4fe1fc3b80f5873510eb95149c302a",
+      "result": "PASS",
+      "exitCode": 0
     }
   ]
 }
