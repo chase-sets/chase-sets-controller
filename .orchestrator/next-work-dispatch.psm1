@@ -283,7 +283,20 @@ function Resolve-NextWorkUnavailableSelection {
   }
 }
 
-function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [string]$Reason, [string]$Evidence) {
+function Read-NextWorkToddComment([long]$CommentId, [int]$Issue) {
+  # Keep the body and any provider diagnostics off the success/error streams.
+  # The host interprets the actual ruling; this read binds its owner and target.
+  $pattern = "(^|[^A-Za-z0-9/])https://github[.]com/chase-sets/chase-sets/issues/$Issue($|[^A-Za-z0-9_/-])"
+  $patternJson = ConvertTo-Json -InputObject $pattern -Compress
+  $projection = '{id,html_url,issue_url,login:.user.login,kind:.user.type,targetNamed:(.body|if type=="string" then test(' +
+    $patternJson + ') else false end)}'
+  $endpoint = "repos/chase-sets/chase-sets/issues/comments/$CommentId"
+  $lines = @(& gh api --hostname github.com --method GET $endpoint --jq $projection 2>$null)
+  if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1 -or $lines[0].Length -gt 4096) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  ConvertFrom-DispatchClosedJson $lines[0]
+}
+
+function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [string]$Reason, [string]$Evidence, [scriptblock]$ReadToddComment) {
   if (-not $Order.RequiresReason) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
   switch -CaseSensitive ($Reason) {
     'footprint-conflict' {
@@ -311,6 +324,25 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
       }
       break
     }
+    'todd-named' {
+      $link = [regex]::Match($Evidence, '\Ahttps://github\.com/chase-sets/chase-sets/issues/([1-9][0-9]{0,9})#issuecomment-([1-9][0-9]{0,18})\z')
+      $sourceIssue = 0
+      $commentId = 0L
+      # Unranked issues lack even the fresh frontier's ownership/action check.
+      if (-not $Order.LaneClass -or -not $link.Success -or
+          -not [int]::TryParse($link.Groups[1].Value, [ref]$sourceIssue) -or
+          -not [long]::TryParse($link.Groups[2].Value, [ref]$commentId)) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+      try { $comment = & $ReadToddComment $commentId $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+      if ($comment -isnot [pscustomobject] -or ($comment.id -isnot [int] -and $comment.id -isnot [long]) -or
+          $comment.id -ne $commentId -or $comment.html_url -isnot [string] -or $comment.html_url -cne $Evidence -or
+          $comment.issue_url -isnot [string] -or $comment.issue_url -cne "https://api.github.com/repos/chase-sets/chase-sets/issues/$sourceIssue" -or
+          $comment.kind -isnot [string] -or $comment.kind -cne 'User' -or
+          $comment.login -isnot [string] -or $comment.login -cne 'todd-skelton' -or
+          $comment.targetNamed -isnot [bool] -or ($sourceIssue -ne $Issue -and -not $comment.targetNamed)) {
+        throw 'NEXT_WORK_OVERRIDE_INVALID'
+      }
+      break
+    }
     default { throw 'NEXT_WORK_OVERRIDE_INVALID' }
   }
 }
@@ -323,12 +355,13 @@ function Resolve-NextWorkDispatchSelection {
     [Parameter(Mandatory)][scriptblock]$ReadCensus,
     [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
     [string]$OutOfOrderReason,
-    [string]$OutOfOrderEvidence
+    [string]$OutOfOrderEvidence,
+    [scriptblock]$ReadToddComment = ${function:Read-NextWorkToddComment}
   )
 
   $overrideRequested = $PSBoundParameters.ContainsKey('OutOfOrderReason') -or $PSBoundParameters.ContainsKey('OutOfOrderEvidence')
   if ($overrideRequested -and
-      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency') -or
+      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named') -or
        [string]::IsNullOrWhiteSpace($OutOfOrderEvidence) -or $OutOfOrderEvidence.Length -gt 4096)) {
     throw 'NEXT_WORK_OVERRIDE_INVALID'
   }
@@ -342,7 +375,7 @@ function Resolve-NextWorkDispatchSelection {
   $mapped = Get-NextWorkCoveredIssues $census $rows $true
   $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
   if ($overrideRequested) {
-    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence
+    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment
   } elseif ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
 
   [ordered]@{

@@ -192,6 +192,46 @@ try {
   Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
     Resolve-NextWorkDispatchSelection @inputs -Issue 12 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '12'
   }
+  $commentId=[long]6825942181
+  $commentUrl="https://github.com/chase-sets/chase-sets/issues/80#issuecomment-$commentId"
+  $toddInputs=$inputs.Clone()
+  $toddInputs.OutOfOrderReason='todd-named'
+  $toddInputs.OutOfOrderEvidence=$commentUrl
+  $comment=[pscustomobject]@{
+    id=$commentId; html_url=$commentUrl; issue_url='https://api.github.com/repos/chase-sets/chase-sets/issues/80'
+    login='todd-skelton'; kind='User'; targetNamed=$true
+  }
+  $toddInputs.ReadToddComment={
+    param($requestedComment,$requestedTarget)
+    if($requestedComment -ne $commentId -or $requestedTarget -ne 13){throw 'wrong observer request'}
+    $comment
+  }
+  $named=Resolve-NextWorkDispatchSelection @toddInputs -Issue 13
+  Assert-NextWork ($named.outOfOrderReason -ceq 'todd-named' -and $named.outOfOrderEvidence -ceq $commentUrl -and
+    $named.skippedAbove[0] -eq 11) 'Todd receipt lost the native comment URL or skipped issue'
+  foreach($case in @(
+    @{key='login';value='someone-else'}, @{key='login';value='Todd-Skelton'}, @{key='kind';value='Bot'},
+    @{key='id';value='6825942181'}, @{key='targetNamed';value='true'}, @{key='targetNamed';value=$false},
+    @{key='issue_url';value='https://api.github.com/repos/chase-sets/chase-sets/issues/81'},
+    @{key='html_url';value="https://github.com/chase-sets/chase-sets/issues/81#issuecomment-$commentId"}
+  )){
+    $originalValue=$comment.($case.key)
+    $comment.($case.key)=$case.value
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 13 }
+    $comment.($case.key)=$originalValue
+  }
+  $comment.html_url="https://github.com/chase-sets/chase-sets/issues/13#issuecomment-$commentId"
+  $comment.issue_url='https://api.github.com/repos/chase-sets/chase-sets/issues/13'
+  $comment.targetNamed=$false
+  $toddInputs.OutOfOrderEvidence=$comment.html_url
+  $sameIssue=Resolve-NextWorkDispatchSelection @toddInputs -Issue 13
+  Assert-NextWork ($sameIssue.outOfOrderEvidence -ceq $comment.html_url) 'comment on exact issue was refused'
+  $toddInputs.ReadToddComment={ throw 'native lookup unavailable' }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 13 }
+  $toddInputs.OutOfOrderEvidence='https://github.com/chase-sets/chase-sets/issues/13#issuecomment-9223372036854775808'
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 13 }
+  $toddInputs.OutOfOrderEvidence=$commentUrl
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 98 }
   [IO.File]::WriteAllText($frontier,($overrideFrontier | ConvertTo-Json -Depth 9).Replace('"priority"','"Priority"'),$encoding)
   Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
     Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '13'
