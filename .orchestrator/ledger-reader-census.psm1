@@ -563,6 +563,7 @@ function Get-LedgerReaderCensus {
   $nonDispatchGuardValid=$false
   $nonDispatchValueValid=$false
   $nonDispatchStreamValid=$false
+  $streamNameLookup=$null
   $nativeMemoryBytesValid=$false
   $guardImports=@{}
   function GuardModuleInitialization($Unit) {
@@ -652,6 +653,15 @@ function Get-NonDispatchLedgerStream {
     $target=$functions['get-nondispatchledgerstream'][0]
     $nonDispatchStreamValid=$target.unit.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and $target.node.Parent -eq $target.unit.ast.EndBlock -and
       (TokenShape $target.node.Body) -ceq (TokenShape $streamAst.EndBlock.Statements[0].Body)
+    if ($nonDispatchStreamValid) {
+      $streamNameLookup=$target.node.Body.Find({param($call)
+        $call -is [Management.Automation.Language.InvokeMemberExpressionAst] -and -not $call.Static -and
+        $call.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+        $call.Expression.TypeName.FullName -ceq 'IO.FileStream' -and $call.Member.Value -ceq 'GetProperty' -and
+        $call.Arguments.Count -eq 1 -and $call.Arguments[0] -is [Management.Automation.Language.StringConstantExpressionAst] -and
+        $call.Arguments[0].Value -ceq 'Name'
+      },$true)
+    }
   }
   $expectedMemory=@'
 function Get-LedgerMemoryBytes {
@@ -835,6 +845,13 @@ function Get-LedgerMemoryBytes {
     foreach ($node in $nodes) {
       $family=$null;$role=$null;$argument=$node;$owner=$false;$unknown=$false
       if ($node -is [Management.Automation.Language.InvokeMemberExpressionAst]) {
+        # The closed guard reads handle metadata, not file contents. Bind the
+        # proved AST node so other reflection or native opens still get checked.
+        if ($null -ne $streamNameLookup -and $node -eq $streamNameLookup) {
+          $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family='FileStream'
+            role='metadata';authority='non-ledger';owner=$false;test=$unit.test;handled=$true})
+          continue
+        }
         $type=if ($node.Expression -is [Management.Automation.Language.TypeExpressionAst]) { $node.Expression.TypeName.FullName }
           elseif ($node.Expression -is [Management.Automation.Language.VariableExpressionAst]) {
             $key=Key $node.Expression $unit

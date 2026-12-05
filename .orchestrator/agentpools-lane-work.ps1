@@ -1,11 +1,13 @@
 # Advisory telemetry only. The caller owns start and terminal authority.
+Import-Module (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -DisableNameChecking -ErrorAction Stop
+
 function Get-AgentPoolsLaneRootSid([string]$Provider, [string]$Path) {
   $stream = $null
   $doc = $null
   try {
     # Each launch redirects its own stream. Read only the first complete
     # record, never a nested session or text found later in the transcript.
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $stream = [IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $Path), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     $buffer = [byte[]]::new(65536)
     $count = $stream.Read($buffer, 0, $buffer.Length)
     $end = [Array]::IndexOf($buffer, [byte]10, 0, $count)
@@ -136,7 +138,7 @@ function Send-AgentPoolsLaneEnd($Receipt, $Body, [int]$Attempts) {
     if ($Receipt) {
       # A bounded, per-launch exclusive handle serializes delivery and its
       # acknowledgement. An empty receipt means the endpoint accepted end.
-      $stream = [IO.File]::Open($Receipt.path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      $stream = [IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $Receipt.path), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
       if ($stream.Length -eq 0) { return }
       if ($stream.Length -gt 160) { throw 'AgentPools end receipt size is invalid' }
       $bytes = [byte[]]::new($stream.Length)

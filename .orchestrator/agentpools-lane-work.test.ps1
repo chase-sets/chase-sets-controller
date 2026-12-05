@@ -44,6 +44,14 @@ function Set-RootRecord([string]$Contents) { [IO.File]::WriteAllText($path, $Con
 try {
   $codex = '{"type":"thread.started","thread_id":"' + $sid + '"}'
   $claude = '{"type":"system","subtype":"init","session_id":"' + $sid + '","plugins":[]}'
+  $dispatchLedger = Join-Path $root 'dispatch-log.jsonl'
+  [IO.File]::WriteAllText($dispatchLedger, ($codex + "`n"))
+  Assert-LaneWork ($null -eq (Get-AgentPoolsLaneRootSid 'codex' $dispatchLedger)) 'transcript classification excludes the canonical ledger basename'
+  $receipt = [pscustomobject]@{path=$dispatchLedger;binding='fixture'}
+  [IO.File]::WriteAllText($dispatchLedger, '')
+  $logs = @(Send-AgentPoolsLaneEnd $receipt @{id=$id;ended=$true} 1 3>&1)
+  Assert-LaneWork ($logs.Count -eq 1 -and $logs[0] -is [Management.Automation.WarningRecord] -and
+    $script:requests.Count -eq 0 -and (Get-Item -LiteralPath $dispatchLedger).Length -eq 0) 'canonical ledger cannot be consumed as an end receipt'
   foreach ($case in @(
     @{provider='codex';bytes=$codex+"`n";expected=$sid},
     @{provider='claude';bytes=$claude+"`r`n";expected=$sid},
@@ -147,7 +155,7 @@ try {
   $fixture = Join-Path $root 'lifecycle.ps1'
   $startOnly = Join-Path $root 'start-only.ps1'
   $mutant = Join-Path $root 'unconditional-start.ps1'
-  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1') -Destination $root
+  Copy-Item -LiteralPath @((Join-Path $PSScriptRoot 'agentpools-lane-work.ps1'), (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1')) -Destination $root
   [IO.File]::WriteAllText($fixture, $lifecycle)
   [IO.File]::WriteAllText($startOnly, $startHook.Extent.Text)
   [IO.File]::WriteAllText($mutant, $lifecycle.Replace($guard, '$true'))

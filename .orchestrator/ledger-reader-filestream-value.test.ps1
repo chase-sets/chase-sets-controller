@@ -103,6 +103,28 @@ public class LedgerStreamValueSpoof : FileStream {
     Check ([bool]$rows[0].handled -eq $cases[$name][0]) "value-stream per-use proof $name"
   }
   $module=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1'))
+  $ownerPath='.orchestrator/dispatch-ledger-reader.psm1'
+  $moduleAst=[Management.Automation.Language.Parser]::ParseInput($module,[ref]$null,[ref]$null)
+  $nameLookup=$moduleAst.Find({param($n)
+    $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+    $n.Extent.Text -ceq "[IO.FileStream].GetProperty('Name')"
+  },$true)
+  Check ($null -ne $nameLookup) 'exact CLR metadata lookup exists'
+  $line=$nameLookup.Extent.StartLineNumber
+  $c=Get-LedgerReaderCensus -Root $root
+  $lookupRows=@($c.rows|Where-Object {$_.path -ceq $ownerPath -and $_.line -eq $line -and $_.family -ceq 'FileStream'})
+  Check ($lookupRows.Count -eq 1 -and $lookupRows[0].role -ceq 'metadata' -and
+    $lookupRows[0].authority -ceq 'non-ledger' -and $lookupRows[0].handled -and -not $lookupRows[0].owner) `
+    'closed CLR name lookup reports metadata, not a second native ledger reader'
+  $changedLookup=$module.Replace("GetProperty('Name')","GetProperty('SafeFileHandle')")
+  Check ($changedLookup -cne $module) 'metadata lookup mutant changes exact trusted shape'
+  $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$ownerPath=$changedLookup}
+  $lookupRows=@($c.violations|Where-Object {$_.path -ceq $ownerPath -and $_.line -eq $line -and $_.family -ceq 'FileStream'})
+  Check ($lookupRows.Count -eq 1) 'changed reflective lookup does not inherit metadata classification'
+  $outside=$module+"`nfunction Read-OutsideGuard { [IO.FileStream].GetProperty('Name') }"
+  $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$ownerPath=$outside}
+  Check (@($c.violations|Where-Object {$_.path -ceq $ownerPath -and $_.line -gt $line -and $_.family -ceq 'FileStream'}).Count -eq 1) `
+    'same metadata expression outside the exact guard does not receive blanket credit'
   foreach($mutation in @(
     $module.Replace("[object].GetMethod('GetType').Invoke(`$Stream,`$null)",'$Stream.GetType()'),
     $module.Replace("[IO.FileStream].GetProperty('Name').GetValue(`$Stream)",'$Stream.Name'),
@@ -114,7 +136,6 @@ public class LedgerStreamValueSpoof : FileStream {
     $row=@($c.rows|Where-Object {$_.path -ceq 'reader.ps1' -and $_.family -ceq 'StreamReader'})
     Check ($row.Count -eq 1 -and -not $row[0].handled) 'mutated guard body/export earns no census credit'
   }
-  $moduleAst=[Management.Automation.Language.Parser]::ParseInput($module,[ref]$null,[ref]$null)
   $bindingMutants=0
   foreach($name in @('Get-NonDispatchLedgerStream','Assert-NonDispatchLedgerPath','Get-NonDispatchLedgerPath')){
     $definition=@($moduleAst.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name})[0].Extent.Text
