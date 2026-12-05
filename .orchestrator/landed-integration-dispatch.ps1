@@ -149,7 +149,7 @@ function Get-ProductionCensus{
     $beforeFields=@(
       if($null-eq$before-or$before.number-isnot[long]-or[int64]$before.number-ne[int64]$pr.number){'number'}
       if([string]$before.state-cne'OPEN'){'state'}
-      foreach($field in 'headRefOid','headRefName','mergeable','mergeStateStatus'){
+      foreach($field in 'headRefOid','headRefName'){
         if([string]$before.$field-cne[string]$pr.$field){$field}
       }
       if($before.changedFiles-isnot[long]-or[int64]$before.changedFiles-ne[int64]$pr.changedFiles){'changedFiles'}
@@ -163,6 +163,12 @@ function Get-ProductionCensus{
       [string]$after.headRefOid-cne[string]$before.headRefOid-or[string]$after.headRefName-cne[string]$before.headRefName-or
       [string]$after.mergeable-cne[string]$before.mergeable-or[string]$after.mergeStateStatus-cne[string]$before.mergeStateStatus-or
       $after.changedFiles-isnot[long]-or[int64]$after.changedFiles-ne[int64]$before.changedFiles){throw 'CENSUS_UNKNOWN_OPEN_PR_MOVED'}
+    if($before.mergeable-isnot[string]-or$before.mergeStateStatus-isnot[string]-or
+      $after.mergeable-isnot[string]-or$after.mergeStateStatus-isnot[string]){throw 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'}
+    # Merge state is computed, not identity. Use the agreeing per-PR reads
+    # that bracketed its file inventory, not a value from the older roster.
+    $pr.mergeable=$after.mergeable
+    $pr.mergeStateStatus=$after.mergeStateStatus
   }
   [pscustomobject]@{schemaVersion='landed-integration-census/v1';complete=$true;newBase=$base;landed=[pscustomobject]@{pr=$LandedPr;head=$LandedHead;files=$landedFiles};openPullRequests=$open}
 }
