@@ -84,17 +84,30 @@ try {
       $capacity=[pscustomobject]@{forecastBytes=$null;capacityForecastStatus='not-evaluated';capacityDecisionDigest=$null;capacityFlip=$null;capacityShadowFlip=$null;capacityFlipSkip=$null}
       $dispatchRouting=[pscustomobject]@{policyGeneration=1L;registryAuthorityDigest='synthetic';family='sol';slot='explicit';usedLastKnownGood=$false}
       $RoutingStateRoot=$env:CHASE_SETS_ROUTING_DATA_ROOT;$RoutingLkgPath=$env:CHASE_SETS_ROUTING_LKG_PATH
+      $ledger=Join-Path $routingRoot 'dispatch-log.jsonl'
+      $before=if (Test-Path -LiteralPath $ledger) { @(Get-Content -LiteralPath $ledger).Count } else { 0 }
       $launcherStartedAt=[datetime]::UtcNow.ToString('o')
       & ([scriptblock]::Create("param(`$Issue)`n`$PSScriptRoot='$($routingScriptRoot.Replace("'","''"))';`n"+$block.Extent.Text)) -Issue $Issue
       $recordedAt=[datetime]::UtcNow.ToString('o')
-      $rows=@(Get-Content -LiteralPath (Join-Path $routingRoot 'dispatch-log.jsonl')|ConvertFrom-Json -DateKind String)
-      $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($rows[-1].ts).ToUniversalTime()
+      $rows=@(Get-Content -LiteralPath $ledger|ConvertFrom-Json -DateKind String)
+      $added=@($rows | Select-Object -Skip $before)
+      $route=$added[0]
+      $wantCount=if ($LaneRole -ceq 'planning') { 2 } else { 1 }
+      Assert-True ($added.Count -eq $wantCount -and $route.kind -ceq 'dispatch') "unexpected routing/selection row count for $LaneRole"
+      if ($LaneRole -ceq 'planning') {
+        $selection=$added[1]
+        Assert-True ($selection.kind -ceq 'next-work-selection' -and $selection.schema -ceq 'next-work-selection/v1' -and
+          $selection.enforcement -ceq 'exempt:planning' -and $selection.laneRole -ceq 'planning' -and
+          $selection.attemptId -ceq $route.attemptId -and $selection.label -ceq $route.label -and
+          $selection.issue -eq $route.issue -and $selection.ts -ceq $route.ts) 'planning did not write one adjacent, identity-bound exempt selection'
+      }
+      $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($route.ts).ToUniversalTime()
       if($routeTime -lt $start.AddTicks(-($start.Ticks % [timespan]::TicksPerMillisecond)) -or $routeTime -ge [datetime]::Parse($recordedAt).ToUniversalTime()){throw 'launch-route-before-ownership-record: real statement timing no longer brackets routing'}
-      if($rows[-1].laneRole -cne $LaneRole -or $rows[-1].issue -ne 908526){throw "launch-label-issue-resolution: $LaneRole routing did not preserve explicit Issue over label"}
+      if($route.laneRole -cne $LaneRole -or $route.issue -ne 908526){throw "launch-label-issue-resolution: $LaneRole routing did not preserve explicit Issue over label"}
       . (Join-Path $routingScriptRoot 'dispatch-ownership.ps1')
       # Every role writes the v3 routing row (#9282); planning and review rows carry and validate the five capacity fields.
-      if($rows[-1].dispatchRoutingSchema -cne 'watchdog-dispatch-routing/v3' -or -not (Test-DispatchRoutingLedgerEvidence $rows[-1])){throw "launch-label-issue-resolution: capacity v3 issue evidence was not preserved for $LaneRole"}
-      if($LaneRole -cne 'implementation' -and ($null -ne $rows[-1].placement -or $rows[-1].placementSource -cne 'row-0-explicit' -or $rows[-1].branch -cne '' -or $rows[-1].head -cne $admissionHead)){throw 'launch-label-issue-resolution: absent placement or detached head was fabricated'}
+      if($route.dispatchRoutingSchema -cne 'watchdog-dispatch-routing/v3' -or -not (Test-DispatchRoutingLedgerEvidence $route)){throw "launch-label-issue-resolution: capacity v3 issue evidence was not preserved for $LaneRole"}
+      if($LaneRole -cne 'implementation' -and ($null -ne $route.placement -or $route.placementSource -cne 'row-0-explicit' -or $route.branch -cne '' -or $route.head -cne $admissionHead)){throw 'launch-label-issue-resolution: absent placement or detached head was fabricated'}
       . (Join-Path $routingScriptRoot 'velocity-metrics.ps1')
       $instant=[datetime]::UtcNow;$stamp=$instant.ToString('o')
       $facts=[pscustomobject]@{complete=$true;gaps=@();merges=@();lastProductMergeAt=$stamp;productPrs=@();issueKinds=[pscustomobject]@{};ownershipStatus='ok';dispatchRows=$rows

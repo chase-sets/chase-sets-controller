@@ -1187,6 +1187,13 @@ try {
     $routingIssue = @{}
     if ($PSBoundParameters.ContainsKey('Issue')) { $routingIssue.Issue = $Issue }
     elseif ($ReviewTarget -ceq 'controller') { $routingIssue.Issue = $ControllerIssue }
+    $routingSelection = @{}
+    if ($LaneRole -ceq 'planning') {
+      $routingSelection.NextWorkSelection = [ordered]@{
+        enforcement='exempt:planning'; laneClass=$null; action=$null; frontierRank=$null
+        nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null; outOfOrderReason=$null; outOfOrderEvidence=$null
+      } | ConvertTo-Json -Compress
+    }
     # Every role writes the v3 routing row with its five capacity fields.
     $routingSchema = 'watchdog-dispatch-routing/v3'
     $capacityEvidence = @{CapacityForecastStatus=$capacity.capacityForecastStatus;CapacityDecisionDigest=$capacity.capacityDecisionDigest
@@ -1198,7 +1205,7 @@ try {
         -DispatchWorktree $worktreeResolved -DispatchBranch $admissionBranch -DispatchHead $admissionHead `
         -PolicyGeneration $dispatchRouting.policyGeneration -RegistryAuthorityDigest $dispatchRouting.registryAuthorityDigest `
         -RoutingFamily $dispatchRouting.family -RoutingSlot $dispatchRouting.slot -UsedLastKnownGood $dispatchRouting.usedLastKnownGood `
-        @capacityEvidence `
+        @capacityEvidence @routingSelection `
         -RoutingStateRoot $RoutingStateRoot -RoutingLkgPath $RoutingLkgPath -OutFile (Join-Path $runtimeRoot 'dispatch-log.jsonl') -NoBoard | Out-Null
     } catch {
       if ($_.FullyQualifiedErrorId -notlike 'ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED*') { throw }
