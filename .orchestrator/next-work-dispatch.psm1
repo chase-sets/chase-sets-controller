@@ -296,7 +296,88 @@ function Read-NextWorkToddComment([long]$CommentId, [int]$Issue) {
   ConvertFrom-DispatchClosedJson $lines[0]
 }
 
-function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [string]$Reason, [string]$Evidence, [scriptblock]$ReadToddComment) {
+function Read-NextWorkBlocking([int]$Issue) {
+  # One bounded native observation. An overflow is not proof of a complete relation.
+  $query = @'
+query NextWorkBlocking($number:Int!) {
+  repository(owner:"chase-sets", name:"chase-sets") {
+    nameWithOwner
+    issue(number:$number) {
+      number state
+      blocking(first:100) {
+        totalCount pageInfo { hasNextPage }
+        nodes {
+          number state repository { nameWithOwner }
+          labels(first:25) { totalCount pageInfo { hasNextPage } nodes { name } }
+        }
+      }
+    }
+  }
+}
+'@
+  $lines = @(& gh api graphql --hostname github.com --method POST -f "query=$query" -F "number=$Issue" 2>$null)
+  if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1 -or $lines[0].Length -gt 512KB) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  ConvertFrom-DispatchClosedJson $lines[0]
+}
+
+function Test-NextWorkCompleteConnection($Connection, [int]$Limit) {
+  (Test-NextWorkMembers $Connection @('totalCount','nodes','pageInfo')) -and
+    (Test-NextWorkMembers $Connection.pageInfo @('hasNextPage')) -and
+    $Connection.pageInfo.hasNextPage -is [bool] -and -not $Connection.pageInfo.hasNextPage -and
+    (Test-DispatchJsonInteger $Connection.totalCount 0) -and
+    $Connection.nodes -is [array] -and $Connection.nodes.Count -eq $Connection.totalCount -and
+    $Connection.totalCount -le $Limit
+}
+
+function Assert-NextWorkProductUnblock([int]$Issue, [string]$Evidence, [scriptblock]$ReadBlocking) {
+  if ($Evidence -cnotmatch '\A[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9})*\z') { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  $remaining = [Collections.Generic.HashSet[int]]::new()
+  foreach ($part in $Evidence.Split(',')) {
+    $number = 0
+    if (-not [int]::TryParse($part, [ref]$number) -or $number -eq $Issue -or -not $remaining.Add($number)) {
+      throw 'NEXT_WORK_OVERRIDE_INVALID'
+    }
+  }
+  if ($remaining.Count -gt 100) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  try { $response = & $ReadBlocking $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  $productRepo = 'chase-sets/chase-sets'
+  $repo = $response.data.repository
+  $target = $repo.issue
+  if (-not (Test-NextWorkMembers $response @('data')) -or $response.PSObject.Properties['errors'] -or
+      -not (Test-NextWorkMembers $response.data @('repository')) -or
+      -not (Test-NextWorkMembers $repo @('nameWithOwner','issue')) -or
+      $repo.nameWithOwner -isnot [string] -or -not [string]::Equals($repo.nameWithOwner, $productRepo, 'Ordinal') -or
+      -not (Test-NextWorkMembers $target @('number','state','blocking')) -or
+      -not (Test-DispatchJsonInteger $target.number 1) -or $target.number -ne $Issue -or
+      $target.state -isnot [string] -or -not [string]::Equals($target.state, 'OPEN', 'Ordinal') -or
+      -not (Test-NextWorkCompleteConnection $target.blocking 100)) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($edge in $target.blocking.nodes) {
+    $name = $edge.repository.nameWithOwner
+    if (-not (Test-NextWorkMembers $edge @('number','state','repository')) -or
+        -not (Test-NextWorkMembers $edge.repository @('nameWithOwner')) -or
+        $name -isnot [string] -or $name -cnotmatch '\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z' -or
+        -not (Test-DispatchJsonInteger $edge.number 1) -or $edge.state -isnot [string] -or
+        (-not [string]::Equals($edge.state, 'OPEN', 'Ordinal') -and -not [string]::Equals($edge.state, 'CLOSED', 'Ordinal')) -or
+        -not $seen.Add("$name#$($edge.number)")) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+    if (-not [string]::Equals($name, $productRepo, 'Ordinal') -or -not $remaining.Contains([int]$edge.number)) { continue }
+    if (-not [string]::Equals($edge.state, 'OPEN', 'Ordinal') -or -not (Test-NextWorkMembers $edge @('labels')) -or
+        -not (Test-NextWorkCompleteConnection $edge.labels 25)) {
+      throw 'NEXT_WORK_OVERRIDE_INVALID'
+    }
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($label in $edge.labels.nodes) {
+      if (-not (Test-NextWorkMembers $label @('name')) -or $label.name -isnot [string] -or -not $label.name.Length -or
+          -not $names.Add($label.name)) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+    }
+    if (-not $names.Contains('kind:product')) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+    [void]$remaining.Remove([int]$edge.number)
+  }
+  if ($remaining.Count -ne 0) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+}
+
+function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [string]$Reason, [string]$Evidence,
+    [scriptblock]$ReadToddComment, [scriptblock]$ReadBlocking) {
   if (-not $Order.RequiresReason) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
   switch -CaseSensitive ($Reason) {
     'footprint-conflict' {
@@ -343,6 +424,11 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
       }
       break
     }
+    'unblocks-product' {
+      if ($Order.LaneClass -cne 'ops') { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+      Assert-NextWorkProductUnblock $Issue $Evidence $ReadBlocking
+      break
+    }
     default { throw 'NEXT_WORK_OVERRIDE_INVALID' }
   }
 }
@@ -356,12 +442,13 @@ function Resolve-NextWorkDispatchSelection {
     [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
     [string]$OutOfOrderReason,
     [string]$OutOfOrderEvidence,
-    [scriptblock]$ReadToddComment = ${function:Read-NextWorkToddComment}
+    [scriptblock]$ReadToddComment = ${function:Read-NextWorkToddComment},
+    [scriptblock]$ReadBlocking = ${function:Read-NextWorkBlocking}
   )
 
   $overrideRequested = $PSBoundParameters.ContainsKey('OutOfOrderReason') -or $PSBoundParameters.ContainsKey('OutOfOrderEvidence')
   if ($overrideRequested -and
-      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named') -or
+      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named','unblocks-product') -or
        [string]::IsNullOrWhiteSpace($OutOfOrderEvidence) -or $OutOfOrderEvidence.Length -gt 4096)) {
     throw 'NEXT_WORK_OVERRIDE_INVALID'
   }
@@ -375,7 +462,7 @@ function Resolve-NextWorkDispatchSelection {
   $mapped = Get-NextWorkCoveredIssues $census $rows $true
   $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
   if ($overrideRequested) {
-    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment
+    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment $ReadBlocking
   } elseif ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
 
   [ordered]@{

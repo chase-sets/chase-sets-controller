@@ -177,6 +177,62 @@ try {
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
   Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Resolve-NextWorkDispatchSelection @inputs -Issue 14 }
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 98 }
+  $opsFrontier = New-Fixture
+  $opsFrontier.classes.ops += @{issue=22; rank=2; laneClass='ops'; action='implement'; unlockCount=1}
+  [IO.File]::WriteAllText($frontier, ($opsFrontier | ConvertTo-Json -Depth 9), $encoding)
+  $unblock = $inputs.Clone()
+  $unblock.OutOfOrderReason = 'unblocks-product'
+  $unblock.OutOfOrderEvidence = '40'
+  $native = [pscustomobject]@{data=[pscustomobject]@{repository=[pscustomobject]@{
+    nameWithOwner='chase-sets/chase-sets'; issue=[pscustomobject]@{number=22; state='OPEN'; blocking=[pscustomobject]@{
+      totalCount=2; pageInfo=[pscustomobject]@{hasNextPage=$false}; nodes=@(
+        [pscustomobject]@{number=40; state='OPEN'; repository=[pscustomobject]@{nameWithOwner='chase-sets/chase-sets'};
+          labels=[pscustomobject]@{totalCount=1; pageInfo=[pscustomobject]@{hasNextPage=$false}; nodes=@([pscustomobject]@{name='kind:product'})}}
+        [pscustomobject]@{number=40; state='OPEN'; repository=[pscustomobject]@{nameWithOwner='other/repo'}}
+      )
+    }}
+  }}}
+  $unblock.ReadBlocking = { param($requested) if ($requested -ne 22) { throw 'wrong target' }; $native }
+  $productive = Resolve-NextWorkDispatchSelection @unblock -Issue 22
+  Assert-NextWork ($productive.outOfOrderReason -ceq 'unblocks-product' -and
+    $productive.outOfOrderEvidence -ceq '40' -and $productive.skippedAbove[0] -eq 21) 'unblock lost the verified edge or skipped rank'
+  $nativeIssue = $native.data.repository.issue
+  $nativeEdge = $nativeIssue.blocking.nodes[0]
+  $nativeLabel = $nativeEdge.labels.nodes[0]
+  foreach ($case in @(
+      @{ Object=$nativeIssue; Key='number'; Value='22' },
+      @{ Object=$nativeIssue; Key='state'; Value='CLOSED' },
+      @{ Object=$nativeIssue; Key='state'; Value=@('OPEN') },
+      @{ Object=$nativeIssue.blocking; Key='totalCount'; Value=3 },
+      @{ Object=$nativeIssue.blocking.pageInfo; Key='hasNextPage'; Value=$true },
+      @{ Object=$nativeIssue.blocking.pageInfo; Key='hasNextPage'; Value='false' },
+      @{ Object=$nativeIssue.blocking; Key='nodes'; Value=@($nativeEdge,$nativeEdge) },
+      @{ Object=$nativeEdge; Key='state'; Value='CLOSED' },
+      @{ Object=$nativeEdge; Key='state'; Value=@('OPEN') },
+      @{ Object=$nativeEdge.repository; Key='nameWithOwner'; Value='Chase-sets/chase-sets' },
+      @{ Object=$nativeEdge.repository; Key='nameWithOwner'; Value='other/repo' },
+      @{ Object=$nativeEdge.labels; Key='totalCount'; Value=2 },
+      @{ Object=$nativeEdge.labels.pageInfo; Key='hasNextPage'; Value=$true },
+      @{ Object=$nativeLabel; Key='name'; Value="kind:pro$([char]0xad)duct" },
+      @{ Object=$nativeLabel; Key='name'; Value='kind:ops' }
+  )) {
+    $before = $case.Object.($case.Key)
+    try {
+      $case.Object.($case.Key) = $case.Value
+      Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @unblock -Issue 22 }
+    } finally { $case.Object.($case.Key) = $before }
+  }
+  foreach ($evidence in @('40,40','22','40,41','041','2147483648')) {
+    $unblock.OutOfOrderEvidence = $evidence
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @unblock -Issue 22 }
+  }
+  $unblock.OutOfOrderEvidence = '40'
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @unblock -Issue 13 }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @unblock -Issue 98 }
+  $unblock.ReadBlocking = { [pscustomobject]@{data=$native.data; errors=@([pscustomobject]@{type='NOT_FOUND'})} }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @unblock -Issue 22 }
+  $unblock.ReadBlocking = { throw 'provider unavailable' }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @unblock -Issue 22 }
   $overrideFrontier=New-Fixture
   $overrideFrontier.classes.product[2].priority=0
   [IO.File]::WriteAllText($frontier,($overrideFrontier | ConvertTo-Json -Depth 9),$encoding)
