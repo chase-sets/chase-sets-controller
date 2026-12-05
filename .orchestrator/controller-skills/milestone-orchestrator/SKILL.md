@@ -244,11 +244,10 @@ exit only, never age/prefix sweep. Salvage/transcripts stay outside skills.
 
 ## 10. Scaling
 
-Run `capacity-pacing.ps1` once with cycle `-NowUtc` before adding lanes.
-Provider `newLaneAllowance` bounds fresh lanes; unknown status/census means zero.
-Positive allowance and ready work calls for dispatch. Require live unambiguous
-ownership, safe memory/verifier capacity, healthy queue/deploy. Product/reviews/
-repairs first; backfill before scaling. Model-routing owns quotas.
+Before each fresh start, read "Fresh-lane pacing" in `references/lane-recovery.md`.
+`capacity-pacing.ps1` reads AgentPools `/api/work`; bind `newLaneAllowance`
+to the prepared route. Unknown advice or census means zero. No local sizing.
+Product/reviews/repairs first; backfill before scaling.
 
 ## 11. Todd decisions and operator actions
 
