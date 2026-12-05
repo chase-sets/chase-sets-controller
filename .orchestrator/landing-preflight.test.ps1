@@ -3,6 +3,7 @@ param(
   [ValidateSet(
     "All",
     "OrdinaryReviewHistoryOnly",
+    "ReviewTailOnly",
     "OrdinaryProductionHistoryOnly",
     "HistoryCaptureOnly",
     "BreakerClearOnly",
@@ -1014,6 +1015,33 @@ function Invoke-Preflight(
   if ($MutationDisabled) { $arguments.MutationDisabled = $true }
   if ($ControllerCandidate) { $arguments.ControllerCandidate = $true }
   & $preflight @arguments | ConvertFrom-Json -DateKind String
+}
+
+function Test-UncommittedReviewTail {
+  $pass = (New-Pass $headA) | ConvertTo-Json -Depth 30 -Compress
+  $committed = $pass + "`n"
+  $partialHistory = Join-Path $testRoot 'uncommitted-review-tail.jsonl'
+  $utf8 = [Text.UTF8Encoding]::new($false)
+  [IO.File]::WriteAllText($partialHistory, $committed, $utf8)
+  $control = Invoke-Preflight "eligible" $partialHistory -Action Report -MutationDisabled
+  Assert-True ($control.review.state -ceq 'authorized' -and $control.review.reason -ceq 'LATEST_EXACT_HEAD_PASS' -and
+    $control.mutationCount -eq 0) `
+    'committed exact-head PASS alone is valid review authority'
+
+  foreach ($prefix in @('', $committed)) {
+    foreach ($tail in @('{"kind":"review-complete"', $pass)) {
+      [IO.File]::WriteAllText($partialHistory, ($prefix + $tail), $utf8)
+      $beforePartial = [IO.File]::ReadAllBytes($partialHistory)
+      $partial = Invoke-Preflight "eligible" $partialHistory
+      Assert-True ($partial.status -ceq "unknown" -and
+        $partial.reason -ceq "REVIEW_AUTHORITY_HISTORY_UNTERMINATED_OR_MOVED" -and
+        $partial.review.state -ceq 'unknown' -and $null -eq $partial.review.latest -and
+        $partial.mutationCount -eq 0 -and $null -eq $partial.observations.final -and
+        [Linq.Enumerable]::SequenceEqual([byte[]]$beforePartial, [byte[]][IO.File]::ReadAllBytes($partialHistory))) `
+        "uncommitted review tail cannot authorize mutation or change bytes: status=$($partial.status) reason=$($partial.reason) mutations=$($partial.mutationCount)"
+    }
+  }
+  Write-Output 'PASS strict review tail: committed PASS control; four unterminated histories refuse with zero mutations and unchanged bytes'
 }
 
 function ConvertTo-TestCanonicalJson($Value) {
@@ -3957,6 +3985,10 @@ $capture
 }
 
 try {
+  if ($RegressionOnly -eq 'ReviewTailOnly') {
+    Test-UncommittedReviewTail
+    return
+  }
   if ($RegressionOnly -in @('All', 'OrdinaryReviewHistoryOnly')) {
     Test-OrdinaryReviewHistory
     if ($RegressionOnly -eq 'OrdinaryReviewHistoryOnly') { return }
@@ -6064,16 +6096,7 @@ if ([string]$staging.status -ceq "in_progress") {
     $malformed.reason -eq "REVIEW_AUTHORITY_HISTORY_MALFORMED" -and
     $malformed.mutationCount -eq 0) "unattributed malformed history cannot fabricate requested-PR authority"
 
-  foreach ($tail in @('{"kind":"review-complete"', ((New-Pass $headA) | ConvertTo-Json -Depth 30 -Compress))) {
-    $partialHistory = Join-Path $testRoot 'uncommitted-review-tail.jsonl'
-    [IO.File]::WriteAllText($partialHistory, $tail, [Text.UTF8Encoding]::new($false))
-    $beforePartial = [IO.File]::ReadAllBytes($partialHistory)
-    $partial = Invoke-Preflight "eligible" $partialHistory
-    Assert-True ($partial.status -eq "unknown" -and
-      $partial.reason -eq "REVIEW_AUTHORITY_NO_REVIEW_HISTORY" -and $partial.mutationCount -eq 0 -and
-      [Linq.Enumerable]::SequenceEqual([byte[]]$beforePartial, [byte[]][IO.File]::ReadAllBytes($partialHistory))) `
-      'malformed or valid uncommitted review tail cannot authorize mutation or change bytes'
-  }
+  Test-UncommittedReviewTail
 
   $truncatedHistory = New-History @((New-Pass $headA), (New-Pass $headA))
   $truncated = Invoke-Preflight "eligible" $truncatedHistory -MaxHistoryRows 1
