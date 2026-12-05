@@ -94,7 +94,7 @@ $mutations = @(
     guardId = "LP-D15-RUN-LIST-EXIT"
     mutantId = "D15"
     find = 'if ($listResult.exitCode -ne 0) {'
-    replace = 'if ($false) {'
+    replace = 'if ($listResult.exitCode -ne 0 -and [string]::IsNullOrWhiteSpace($listResult.stdout)) {'
   },
   [ordered]@{
     guardId = "LP-F1-EXECUTED-UNRECOGNIZED"
