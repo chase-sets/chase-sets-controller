@@ -399,12 +399,19 @@ $pacingRules = @(
   'Unknown advice or census means zero. No local burn or headroom math.',
   'Provider `newLaneAllowance` is for this candidate only',
   'Positive allowance and ready work calls for dispatch.',
-  'Require live unambiguous ownership, safe memory/verifier capacity, healthy queue/deploy.'
+  'Require live unambiguous ownership, safe memory/verifier capacity, healthy queue/deploy.',
+  'the same request plus `-ExpectedPacedRoute` set to its `pacedRouteIdentity`',
+  'Declaration failures warn, never block.'
 )
-function Test-PacingPolicy([string]$Skill,[string]$Reducer) {
+function Test-PacingPolicy([string]$Skill,[string]$Reference,[string]$Reducer) {
   $section=[regex]::Match($Skill,'(?ms)^## 10\.[^\r\n]*\r?\n(.*?)(?=^## \d+\.|\z)')
   Assert-Enforced $section.Success 'skill section 10 present'
-  $text=Compact-Text $section.Value
+  foreach($rule in @('"Fresh-lane pacing" in `references/lane-recovery.md`','AgentPools `/api/work`','Unknown advice or census means zero.')) {
+    Assert-Enforced ((Compact-Text $section.Value).Contains($rule,[StringComparison]::Ordinal)) "core pacing rule missing: $rule"
+  }
+  $referenceSection=[regex]::Match($Reference,'(?ms)^## Fresh-lane pacing\r?\n(.*?)(?=^## |\z)')
+  Assert-Enforced $referenceSection.Success 'named pacing reference section present'
+  $text=Compact-Text $referenceSection.Value
   foreach($rule in $pacingRules) { Assert-Enforced ($text.Contains($rule,[StringComparison]::Ordinal)) "pacing rule missing: $rule" }
   foreach($needle in @("'capacity-pacing/v1'",'/api/work','Get-AgentPoolsCandidateAdvice','Get-PacingCensus')) {
     Assert-Enforced ($Reducer.Contains($needle,[StringComparison]::Ordinal)) "capacity-pacing.ps1 lacks runtime counterpart: $needle"
@@ -412,16 +419,18 @@ function Test-PacingPolicy([string]$Skill,[string]$Reducer) {
   Assert-Enforced ($Reducer -notmatch '/api/(?:status|summary)|Get-PacingBurn|Get-PacingAccountBudget|FableLaneBudget') 'pacing does not size lanes from local provider budgets'
 }
 $pacingReducer=Read-Strict 'capacity-pacing.ps1'
+$pacingReference=Read-Strict 'controller-skills/milestone-orchestrator/references/lane-recovery.md'
 Assert-Enforced ((Compact-Text (Read-Strict 'docs/archive/milestone-orchestrator/rule-provenance-v2.24.md')).Contains('supersedes 4388/6101785942',[StringComparison]::Ordinal)) 'release note names 4388/6101785942 as superseded for the rule-change row'
-Test-PacingPolicy $milestoneText $pacingReducer
+Test-PacingPolicy $milestoneText $pacingReference $pacingReducer
+Assert-Mutant 'pacing-reference-unlinked' {Test-PacingPolicy ($milestoneText.Replace('"Fresh-lane pacing"','"Lane recovery"')) $pacingReference $pacingReducer}
 foreach ($rule in $pacingRules) {
   $pattern = ([regex]::Escape($rule)).Replace('\ ', '\s+')
-  $mutated = [regex]::Replace($milestoneText,$pattern,'MUTANT_REMOVED')
-  Assert-Enforced ($mutated -cne $milestoneText) 'pacing mutant changes its boundary'
-  Assert-Mutant "pacing:$rule" { Test-PacingPolicy $mutated $pacingReducer }
+  $mutated = [regex]::Replace($pacingReference,$pattern,'MUTANT_REMOVED')
+  Assert-Enforced ($mutated -cne $pacingReference) 'pacing mutant changes its boundary'
+  Assert-Mutant "pacing:$rule" { Test-PacingPolicy $milestoneText $mutated $pacingReducer }
 }
-Assert-Mutant 'pacing-status-fallback-restored' {Test-PacingPolicy $milestoneText ($pacingReducer + ' /api/status')}
-Assert-Mutant 'pacing-census-omitted' {Test-PacingPolicy $milestoneText ($pacingReducer.Replace('Get-PacingCensus','MUTANT_OMITTED'))}
+Assert-Mutant 'pacing-status-fallback-restored' {Test-PacingPolicy $milestoneText $pacingReference ($pacingReducer + ' /api/status')}
+Assert-Mutant 'pacing-census-omitted' {Test-PacingPolicy $milestoneText $pacingReference ($pacingReducer.Replace('Get-PacingCensus','MUTANT_OMITTED'))}
 # --- checkout identity and container bootstrap --------------------------------
 # One AGENTS.md serves both the product container (tag install target) and every
 # controller development checkout, so it must open by telling them apart.
