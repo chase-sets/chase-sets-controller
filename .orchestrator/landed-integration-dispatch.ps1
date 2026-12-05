@@ -597,7 +597,7 @@ foreach($pr in $orderedPullRequests){
   if([string]$pr.mergeable-cnotin$resolvedMergeable-or[string]$pr.mergeStateStatus-cnotin$resolvedMergeState){throw 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'}
   foreach($file in @($pr.files.nodes)){if([string]::IsNullOrWhiteSpace([string]$file.path)){throw 'CENSUS_UNKNOWN_FILE'}}
 }
-$history=Read-ExactHeadReviewHistory -Path $HistoryPath
+$history=Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated
 if(-not$history.complete-and$history.reason-cne'HISTORY_MISSING'){throw "CENSUS_UNKNOWN_HISTORY_$($history.reason)"}
 $terminals=@($history.rows|Where-Object{$null-ne$_.value.PSObject.Properties['integrationDispatchSchema']})
 foreach($terminal in $terminals){Assert-IntegrationTerminal $terminal.value}
@@ -747,7 +747,7 @@ foreach($item in $plan){
     if($null-eq$plannedIdentity){$identityReason='NATIVE_IDENTITY_UNKNOWN'}
     elseif($currentHead-cne$plannedIdentity.head-or$currentBranch-cne$plannedIdentity.branch-or$currentBranch-cne$pr.headRefName){$identityReason='NATIVE_IDENTITY_CHANGED'}
   }catch{$identityReason='NATIVE_IDENTITY_UNKNOWN'}
-  $currentHistory=Read-ExactHeadReviewHistory -Path $HistoryPath
+  $currentHistory=Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated
   $authority=Reduce-LandedIntegrationAuthority $currentHistory $pr.number $pr.headRefName $pr.headRefOid
   if($authority.globalUnknown){throw 'CENSUS_UNKNOWN_AUTHORITY_ROW'}
   if($identityReason-or$authority.state-cne'ELIGIBLE'){ # AUTHORITY_GUARD_APPLY
@@ -773,7 +773,7 @@ foreach($item in $plan){
         -IntegrationReason $reason -IntegrationDisposition OWED_ACTIVE_WRITER -TargetIntegrationLane $lane -IntegrationWorktree $worktree `
         -IntegrationExecution (ConvertTo-Json -InputObject (Get-IntegrationExecutionAttribution $obligation $RuntimeRoot $HistoryPath) -Compress -Depth 4) -OutFile $HistoryPath -NoBoard | Out-Null
     }
-    $terminalHistory=Read-ExactHeadReviewHistory -Path $HistoryPath
+    $terminalHistory=Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated
     $terminalRows=@($terminalHistory.rows|Where-Object{$v=$_.value;$v.integrationDispatchSchema-cin@('landed-integration-dispatch/v1','landed-integration-dispatch/v2')-and[int64]$v.landedPr-eq$LandedPr-and[string]$v.landedHead-ceq$LandedHead-and[int64]$v.pr-eq[int64]$pr.number})
     if(-not$terminalHistory.complete-or$terminalRows.Count-ne1){throw 'CENSUS_UNKNOWN_HANDOFF_TERMINAL'}
     Assert-IntegrationTerminal $terminalRows[0].value

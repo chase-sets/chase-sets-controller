@@ -106,13 +106,26 @@ exit 0
       $released=& $Subject -LandedPr 1 -LandedHead $landedHead -HistoryPath $h -RuntimeRoot $r -ContainerRoot $root -Repository $SyntheticIntegrationRepository -FixturePath $releasedPath -IntegrationAuthorityFixturePath $authority -DispatchScript $stub -SynchronousDispatch|ConvertFrom-Json -DateKind String
       Assert-True ($released.targets[0].action-ceq'AUTHORITY_UNKNOWN'-and-not(Test-Path $call)) 'RELEASE-only census admitted'
       Write-SyntheticIntegrationEligibility $h @($nodes[0])
-    }elseif($Mode-in@('drift-stop','drift-head','drift-global')){
+    }elseif($Mode-like'history-*'-or$Mode-in@('drift-stop','drift-head','drift-global')){
       $c.openPullRequests.nodes=@($c.openPullRequests.nodes[0]);$c.openPullRequests.totalCount=1L
       Write-SyntheticIntegrationEligibility $h @($nodes[0])
       $beforeApply={
         if($Mode-ceq'drift-stop'){& $logger @binding @stopArgs|Out-Null}
-        elseif($Mode-ceq'drift-global'){Add-Content $h '{synthetic malformed'}
-        else {& git -C $worktrees[2] symbolic-ref HEAD refs/heads/synthetic/clean}
+        elseif($Mode-in@('drift-global','history-close-malformed')){Add-Content $h '{synthetic malformed'}
+        elseif($Mode-ceq'history-close-torn'){[IO.File]::AppendAllText($h,'{synthetic torn')}
+        elseif($Mode-ceq'drift-head'){& git -C $worktrees[2] symbolic-ref HEAD refs/heads/synthetic/clean}
+      }
+      if($Mode-like'history-*'){
+        # The only eligible row must follow both former limits. Reuse its real
+        # logger bytes; blank physical rows do not supply any authority.
+        $authorityText=[IO.File]::ReadAllText($h)
+        $padding=(' ' * 671)+"`n"
+        $paddingRows=50001
+        $writer=[IO.StreamWriter]::new($h,$false,[Text.UTF8Encoding]::new($false))
+        try{for($i=0;$i-lt$paddingRows;$i++){$writer.Write($padding)};$writer.Write($authorityText)}finally{$writer.Dispose()}
+        Assert-True ($paddingRows-gt50000-and($paddingRows*$padding.Length)-gt33554432-and$authorityText.StartsWith('{',[StringComparison]::Ordinal)) 'late authority fixture did not cross both released defaults'
+        if($Mode-ceq'history-open-malformed'){Add-Content $h '{synthetic malformed'}
+        if($Mode-ceq'history-open-torn'){[IO.File]::AppendAllText($h,'{synthetic torn')}
       }
     }else{[IO.File]::WriteAllText($h,'')}
     $p=Join-Path $r 'census.json';$c|ConvertTo-Json -Depth 12|Set-Content $p
@@ -132,6 +145,17 @@ exit 0
       Assert-True (@($plan.targets[0].PSObject.Properties).Count-eq6) 'plan schema grew authority replay fields'
     }elseif($Mode-ceq'transition'){
       Assert-True ($null-eq$failure-and$count-eq1-and$result.targets[0].action-ceq'LAUNCHED') "$Name fresh same-head admission failed: $failure"
+    }elseif($Mode-ceq'history-complete'){
+      Assert-True ($null-eq$failure-and$count-eq1-and$result.targets.Count-eq1-and$result.targets[0].pr-eq2-and$result.targets[0].action-ceq'LAUNCHED') "$Name exact late authority did not launch once: $failure"
+    }elseif($Mode-like'history-*'){
+      $opening=$Mode-like'history-open-*'
+      $torn=$Mode-like'*-torn'
+      $expected=if(-not$opening){'CENSUS_UNKNOWN_AUTHORITY_ROW'}elseif($torn){'CENSUS_UNKNOWN_HISTORY_HISTORY_UNTERMINATED_OR_MOVED'}else{'CENSUS_UNKNOWN_HISTORY_HISTORY_MALFORMED'}
+      $plans=@(Get-ChildItem $r -File -Filter 'integration-plan-*.json')
+      $launchFiles=@(Get-ChildItem $r -File|Where-Object{$_.Name-like'*.prompt.txt'-or$_.Name-like'integration-request-*'-or$_.Name-like'dispatch-start-*'})
+      $expectedPlanCount=if($opening){0}else{1}
+      $expectedHistory=if($opening){$historyBefore}elseif($torn){$historyBefore+'{synthetic torn'}else{$historyBefore+'{synthetic malformed'+[Environment]::NewLine}
+      Assert-True ($failure-ceq$expected-and$count-eq0-and$plans.Count-eq$expectedPlanCount-and$launchFiles.Count-eq0-and[IO.File]::ReadAllText($h)-ceq$expectedHistory) "$Name did not refuse before dispatch and preserve history: $failure"
     }elseif($Mode-ceq'drift-global'){Assert-True ($failure-ceq'CENSUS_UNKNOWN_AUTHORITY_ROW'-and$count-eq0) "$Name global refusal missing"}
     else{
       $action=if($Mode-like'drift-*'){'AUTHORITY_CHANGED'}else{'AUTHORITY_UNKNOWN'}
@@ -150,6 +174,11 @@ exit 0
   Test-AuthorityCensus 'terminal-authority-pre-apply-head' drift-head
   Test-AuthorityCensus 'terminal-authority-pre-apply-global' drift-global
   Test-AuthorityCensus 'terminal-stop-day-after-and-authorized-transition' transition
+  Test-AuthorityCensus 'history-cliff-exact-late-authority' history-complete
+  Test-AuthorityCensus 'history-cliff-opening-incomplete' history-open-malformed
+  Test-AuthorityCensus 'history-cliff-closing-incomplete' history-close-malformed
+  Test-AuthorityCensus 'history-cliff-opening-torn' history-open-torn
+  Test-AuthorityCensus 'history-cliff-closing-torn' history-close-torn
   foreach($guard in @('PLAN','APPLY')){
     $mutantRoot=Join-Path $root "mutant-$guard";New-Item -ItemType Directory $mutantRoot|Out-Null
     Get-ChildItem $PSScriptRoot -File|Where-Object Extension -in @('.ps1','.psm1')|Copy-Item -Destination $mutantRoot

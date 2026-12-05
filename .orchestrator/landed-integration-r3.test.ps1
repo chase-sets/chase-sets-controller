@@ -309,9 +309,31 @@ throw 'SYNTHETIC_F15_SECOND_LAUNCH'
   $historyBeforeFailure=[IO.File]::ReadAllText($history)
   $appendFailure=$false;try{& $producer -LandedPr $landedPr -LandedHead $landedHead -HistoryPath $history -RuntimeRoot $runtime -ContainerRoot $container -Repository $SyntheticIntegrationRepository -FixturePath $fixturePath -DispatchScript $stub -LogScript $failedLogger -SynchronousDispatch -NoPushIntegration|Out-Null}catch{$appendFailure=$_.Exception.Message-match'SYNTHETIC_DURABLE_APPEND_FAILURE'}
   $stateRetainedAfterFailure=(Test-Path -LiteralPath $ackPath -PathType Leaf)-and[IO.File]::ReadAllText($history)-ceq$historyBeforeFailure-and-not(Test-Path -LiteralPath $dispatchCalls -PathType Leaf)
+  # The real consumer has already persisted the acknowledgement. The producer
+  # must not retire it when its post-append observation sees an incomplete tail.
+  $padding=(' ' * 671)+"`n";$paddingRows=50001
+  $writer=[IO.StreamWriter]::new($history,$false,[Text.UTF8Encoding]::new($false))
+  try{for($i=0;$i-lt$paddingRows;$i++){$writer.Write($padding)};$writer.Write($historyBeforeFailure)}finally{$writer.Dispose()}
+  $stableLength=(Get-Item -LiteralPath $history).Length
+  Assert-True ($paddingRows-gt50000-and$stableLength-gt33554432) 'F15 history did not exceed both former limits'
+  $tornLogger=Join-Path $container 'log-torn-tail.ps1'
+  $wrapper=@'
+param($Log,$Kind,$Pr,$IntegrationDispatchSchema,$LandedPr,$LandedHead,$TargetHead,$TargetBranch,$IntegrationReason,$IntegrationDisposition,$TargetIntegrationLane,$IntegrationWorktree,$IntegrationExecution,$OutFile,[switch]$NoBoard)
+& '__CANONICAL_LOGGER__' @PSBoundParameters | Out-Null
+[IO.File]::AppendAllText($OutFile,'{synthetic torn')
+'@
+  Set-Content -LiteralPath $tornLogger -Value $wrapper.Replace('__CANONICAL_LOGGER__',$logger.Replace("'","''"))
+  $terminalUnknown=$false;try{& $producer -LandedPr $landedPr -LandedHead $landedHead -HistoryPath $history -RuntimeRoot $runtime -ContainerRoot $container -Repository $SyntheticIntegrationRepository -FixturePath $fixturePath -DispatchScript $stub -LogScript $tornLogger -SynchronousDispatch -NoPushIntegration|Out-Null}catch{$terminalUnknown=$_.Exception.Message-ceq'CENSUS_UNKNOWN_HANDOFF_TERMINAL'}
+  $tail=Get-Content -LiteralPath $history -Tail 2
+  Assert-True ($terminalUnknown-and(Test-Path -LiteralPath $ackPath -PathType Leaf)-and-not(Test-Path -LiteralPath $dispatchCalls -PathType Leaf)-and$tail.Count-eq2-and$tail[-1]-ceq'{synthetic torn') 'F15 incomplete terminal read acknowledged the handoff or lost recovery evidence'
+  $terminal=$tail[0]|ConvertFrom-Json -DateKind String
+  Assert-True ($terminal.integrationDispatchSchema-ceq'landed-integration-dispatch/v2'-and$terminal.landedPr-eq$landedPr-and$terminal.landedHead-ceq$landedHead-and$terminal.pr-eq$pr-and$terminal.targetHead-ceq$resultHead) 'F15 did not durably append the exact matching terminal before the torn tail'
+  # Reset only this disposable fixture to exercise the independent complete case.
+  $reset=[IO.File]::Open($history,[IO.FileMode]::Open,[IO.FileAccess]::Write)
+  try{$reset.SetLength($stableLength)}finally{$reset.Dispose()}
   $value=& $producer -LandedPr $landedPr -LandedHead $landedHead -HistoryPath $history -RuntimeRoot $runtime -ContainerRoot $container -Repository $SyntheticIntegrationRepository -FixturePath $fixturePath -DispatchScript $stub -SynchronousDispatch -NoPushIntegration|ConvertFrom-Json -DateKind String
   $replay=& $producer -LandedPr $landedPr -LandedHead $landedHead -HistoryPath $history -RuntimeRoot $runtime -ContainerRoot $container -Repository $SyntheticIntegrationRepository -FixturePath $fixturePath -DispatchScript $stub -SynchronousDispatch -NoPushIntegration|ConvertFrom-Json -DateKind String
-  $rows=@(Get-Content $history|ForEach-Object{$_|ConvertFrom-Json -DateKind String}|Where-Object{$_.integrationDispatchSchema-cin@('landed-integration-dispatch/v1','landed-integration-dispatch/v2')});$headAfter=(& git -C $target.path rev-parse HEAD).Trim()
+  $rows=@(Get-Content $history|Where-Object{-not[string]::IsNullOrWhiteSpace($_)}|ForEach-Object{$_|ConvertFrom-Json -DateKind String}|Where-Object{$_.integrationDispatchSchema-cin@('landed-integration-dispatch/v1','landed-integration-dispatch/v2')});$headAfter=(& git -C $target.path rev-parse HEAD).Trim()
   Assert-True ($appendFailure-and$stateRetainedAfterFailure-and$value.targets[0].action-ceq'OWED_ACTIVE_WRITER'-and$value.targets[0].handoff-ceq'ACKNOWLEDGED_REPLAY'-and$replay.targets[0].action-ceq'DUPLICATE_SKIPPED'-and$rows.Count-eq1-and[string]$rows[0].targetHead-ceq$resultHead-and$headAfter-ceq$resultHead-and-not(Test-Path $ackPath)-and-not(Test-Path $dispatchCalls)-and(Get-Obligations $runtime).Count-eq0-and@($foreignPaths|Where-Object{Test-Path -LiteralPath $_ -PathType Leaf}).Count-eq3) 'F15 moved-head acknowledgement-only recovery did not append once, launch zero, retain state through append failure, retire only matching state, or preserve foreign records'
 
   $negativeContainer=Join-Path $fixtureRoot 'synthetic-f15-negative-container';$negativeRuntime=Join-Path $negativeContainer 'runtime';New-Item -ItemType Directory -Path $negativeRuntime|Out-Null
