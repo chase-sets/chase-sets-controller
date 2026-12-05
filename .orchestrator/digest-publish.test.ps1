@@ -1,6 +1,19 @@
 [CmdletBinding()]param()
 $ErrorActionPreference='Stop';$root=Join-Path ([IO.Path]::GetTempPath()) ('digest-test-'+[guid]::NewGuid().ToString('N'))
 function Assert-Digest([bool]$c,[string]$m){if(-not$c){throw "ASSERTION FAILED: $m"}}
+function Get-DigestHeaderStamp([string]$Body){
+  $header=[regex]::Match($Body,'\A\*\*Cycle digest \u2014 (?<stamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\*\*\n')
+  $parsed=[datetimeoffset]::MinValue
+  if($header.Success -and [datetimeoffset]::TryParseExact($header.Groups['stamp'].Value,"yyyy-MM-dd'T'HH:mm:ss'Z'",[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$parsed)){
+    return $header.Groups['stamp']
+  }
+}
+function Test-SameDigestPublication([string]$DryBody,[string]$PostedBody,[string]$ReceiptStamp){
+  $dryStamp=Get-DigestHeaderStamp $DryBody
+  $postedStamp=Get-DigestHeaderStamp $PostedBody
+  return ($null -ne $dryStamp -and $null -ne $postedStamp -and $postedStamp.Value -ceq $ReceiptStamp -and
+    $DryBody.Remove($dryStamp.Index,$dryStamp.Length) -ceq $PostedBody.Remove($postedStamp.Index,$postedStamp.Length))
+}
 try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'dispatch.jsonl';$cost=Join-Path $root 'cost.jsonl';$now=[datetimeoffset]::UtcNow
   $rows=@(
     [ordered]@{ts=$now.AddMinutes(-5).ToString('o');kind='dispatch';issue=4388;lane='lane-a'},
@@ -159,9 +172,9 @@ function Get-LiveDispatchOwnership {
     $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $lifecycleFixture -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
     $after=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
     Assert-Digest ($render.Contains('| Lanes | 4 active |') -and $render.Contains($deployUnknown)) "$($case.name) history suppressed healthy lanes or supplied current deploy authority"
-    $header=[regex]::Match($render,'\A\*\*Cycle digest[^\r\n]+ (?<stamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\*\*')
-    Assert-Digest $header.Success "$($case.name) missing observation time"
-    $observed=[datetimeoffset]::Parse($header.Groups['stamp'].Value).ToUnixTimeSeconds()
+    $headerStamp=Get-DigestHeaderStamp $render
+    Assert-Digest ($null -ne $headerStamp) "$($case.name) missing observation time"
+    $observed=[datetimeoffset]::Parse($headerStamp.Value).ToUnixTimeSeconds()
     Assert-Digest ($observed -ge $before -and $observed -le $after) "$($case.name) header time is not the render's observation time"
   }
   $census.extraOutput=$true
@@ -213,10 +226,16 @@ exit 0
   $postResult=(& $publisher @publishArgs|Out-String)|ConvertFrom-Json -DateKind String
   Assert-Digest ($postResult.ok -eq $true -and $postResult.tracking -eq 909230) 'accepted synthetic publication did not report success'
   $actualPost=[IO.File]::ReadAllText($postedBody)
-  $postedLines=$actualPost -split "`n",2
-  $dryLines=$dryBody -split "`n",2
-  Assert-Digest ($postedLines.Count -eq 2 -and $dryLines.Count -eq 2 -and $postedLines[1] -ceq $dryLines[1]) 'normal digest content differed from DryRun beyond its observation time'
-  Assert-Digest ($postedLines[0].EndsWith(" $($postResult.ts)**",[StringComparison]::Ordinal)) 'posted observation time disagrees with the generated receipt'
+  Assert-Digest (Test-SameDigestPublication $dryBody $actualPost $postResult.ts) 'normal digest differed beyond observation time or did not match its receipt'
+  $stamp=Get-DigestHeaderStamp $actualPost
+  $otherStamp=if($stamp.Value -ceq '2000-01-01T00:00:00Z'){'2000-01-01T00:00:01Z'}else{'2000-01-01T00:00:00Z'}
+  $laterPost=$actualPost.Remove($stamp.Index,$stamp.Length).Insert($stamp.Index,$otherStamp)
+  Assert-Digest (Test-SameDigestPublication $dryBody $laterPost $otherStamp) 'distinct valid observation time should not change the generated comparison'
+  Assert-Digest (-not (Test-SameDigestPublication $dryBody $laterPost $postResult.ts)) 'mismatched post receipt accepted'
+  Assert-Digest (-not (Test-SameDigestPublication $dryBody $actualPost.Replace('Cycle digest','Synthetic wrong title') $postResult.ts)) 'changed header title accepted'
+  $badStamp='2026-02-31T00:00:00Z'
+  $invalidPost=$actualPost.Remove($stamp.Index,$stamp.Length).Insert($stamp.Index,$badStamp)
+  Assert-Digest (-not (Test-SameDigestPublication $dryBody $invalidPost $badStamp)) 'invalid observation time accepted even with matching receipt'
   $calls=@(Get-Content -LiteralPath $postCalls)
   Assert-Digest ($calls.Count -eq 1 -and -not (Test-Path -LiteralPath $calls[0])) 'successful publication did not invoke once and remove its temporary body'
   New-Item -ItemType File -Path (Join-Path $root 'reject-post')|Out-Null
