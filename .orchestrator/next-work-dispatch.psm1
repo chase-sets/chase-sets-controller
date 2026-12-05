@@ -94,8 +94,9 @@ function Get-NextWorkDispatchOrder {
     foreach ($entry in $Artifact.Classes.$lane) {
       if ($entry.issue -eq $Issue) {
         if ($entry.action -cnotin @('implement','readiness-check','pr-open')) { throw 'NEXT_WORK_ACTION_MISMATCH' }
+        $priority = if (Test-NextWorkMembers $entry @('priority')) { $entry.priority }
         return [pscustomobject]@{
-          LaneClass = $lane; Action = $entry.action; FrontierRank = $entry.rank
+          LaneClass = $lane; Action = $entry.action; FrontierRank = $entry.rank; Priority = $priority
           SkippedAbove = $skipped.ToArray(); RequiresReason = ($entry.action -cne 'pr-open' -and $skipped.Count -gt 0)
         }
       }
@@ -104,7 +105,7 @@ function Get-NextWorkDispatchOrder {
       }
     }
   }
-  [pscustomobject]@{ LaneClass = $null; Action = $null; FrontierRank = $null; SkippedAbove = [int[]]@(); RequiresReason = $true }
+  [pscustomobject]@{ LaneClass = $null; Action = $null; FrontierRank = $null; Priority = $null; SkippedAbove = [int[]]@(); RequiresReason = $true }
 }
 
 function Select-NextWorkRoutingLines([byte[]]$Bytes, [string[]]$LiveLabels, [int]$MaxRows) {
@@ -282,15 +283,55 @@ function Resolve-NextWorkUnavailableSelection {
   }
 }
 
+function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [string]$Reason, [string]$Evidence) {
+  if (-not $Order.RequiresReason) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  switch -CaseSensitive ($Reason) {
+    'footprint-conflict' {
+      # The host observes the conflict; every cited issue must still belong
+      # to a live implementation lane in the same authoritative census.
+      if ($Order.SkippedAbove.Count -eq 0 -or $Evidence -cnotmatch '\A[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9})*\z') {
+        throw 'NEXT_WORK_OVERRIDE_INVALID'
+      }
+      $owned = [Collections.Generic.HashSet[int]]::new()
+      foreach ($lane in $ActiveLanes) {
+        if ($lane.LaneRole -ceq 'implementation' -and $null -ne $lane.Issue) { [void]$owned.Add([int]$lane.Issue) }
+      }
+      $seen = [Collections.Generic.HashSet[int]]::new()
+      foreach ($part in $Evidence.Split(',')) {
+        $other = 0
+        if (-not [int]::TryParse($part, [ref]$other) -or $other -eq $Issue -or -not $owned.Contains($other) -or -not $seen.Add($other)) {
+          throw 'NEXT_WORK_OVERRIDE_INVALID'
+        }
+      }
+      break
+    }
+    'p0-emergency' {
+      if ($Evidence -cne [string]$Issue -or -not (Test-DispatchJsonInteger $Order.Priority 0) -or $Order.Priority -ne 0) {
+        throw 'NEXT_WORK_OVERRIDE_INVALID'
+      }
+      break
+    }
+    default { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  }
+}
+
 function Resolve-NextWorkDispatchSelection {
   param(
     [Parameter(Mandatory)][string]$Path,
     [Parameter(Mandatory)][ValidateRange(1,[int]::MaxValue)][int]$Issue,
     [Parameter(Mandatory)][string]$HistoryPath,
     [Parameter(Mandatory)][scriptblock]$ReadCensus,
-    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
+    [string]$OutOfOrderReason,
+    [string]$OutOfOrderEvidence
   )
 
+  $overrideRequested = $PSBoundParameters.ContainsKey('OutOfOrderReason') -or $PSBoundParameters.ContainsKey('OutOfOrderEvidence')
+  if ($overrideRequested -and
+      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency') -or
+       [string]::IsNullOrWhiteSpace($OutOfOrderEvidence) -or $OutOfOrderEvidence.Length -gt 4096)) {
+    throw 'NEXT_WORK_OVERRIDE_INVALID'
+  }
   $bytes = Read-NextWorkBoundedFile $Path 16MB
   $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
 
@@ -300,12 +341,15 @@ function Resolve-NextWorkDispatchSelection {
   $rows = @(Read-NextWorkRoutingRows -Path $HistoryPath -LiveLabels $labels)
   $mapped = Get-NextWorkCoveredIssues $census $rows $true
   $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
-  if ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
+  if ($overrideRequested) {
+    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence
+  } elseif ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
 
   [ordered]@{
     enforcement='enforced'; laneClass=$order.LaneClass; action=$order.Action; frontierRank=$order.FrontierRank
     nextWorkGeneratedAt=$artifact.GeneratedAt; nextWorkSha256=$artifact.Sha256; skippedAbove=$order.SkippedAbove
-    outOfOrderReason=$null; outOfOrderEvidence=$null
+    outOfOrderReason=$(if ($overrideRequested) { $OutOfOrderReason })
+    outOfOrderEvidence=$(if ($overrideRequested) { $OutOfOrderEvidence })
   }
 }
 

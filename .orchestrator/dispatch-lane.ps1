@@ -91,6 +91,8 @@ param(
   [string]$NextWorkPath,
   # Captured stderr from this cycle's observed nonzero next-work producer exit.
   [string]$NextWorkUnavailable,
+  [string]$OutOfOrderReason,
+  [string]$OutOfOrderEvidence,
   # Optional route inspection: run admission and the capacity resolver, print
   # JSON, and write no LKG cache, output, ledger row, snapshot or process.
   [switch]$PrepareRoute,
@@ -181,6 +183,13 @@ $container = Split-Path -Parent $PSScriptRoot
 $nextWorkSupplied = $PSBoundParameters.ContainsKey('NextWorkPath')
 $nextWorkFailed = $PSBoundParameters.ContainsKey('NextWorkUnavailable')
 $nextWorkRequested = $nextWorkSupplied -or $nextWorkFailed
+$nextWorkOverride = @{}
+foreach ($name in @('OutOfOrderReason','OutOfOrderEvidence')) {
+  if ($PSBoundParameters.ContainsKey($name)) { $nextWorkOverride[$name] = $PSBoundParameters[$name] }
+}
+if ($nextWorkOverride.Count -gt 0 -and ($nextWorkOverride.Count -ne 2 -or -not $nextWorkSupplied -or $nextWorkFailed)) {
+  throw 'NEXT_WORK_OVERRIDE_INVALID'
+}
 if (($nextWorkSupplied -and $nextWorkFailed) -or
     ($nextWorkSupplied -and [string]::IsNullOrWhiteSpace($NextWorkPath)) -or
     ($nextWorkFailed -and [string]::IsNullOrWhiteSpace($NextWorkUnavailable)) -or
@@ -577,7 +586,7 @@ $nextWorkSelection = if ($nextWorkRequested) {
   if ($nextWorkFailed) {
     Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable
   } else {
-    Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') -ReadCensus {
+    Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus {
       Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus
     }
   }

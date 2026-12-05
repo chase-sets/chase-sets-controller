@@ -177,6 +177,50 @@ try {
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
   Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Resolve-NextWorkDispatchSelection @inputs -Issue 14 }
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 98 }
+  $overrideFrontier=New-Fixture
+  $overrideFrontier.classes.product[2].priority=0
+  [IO.File]::WriteAllText($frontier,($overrideFrontier | ConvertTo-Json -Depth 9),$encoding)
+  $emergency=Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '13'
+  Assert-NextWork ($emergency.outOfOrderReason -ceq 'p0-emergency' -and
+    $emergency.outOfOrderEvidence -ceq '13' -and $emergency.skippedAbove[0] -eq 11) 'P0 override lost its target or skipped rank'
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '12'
+  }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 98 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '98'
+  }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 12 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '12'
+  }
+  [IO.File]::WriteAllText($frontier,($overrideFrontier | ConvertTo-Json -Depth 9).Replace('"priority"','"Priority"'),$encoding)
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '13'
+  }
+  $overrideFrontier.classes.product[2].priority='0'
+  [IO.File]::WriteAllText($frontier,($overrideFrontier | ConvertTo-Json -Depth 9),$encoding)
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '13'
+  }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason footprint-conflict -OutOfOrderEvidence '21'
+  }
+  $conflicting=New-RoutingRow 'ops-owner' 'ops-attempt' 21
+  [IO.File]::WriteAllText($ledger,(($conflicting | ConvertTo-Json -Compress) + "`n"),$encoding)
+  $inputs.ReadCensus={ New-Census @((New-LiveOwner 'ops-owner')) }
+  $footprint=Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason footprint-conflict -OutOfOrderEvidence '21'
+  Assert-NextWork ($footprint.outOfOrderReason -ceq 'footprint-conflict' -and
+    $footprint.outOfOrderEvidence -ceq '21' -and $footprint.skippedAbove[0] -eq 11) 'live conflicting issue was not bound'
+  foreach($evidence in @('21,21','21,9999','021','21,2147483648','21, 22','21,')){
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+      Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason footprint-conflict -OutOfOrderEvidence $evidence
+    }
+  }
+  $inputs.ReadCensus={ New-Census @((New-LiveOwner 'ops-owner')) 'partial' }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason footprint-conflict -OutOfOrderEvidence '21'
+  }
+  [IO.File]::Delete($ledger)
+  [IO.File]::WriteAllBytes($frontier, $fixtureBytes)
   $inputs.ReadCensus = { New-Census @() 'partial' }
   Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
   $inputs.ReadCensus = { New-Census @((New-LiveOwner 'original')) }

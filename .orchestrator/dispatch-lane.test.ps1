@@ -225,6 +225,15 @@ try {
       -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) "ranked boundary expected '$Expected', saw '$failure'"
   }
   & $assertBoundary 'NEXT_WORK_REQUIRED'
+  $overrideArgs=$guardArgs.Clone()
+  $overrideArgs.OutOfOrderReason='p0-emergency'
+  $overrideArgs.OutOfOrderEvidence='908526'
+  & $assertBoundary 'NEXT_WORK_OVERRIDE_INVALID' $overrideArgs
+  $overrideArgs.Remove('NextWorkUnavailable')
+  & $assertBoundary 'NEXT_WORK_OVERRIDE_INVALID' $overrideArgs
+  $overrideArgs.NextWorkPath=Join-Path $guardRoot 'never-read.frontier.json'
+  $overrideArgs.Remove('OutOfOrderEvidence')
+  & $assertBoundary 'NEXT_WORK_OVERRIDE_INVALID' $overrideArgs
   & git -C $boundaryRoot init -q
   if($LASTEXITCODE -ne 0){throw 'could not initialize the inert launcher fixture'}
   & git -C $boundaryRoot remote add origin https://github.com/chase-sets/chase-sets-controller.git
