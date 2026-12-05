@@ -146,6 +146,24 @@ function Get-LiveDispatchOwnership {
     Assert-Digest ($render.Contains($deployUnknown)) "$($case.name) must report Real deploy unknown without an unbound historical outcome"
     Assert-Digest ($render.Contains('| Lanes | 4 active |')) "$($case.name) deploy evidence suppressed healthy independent ownership"
   }
+  foreach($case in @(
+    @{name='absent';content=$null},
+    @{name='empty';content=''},
+    @{name='malformed';content='{malformed'},
+    @{name='invalid-time';content='{"ts":"not-an-instant","kind":"enqueue"}'},
+    @{name='stale';content='{"ts":"2000-01-01T00:00:00Z","kind":"enqueue"}'}
+  )){
+    $lifecycleFixture=Join-Path $root "lifecycle-$($case.name).jsonl"
+    if($null -ne $case.content){[IO.File]::WriteAllText($lifecycleFixture,$case.content)}
+    $before=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
+    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $lifecycleFixture -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    $after=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
+    Assert-Digest ($render.Contains('| Lanes | 4 active |') -and $render.Contains($deployUnknown)) "$($case.name) history suppressed healthy lanes or supplied current deploy authority"
+    $header=[regex]::Match($render,'\A\*\*Cycle digest[^\r\n]+ (?<stamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\*\*')
+    Assert-Digest $header.Success "$($case.name) missing observation time"
+    $observed=[datetimeoffset]::Parse($header.Groups['stamp'].Value).ToUnixTimeSeconds()
+    Assert-Digest ($observed -ge $before -and $observed -le $after) "$($case.name) header time is not the render's observation time"
+  }
   $census.extraOutput=$true
   Assert-CensusDigest $census 'unknown (ownership census incomplete)'
   $census.Remove('extraOutput')
@@ -192,9 +210,13 @@ exit 0
   $dryBody=& $publisher @publishArgs -DryRun
   Assert-Digest (-not (Test-Path -LiteralPath $postCalls) -and -not (Test-Path -LiteralPath $postedBody)) 'digest DryRun invoked the publisher'
   Assert-Digest (((Get-FileHash -LiteralPath @($ownershipLog,$costFixture,$waiting)).Hash -join ',') -ceq $inputHashes) 'digest DryRun changed its input files'
-  $postResult=(& $publisher @publishArgs|Out-String)|ConvertFrom-Json
+  $postResult=(& $publisher @publishArgs|Out-String)|ConvertFrom-Json -DateKind String
   Assert-Digest ($postResult.ok -eq $true -and $postResult.tracking -eq 909230) 'accepted synthetic publication did not report success'
-  Assert-Digest ([IO.File]::ReadAllText($postedBody) -ceq $dryBody) 'normal digest did not post the same generated body as DryRun'
+  $actualPost=[IO.File]::ReadAllText($postedBody)
+  $postedLines=$actualPost -split "`n",2
+  $dryLines=$dryBody -split "`n",2
+  Assert-Digest ($postedLines.Count -eq 2 -and $dryLines.Count -eq 2 -and $postedLines[1] -ceq $dryLines[1]) 'normal digest content differed from DryRun beyond its observation time'
+  Assert-Digest ($postedLines[0].EndsWith(" $($postResult.ts)**",[StringComparison]::Ordinal)) 'posted observation time disagrees with the generated receipt'
   $calls=@(Get-Content -LiteralPath $postCalls)
   Assert-Digest ($calls.Count -eq 1 -and -not (Test-Path -LiteralPath $calls[0])) 'successful publication did not invoke once and remove its temporary body'
   New-Item -ItemType File -Path (Join-Path $root 'reject-post')|Out-Null
@@ -204,6 +226,5 @@ exit 0
   $calls=@(Get-Content -LiteralPath $postCalls)
   Assert-Digest ($postFailure -eq 'digest post failed: synthetic publish rejected' -and $failureOutput.Count -eq 0 -and $calls.Count -eq 2 -and -not (Test-Path -LiteralPath $calls[1])) 'failed publication was hidden, retried, or left its temporary body'
 
-  [IO.File]::AppendAllText($log,'{malformed'+"`n",[Text.UTF8Encoding]::new($false));$failed=$false;try{& $publisher -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-Null}catch{$failed=$true};Assert-Digest $failed 'malformed lifecycle history was rendered as success'
-  Write-Output 'PASS digest renders canonical ownership or unknown and preserves bounded lifecycle, spend and Waiting-on-Todd evidence'
+  Write-Output 'PASS digest renders canonical ownership or unknown independently of lifecycle history and preserves spend and Waiting-on-Todd evidence'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
