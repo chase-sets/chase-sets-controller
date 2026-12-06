@@ -1103,50 +1103,6 @@ $laneTimeAlreadyRecorded = $false
 $recordedLandingLine = $null
 $targetParent = Split-Path -Parent ([IO.Path]::GetFullPath($target))
 
-function Test-RecordedLandingIdentity([System.Text.Json.JsonElement]$Row,[int]$Number,[string]$Head) {
-  if ($Row.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $false }
-  $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  $kindMatches = $headMatches = $prMatches = $false
-  foreach ($property in $Row.EnumerateObject()) {
-    if (-not $names.Add($property.Name)) { return $false }
-    # PowerShell's case-sensitive string comparisons can ignore characters
-    # such as NUL; the JSON comparisons are ordinal on the decoded strings.
-    if ($property.NameEquals('kind')) {
-      $kindMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.ValueEquals('landed')
-    } elseif ($property.NameEquals('head')) {
-      $headMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.ValueEquals($Head)
-    } elseif ($property.NameEquals('pr')) {
-      $n = 0
-      $prMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and
-        $property.Value.TryGetInt32([ref]$n) -and $n -eq $Number
-    }
-  }
-  return ($kindMatches -and $headMatches -and $prMatches)
-}
-
-function Find-RecordedLanding([IO.FileStream]$Stream,[int]$Number,[string]$Head) {
-  if ($Stream.Length -eq 0) { return }
-  $Stream.Position = $Stream.Length - 1
-  if ($Stream.ReadByte() -ne 10) { throw 'LANDED_HISTORY_UNTERMINATED: refusing to append or retry' }
-  $Stream.Position = 0
-  $reader = [IO.StreamReader]::new($Stream,[Text.Encoding]::UTF8,$true,65536,$true)
-  try {
-    $options = [System.Text.Json.JsonDocumentOptions]::new()
-    $options.MaxDepth = 1024
-    while ($null -ne ($priorLine = $reader.ReadLine())) {
-      # The canonical logger emits the ASCII hex SHA literally. Parse only
-      # possible matches; do not materialize the ledger under its writer lock.
-      if (-not $priorLine.Contains($Head,[StringComparison]::Ordinal)) { continue }
-      $document = [System.Text.Json.JsonDocument]::Parse($priorLine,$options)
-      try {
-        if (Test-RecordedLandingIdentity $document.RootElement $Number $Head) {
-          return $priorLine
-        }
-      } finally { $document.Dispose() }
-    }
-  } finally { $reader.Dispose() }
-}
-
 # The lock helper is an advanced function. Escalate its errors here so an
 # in-process script caller cannot reach the board update or print a receipt.
 Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
@@ -1320,7 +1276,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
   $stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target)) -ReadBeforeAppend:$landed
   try {
     if ($landed) {
-      $script:recordedLandingLine = Find-RecordedLanding $stream ([int]$rawPr) $LandedHead
+      $script:recordedLandingLine = dispatch-ledger-reader\Find-DispatchLedgerRecordedLanding $stream ([int]$rawPr) $LandedHead
       if ($null -ne $script:recordedLandingLine) { return }
       $stream.Position = $stream.Length
     }

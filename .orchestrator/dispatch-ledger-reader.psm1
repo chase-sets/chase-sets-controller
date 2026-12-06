@@ -68,6 +68,52 @@ function Add-DispatchLedgerLockedReceipt([string]$Path,[byte[]]$Bytes,[switch]$R
   } finally { $stream.Dispose() }
 }
 
+function Test-RecordedLandingIdentity([System.Text.Json.JsonElement]$Row,[int]$Number,[string]$Head) {
+  if ($Row.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $false }
+  $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $kindMatches = $headMatches = $prMatches = $false
+  foreach ($property in $Row.EnumerateObject()) {
+    if (-not $names.Add($property.Name)) { return $false }
+    # PowerShell's case-sensitive string comparisons can ignore characters
+    # such as NUL; the JSON comparisons are ordinal on the decoded strings.
+    if ($property.NameEquals('kind')) {
+      $kindMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.ValueEquals('landed')
+    } elseif ($property.NameEquals('head')) {
+      $headMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $property.Value.ValueEquals($Head)
+    } elseif ($property.NameEquals('pr')) {
+      $n = 0
+      $prMatches = $property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and
+        $property.Value.TryGetInt32([ref]$n) -and $n -eq $Number
+    }
+  }
+  return ($kindMatches -and $headMatches -and $prMatches)
+}
+
+# The caller owns the writer mutex and must keep the original handle open
+# through lookup and append. This helper neither opens a path nor closes it.
+function Find-DispatchLedgerRecordedLanding([IO.FileStream]$Stream,[int]$Number,[string]$Head) {
+  if ($Stream.Length -eq 0) { return }
+  $Stream.Position = $Stream.Length - 1
+  if ($Stream.ReadByte() -ne 10) { throw 'LANDED_HISTORY_UNTERMINATED: refusing to append or retry' }
+  $Stream.Position = 0
+  $reader = [IO.StreamReader]::new($Stream,[Text.Encoding]::UTF8,$true,65536,$true)
+  try {
+    $options = [System.Text.Json.JsonDocumentOptions]::new()
+    $options.MaxDepth = 1024
+    while ($null -ne ($priorLine = $reader.ReadLine())) {
+      # The canonical logger emits the ASCII hex SHA literally. Parse only
+      # possible matches; do not materialize the ledger under its writer lock.
+      if (-not $priorLine.Contains($Head,[StringComparison]::Ordinal)) { continue }
+      $document = [System.Text.Json.JsonDocument]::Parse($priorLine,$options)
+      try {
+        if (Test-RecordedLandingIdentity $document.RootElement $Number $Head) {
+          return $priorLine
+        }
+      } finally { $document.Dispose() }
+    }
+  } finally { $reader.Dispose() }
+}
+
 function Initialize-DispatchHistoryStream {
   if ('DispatchHistoryStreaming.ReaderV2' -as [type]) { return }
   $gate=[string]::Intern('DispatchHistoryStreaming.ReaderV2 initialization')
@@ -426,4 +472,4 @@ function ConvertFrom-LedgerMemoryText {
   try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
-Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Get-NonDispatchLedgerPath,Get-NonDispatchLedgerStream,Get-LedgerMemoryBytes,ConvertFrom-LedgerMemoryText,Read-DispatchLedgerSnapshot,Read-DispatchLedgerLines,Read-DispatchLedgerBytes,Read-DispatchCountHistory,Test-DispatchLedgerLockedTail,Confirm-DispatchLedgerLockedAppend,Add-DispatchLedgerLockedReceipt
+Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Get-NonDispatchLedgerPath,Get-NonDispatchLedgerStream,Get-LedgerMemoryBytes,ConvertFrom-LedgerMemoryText,Read-DispatchLedgerSnapshot,Read-DispatchLedgerLines,Read-DispatchLedgerBytes,Read-DispatchCountHistory,Test-DispatchLedgerLockedTail,Confirm-DispatchLedgerLockedAppend,Add-DispatchLedgerLockedReceipt,Find-DispatchLedgerRecordedLanding

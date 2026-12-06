@@ -102,6 +102,33 @@ try {
   $nonLedger=$sibling.Replace('::Open($Path,',"::Open('fixture-only.tmp',")
   $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{'other.psm1'=$nonLedger}
   Check (@($c.rows|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer' -and $_.handled -and -not $_.owner -and $_.authority -ceq 'non-ledger'}).Count -eq 1) 'exact non-ledger open remains a handled but non-owner writer'
+  $borrowed=@($actual.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Find-DispatchLedgerRecordedLanding'},$true))
+  $prelude=@($actual.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -cin @('Assert-NonDispatchLedgerPath','Test-RecordedLandingIdentity')},$true))
+  Check ($borrowed.Count -eq 1 -and $prelude.Count -eq 2) 'one actual lookup and its module fixtures'
+  $borrowedSource=$borrowed[0].Extent.Text
+  $borrowedCases=[ordered]@{
+    canonical=$borrowedSource
+    trivia=$borrowedSource.Replace('= [IO.StreamReader]', '= <# same borrow #> [IO.StreamReader]')
+    reopen=$borrowedSource.Replace('[IO.StreamReader]::new($Stream,','[IO.StreamReader]::new($Stream.Name,').Replace(',$true,65536,$true)', ',$true,65536)')
+    closesHandle=$borrowedSource.Replace('65536,$true)','65536,$false)')
+    noDispose=$borrowedSource.Replace('finally { $reader.Dispose() }','finally { $null }')
+    rebind=$borrowedSource.Replace('$Stream.Position = 0','$Stream=[IO.File]::OpenRead($Stream.Name); $Stream.Position = 0')
+    scopedDuplicate=$borrowedSource+"`n"+'function script:Find-DispatchLedgerRecordedLanding { return $null }'
+  }
+  foreach ($name in $borrowedCases.Keys) {
+    $fixture=(($prelude | ForEach-Object {$_.Extent.Text}) -join "`n")+"`n"+$borrowedCases[$name]+"`n"+
+      'Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Find-DispatchLedgerRecordedLanding'
+    $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$path=$fixture}
+    $sites=@($c.rows|Where-Object {$_.path -ceq $path -and $_.family -ceq 'StreamReader' -and $_.role -ceq 'reader'})
+    Check ($sites.Count -eq 1) "borrowed reader remains inventoried: $name"
+    if ($name -cin @('canonical','trivia')) {
+      Check ($sites[0].owner -and $sites[0].handled -and $sites[0].authority -ceq 'dispatch') "only the governed handle borrow is admitted: $name"
+    } else {
+      Check ($borrowedCases[$name] -cne $borrowedSource -and -not $sites[0].owner -and -not $sites[0].handled) "unsafe handle borrow remains unresolved: $name"
+    }
+  }
+  $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{'other.psm1'=$borrowedSource}
+  Check (@($c.violations|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'StreamReader' -and -not $_.owner -and -not $_.handled}).Count -eq 1) 'borrowed handle outside owner module remains unresolved'
   # Execute only the extracted real factory against a private synthetic ledger.
   $ledger=Join-Path $root 'dispatch-log.jsonl'
   [IO.File]::WriteAllText($ledger,"one`n")
@@ -190,7 +217,7 @@ try {
     [IO.File]::WriteAllText($ledger,$raw,$utf8)
     Check (-not (Add-DispatchLedgerLockedReceipt -Path $ledger -Bytes $bytes) -and [IO.File]::ReadAllText($ledger) -ceq $raw) 'unterminated legacy tail cannot be joined'
   }
-  "PASS owner factory checks=$checks mutants=$($cases.Count) appendCases=$($appendCases.Count) lockedCases=$($lockedCases.Count); not global census qualification"
+  "PASS owner factory checks=$checks mutants=$($cases.Count) appendCases=$($appendCases.Count) borrowedCases=$($borrowedCases.Count) lockedCases=$($lockedCases.Count); not global census qualification"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or (Split-Path -Leaf $full) -cnotlike 'ledger-owner-factory-*'){throw 'unsafe fixture cleanup'}

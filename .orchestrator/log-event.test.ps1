@@ -380,7 +380,20 @@ param($RuntimeRoot)
   finally { $timer.Stop(); $exclusive.Dispose() }
   Assert-Log ($timer.Elapsed.TotalSeconds -ge 29 -and $timer.Elapsed.TotalSeconds -lt 35) 'landed sharing retry exceeded the governed budget'
   Assert-Log (([IO.File]::ReadAllText($history) -ceq $before) -and @(Get-Content -LiteralPath $marker).Count -eq 1) 'sharing exhaustion changed the ledger or ran a second census'
-  Write-Output 'PASS landed sharing transient and exhausted paths use the governed open budget'
+
+  $heldReader=[IO.File]::Open($history,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+  try {
+    $next=$landingParams.Clone();$next.Pr++
+    $nextResult=@(& $logger @next)
+    $appended=[IO.File]::ReadAllText($history)
+    $retried=@(& $logger @next)
+    Assert-Log ($heldReader.CanRead -and $nextResult.Count -eq 2 -and $retried.Count -eq 2 -and
+      [string]::Equals($nextResult[0],$retried[0],[StringComparison]::Ordinal) -and
+      $appended.StartsWith($before,[StringComparison]::Ordinal) -and
+      [string]::Equals($appended,[IO.File]::ReadAllText($history),[StringComparison]::Ordinal) -and
+      @(Get-Content -LiteralPath $history).Count -eq 2 -and @(Get-Content -LiteralPath $marker).Count -eq 3) 'shared reader must allow one distinct landing and a same-handle retry without another append'
+  } finally { $heldReader.Dispose() }
+  Write-Output 'PASS landed sharing transient and exhausted paths, plus one append and idempotent retry with a shared reader held'
 }
 
 try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'events.jsonl';$head='a'*40

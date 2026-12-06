@@ -906,6 +906,48 @@ function ConvertFrom-LedgerMemoryText {
       },$true)
     }
   }
+  # This constructor borrows a typed file handle, never a path. Prove the
+  # whole closed lookup so reopening, rebinding or closing the handle cannot
+  # inherit ownership. The caller's actual open is inventoried separately.
+  $landedBorrowOpen=$null
+  $landedLookups=@(foreach ($name in $functions.Keys) {
+    if (($name -split ':')[-1] -ieq 'Find-DispatchLedgerRecordedLanding') { $functions[$name] }
+  })
+  if ($nonDispatchGuardValid -and $landedLookups.Count -eq 1) {
+    $target=$landedLookups[0]
+    $expectedLookup=@'
+function Find-DispatchLedgerRecordedLanding([IO.FileStream]$Stream,[int]$Number,[string]$Head) {
+  if ($Stream.Length -eq 0) { return }
+  $Stream.Position = $Stream.Length - 1
+  if ($Stream.ReadByte() -ne 10) { throw 'LANDED_HISTORY_UNTERMINATED: refusing to append or retry' }
+  $Stream.Position = 0
+  $reader = [IO.StreamReader]::new($Stream,[Text.Encoding]::UTF8,$true,65536,$true)
+  try {
+    $options = [System.Text.Json.JsonDocumentOptions]::new()
+    $options.MaxDepth = 1024
+    while ($null -ne ($priorLine = $reader.ReadLine())) {
+      if (-not $priorLine.Contains($Head,[StringComparison]::Ordinal)) { continue }
+      $document = [System.Text.Json.JsonDocument]::Parse($priorLine,$options)
+      try {
+        if (Test-RecordedLandingIdentity $document.RootElement $Number $Head) {
+          return $priorLine
+        }
+      } finally { $document.Dispose() }
+    }
+  } finally { $reader.Dispose() }
+}
+'@
+    $lookupAst=[Management.Automation.Language.Parser]::ParseInput($expectedLookup,[ref]$tokens,[ref]$errors)
+    if ($target.unit.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and
+        $target.node.Parent -eq $target.unit.ast.EndBlock -and
+        [string]::Equals((TokenShape $target.node),(TokenShape $lookupAst.EndBlock.Statements[0]),[StringComparison]::Ordinal)) {
+      $landedBorrowOpen=$target.node.Body.Find({param($call)
+        $call -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $call.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+        $call.Expression.TypeName.FullName -ceq 'IO.StreamReader'
+      },$true)
+    }
+  }
   if ($nonDispatchGuardValid) {
     $ownerPath=[IO.Path]::GetFullPath((Join-Path $Root '.orchestrator/dispatch-ledger-reader.psm1'))
     foreach ($unit in $units | Where-Object { -not $_.test -and $_.ast }) {
@@ -1112,6 +1154,11 @@ function ConvertFrom-LedgerMemoryText {
     foreach ($node in $nodes) {
       $family=$null;$role=$null;$argument=$node;$owner=$false;$unknown=$false
       if ($node -is [Management.Automation.Language.InvokeMemberExpressionAst]) {
+        if ($null -ne $landedBorrowOpen -and $node -eq $landedBorrowOpen) {
+          $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family='StreamReader'
+            role='reader';authority='dispatch';owner=$true;test=$unit.test;handled=$true})
+          continue
+        }
         if ($null -ne $bufferedTextOpen -and $node -eq $bufferedTextOpen) {
           # This closed constructor can only decode an existing byte array.
           # Any upstream stream acquisition is still evaluated independently.
