@@ -77,9 +77,9 @@ function Assert-CheckpointEnvelope {
   foreach ($field in @('schemaVersion','sourcePath','sourceKey','reducerVersion','contractVersion','snapshotHash')) {
     if ($Root.GetProperty($field).ValueKind -ne [System.Text.Json.JsonValueKind]::String) { throw 'CHECKPOINT_STRING_INVALID' }
   }
-  if ($Root.GetProperty('schemaVersion').GetString() -cne $script:CheckpointSchema) { return 'version' }
-  if ($Root.GetProperty('sourcePath').GetString() -cne $Identity.sourcePath -or
-      $Root.GetProperty('sourceKey').GetString() -cne $Identity.sourceKey) { throw 'CHECKPOINT_IDENTITY_MISMATCH' }
+  if (-not [string]::Equals($Root.GetProperty('schemaVersion').GetString(),$script:CheckpointSchema,[StringComparison]::Ordinal)) { return 'version' }
+  if (-not [string]::Equals($Root.GetProperty('sourcePath').GetString(),$Identity.sourcePath,[StringComparison]::Ordinal) -or
+      -not [string]::Equals($Root.GetProperty('sourceKey').GetString(),$Identity.sourceKey,[StringComparison]::Ordinal)) { throw 'CHECKPOINT_IDENTITY_MISMATCH' }
   foreach ($field in @('reducerVersion','contractVersion')) {
     if ([string]::IsNullOrWhiteSpace($Root.GetProperty($field).GetString())) { throw 'CHECKPOINT_VERSION_INVALID' }
   }
@@ -89,7 +89,7 @@ function Assert-CheckpointEnvelope {
   $cursor = Get-CheckpointInteger ($Root.GetProperty('cursor'))
   $lines = Get-CheckpointInteger ($Root.GetProperty('snapshotLines'))
   $hash = $Root.GetProperty('snapshotHash').GetString()
-  if ($cursor -ne $length -or $hash -cnotmatch '^[a-f0-9]{64}$' -or $lines -gt $cursor -or
+  if ($cursor -ne $length -or $hash -cnotmatch '\A[a-f0-9]{64}\z' -or $lines -gt $cursor -or
       (($cursor -eq 0) -ne ($lines -eq 0))) { throw 'CHECKPOINT_BOUNDARY_INVALID' }
   if ($cursor -eq 0 -and $hash -cne 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') { throw 'CHECKPOINT_EMPTY_HASH_INVALID' }
   $rows = $Root.GetProperty('rows')
@@ -122,7 +122,8 @@ function Assert-CheckpointEnvelope {
     $rawBytes = $utf8.GetBytes($raw)
     $byteLength = Get-CheckpointInteger ($row.GetProperty('byteLength'))
     $rawHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rawBytes)).ToLowerInvariant()
-    if ($byteLength -ne $rawBytes.Length -or $row.GetProperty('rawSha256').GetString() -cne $rawHash -or
+    if ($byteLength -ne $rawBytes.Length -or
+        -not [string]::Equals($row.GetProperty('rawSha256').GetString(),$rawHash,[StringComparison]::Ordinal) -or
         $byteLength -gt $remaining) { throw 'CHECKPOINT_RAW_IDENTITY_INVALID' }
     $remaining -= $byteLength
     # Generic JSON equivalence checks the untrusted stored value against raw;
@@ -196,7 +197,9 @@ function Read-DispatchHistoryCheckpoint {
   [CmdletBinding()]
   param([Parameter(Mandatory)][string]$Path,[string]$ReducerVersion='dispatch-count/v1',[string]$ContractVersion='dispatch-history/v1')
   $result = Read-CheckpointFile (Get-CheckpointIdentity $Path)
-  if ($result.state -eq 'valid' -and ($result.checkpoint.reducerVersion -cne $ReducerVersion -or $result.checkpoint.contractVersion -cne $ContractVersion)) {
+  if ($result.state -eq 'valid' -and (
+      -not [string]::Equals($result.checkpoint.reducerVersion,$ReducerVersion,[StringComparison]::Ordinal) -or
+      -not [string]::Equals($result.checkpoint.contractVersion,$ContractVersion,[StringComparison]::Ordinal))) {
     $result.state='version'; $result.checkpoint=$null; $result.reason='CHECKPOINT_VERSION_MISMATCH'
   }
   return $result

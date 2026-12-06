@@ -294,8 +294,10 @@ function Read-DispatchCountHistory {
                   $cached=$rows[$prefixRowIndex]
                   $rawBytes=[Text.UTF8Encoding]::new($false).GetBytes($line)
                   $rawHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rawBytes)).ToLowerInvariant()
-                  if ($cached.line -ne $lineNumber -or $cached.raw -cne $line -or
-                      $cached.byteLength -ne $rawBytes.Length -or $cached.rawSha256 -cne $rawHash) { $prefixValid=$false }
+                  if ($cached.line -ne $lineNumber -or $cached.raw -isnot [string] -or
+                      -not [string]::Equals($cached.raw,$line,[StringComparison]::Ordinal) -or
+                      $cached.byteLength -ne $rawBytes.Length -or $cached.rawSha256 -isnot [string] -or
+                      -not [string]::Equals($cached.rawSha256,$rawHash,[StringComparison]::Ordinal)) { $prefixValid=$false }
                 }
                 $prefixRowIndex++
               } elseif ($prefixRowIndex -lt $rows.Count -and $rows[$prefixRowIndex].line -le $lineNumber) { $prefixValid=$false }
@@ -339,7 +341,9 @@ function Read-DispatchCountHistory {
         $audit.pathStatus=if ($audit.truncated) {'truncated'} elseif ($audit.malformedRows) {'malformed'} else {'ok'}
         $complete=$true;$reason='HISTORY_COMPLETE'
         $prefixByteMismatch=$null -ne $PrefixHistory -and (
-          $reader.PrefixHash -cne $PrefixHistory.snapshotHash -or -not $reader.PrefixTerminated)
+          $PrefixHistory.snapshotHash -isnot [string] -or
+          -not [string]::Equals($reader.PrefixHash,$PrefixHistory.snapshotHash,[StringComparison]::Ordinal) -or
+          -not $reader.PrefixTerminated)
         $prefixMismatch=$null -ne $PrefixHistory -and (-not $prefixValid -or
           $prefixRowIndex -ne @($PrefixHistory.rows).Count -or
           $prefixByteMismatch -or $reader.PrefixLines -ne $prefixLines)

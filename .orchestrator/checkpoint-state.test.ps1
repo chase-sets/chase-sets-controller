@@ -385,6 +385,55 @@ Test-Case 'checkpoint-store-coherent-tampering-is-not-authority' {
   $actual=Read-DispatchCountHistory $path
   Assert ($actual.rows[0].rawSha256 -cne (Read-DispatchHistoryCheckpoint $path).checkpoint.rows[0].rawSha256) 'control failed to distinguish cache from canonical authority'
 }
+Test-Case 'checkpoint-store-ordinal-row-identity' {
+  $path=New-Path;$history=New-History $path
+  $softHyphen=[string][char]0x00ad
+  Assert ((Publish-DispatchHistoryCheckpoint $path $history).published) 'ordinal identity seed failed'
+  $before=[IO.File]::ReadAllBytes($path)
+  $e=Load-Envelope $path
+  $e.rows[0].rawSha256=$e.rows[0].rawSha256.Insert(1,$softHyphen)
+  Save-Envelope $path $e
+  Assert-State $path 'invalid' 'CHECKPOINT_INVALID'
+  $metrics=$null
+  $rebuilt=Read-CheckpointedDispatchHistory $path -ReadMetrics ([ref]$metrics)
+  Assert ($rebuilt.complete -and $metrics.state -ceq 'invalid-rebuild' -and $metrics.quarantines -eq 1 -and
+    [string]::Equals($rebuilt.rows[0].rawSha256,$history.rows[0].rawSha256,[StringComparison]::Ordinal)) 'noncanonical row digest crossed the checkpoint boundary'
+  Assert ([Linq.Enumerable]::SequenceEqual[byte]($before,[IO.File]::ReadAllBytes($path))) 'rebuild changed ledger bytes'
+  Assert-State $path 'valid' 'CHECKPOINT_STRUCTURALLY_VALID'
+}
+Test-Case 'checkpoint-prefix-ordinal-row-identity' {
+  $path=New-Path;$history=New-History $path
+  $softHyphen=[string][char]0x00ad
+  $positive=Read-DispatchCountHistory $path -PrefixHistory $history
+  Assert ($positive.complete -and $positive.rows.Count -eq $history.rows.Count) 'unchanged prefix no longer accepted'
+  foreach($field in @('raw','rawSha256','snapshotHash')){
+    # The direct shared-reader boundary must not trust unverifiable metadata,
+    # even when the caller supplied the otherwise correct ledger digest.
+    $prefix=$history | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+    $target=if($field -ceq 'snapshotHash'){$prefix}else{$prefix.rows[0]}
+    $target.$field=$target.$field.Insert(1,$softHyphen)
+    $metrics=$null
+    $result=Read-DispatchCountHistory $path -PrefixHistory $prefix -ReadMetrics ([ref]$metrics)
+    Assert (-not $result.complete -and $result.rows.Count -eq 0 -and $result.reason -ceq 'HISTORY_UNTERMINATED_OR_MOVED' -and
+      $metrics.prefixStatus -ceq 'digest-mismatch') "prefix accepted non-ordinal $field"
+  }
+}
+Test-Case 'checkpoint-store-ordinal-envelope-identity' {
+  $path=New-Path;$history=New-History $path
+  $softHyphen=[string][char]0x00ad
+  Assert ((Publish-DispatchHistoryCheckpoint $path $history).published) 'ordinal envelope seed failed'
+  $valid=Load-Envelope $path
+  foreach($field in @('sourcePath','sourceKey','snapshotHash','schemaVersion','reducerVersion','contractVersion')){
+    $e=Load-Envelope $path
+    $e[$field]=if($field -ceq 'snapshotHash'){$e[$field]+"`n"}else{$e[$field].Insert(1,$softHyphen)}
+    Save-Envelope $path $e
+    if($field -cin @('sourcePath','sourceKey','snapshotHash')){Assert-State $path 'invalid' 'CHECKPOINT_INVALID'}
+    elseif($field -ceq 'schemaVersion'){Assert-State $path 'version' 'CHECKPOINT_SCHEMA_VERSION'}
+    else{Assert-State $path 'version' 'CHECKPOINT_VERSION_MISMATCH'}
+    Save-Envelope $path $valid
+  }
+  Assert-State $path 'valid' 'CHECKPOINT_STRUCTURALLY_VALID'
+}
 Test-Case 'checkpoint-store-concurrent-publication-and-readers' {
   $path=New-Path
   $histories=@(for($i=1;$i -le 4;$i++){New-History $path $i})
