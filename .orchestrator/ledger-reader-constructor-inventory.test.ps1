@@ -150,7 +150,8 @@ try {
     literalReaderGuarded=@(1,$true,('[IO.StreamReader]::new('+$guard+')'))
     literalFileGuarded=@(1,$true,('[System.IO.File]::ReadAllText('+$guard+')'))
     literalMemoryDecoder=@(1,$true,'[IO.StreamReader]::new([IO.MemoryStream]::new($bytes,$false),[Text.Encoding]::UTF8,$true)')
-    literalFileWriter=@(1,$true,'[IO.File]::Open($Path,[IO.FileMode]::Create)')
+    ambiguousFileOpen=@(1,$false,'[IO.File]::Open($Path,[IO.FileMode]::Create)')
+    literalFileWriter=@(1,$true,('[IO.File]::Open('+$guard+',[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)'))
     literalEncoding=@(0,$true,'[Text.UTF8Encoding]::new($false,$true)')
     literalUnknownReceipt=@(0,$true,'[Unknown.Factory]::new(''receipt.json'')')
   }
@@ -181,7 +182,7 @@ try {
     $valid=$rows.Count -eq $cases[$name][0] -and @($rows|Where-Object owner).Count -eq 0 -and
       @($rows|Where-Object {[bool]$_.handled -ne $cases[$name][1]}).Count -eq 0 -and
       $violations.Count -eq $(if($cases[$name][1]){0}else{$cases[$name][0]})
-    if($name -cin @('fakeReaderGuarded','nonNativeReadAlias','nativeComputedMember','genericNativeMethod','genericNativeFileMethod','dynamicNativeMember','nativeTypeAlias','reboundTypeAlias','nativeFileAlias','nativeAliasAfterCall','nativeAliasConditional','literalReaderGuarded','literalFileGuarded')) {
+    if($name -cin @('fakeReaderGuarded','nonNativeReadAlias','nativeComputedMember','genericNativeMethod','genericNativeFileMethod','dynamicNativeMember','nativeTypeAlias','reboundTypeAlias','nativeFileAlias','nativeAliasAfterCall','nativeAliasConditional','literalReaderGuarded','literalFileGuarded','literalFileWriter')) {
       # Binding the guard does not prove what an opaque consumer does with it.
       $forwarded=@($rows|Where-Object family -CEQ 'get-nondispatchledgerpath')
       $native=@($rows|Where-Object family -CNE 'get-nondispatchledgerpath')
@@ -294,11 +295,13 @@ try {
     $violations=@($c.violations|Where-Object path -CEQ 'reader.ps1')
     Check ($owners.Count -eq 1 -and $owners[0].handled) "mixed-mask owner retained $consumer"
     $expected=if($consumer -eq 'guardedReader'){3}else{2}
-    Check ($rows.Count -eq $expected -and $violations.Count -eq 1 -and -not $violations[0].handled -and $violations[0].authority -eq 'indeterminate') "uncertainty cannot become positive authority $consumer"
+    Check ($rows.Count -eq $expected) "complete mixed-mask inventory $consumer"
     if($consumer -eq 'guardedReader') {
       $native=@($rows|Where-Object family -EQ 'IO.File.ReadAllText')
+      $forwarded=@($rows|Where-Object family -CEQ 'get-nondispatchledgerpath')
       Check ($native.Count -eq 1 -and $native[0].handled -and $native[0].authority -eq 'non-ledger') 'actual value guard retains independent authority'
-    }
+      Check ($forwarded.Count -eq 1 -and $forwarded[0].handled -and $forwarded[0].authority -ceq 'non-ledger' -and $violations.Count -eq 0) 'only the bound guard handles a mixed-provenance input'
+    } else { Check ($violations.Count -eq 1 -and -not $violations[0].handled -and $violations[0].authority -ceq 'indeterminate') "uncertainty cannot become positive authority $consumer" }
     "MIXED-MASK case=$consumer rows=$($rows.Count) violations=$($violations.Count)"
   }
   # A test suffix changes enforcement, never discovery.
