@@ -380,6 +380,14 @@ fs.appendFileSync(process.env.FIFO_BODY,'body\n');
     Assert-Fifo ($control.Code -eq 0 -and $control.Body) "AC2 $shape no-waiter control" $control.Output
     Write-Output "PASS AC2 $shape no-waiter control"
     $barrier=Start-Attempt $o $shape -Hold;Wait-For {Test-Path $barrier.Marker} "$shape barrier owner"
+    if ($shape -ceq 'Gate') {
+      # The child can write its marker before the wrapper publishes the started owner.
+      $wrapperPid = [int][IO.File]::ReadAllText($barrier.Output + '.started')
+      Wait-For {
+        try { $published = Read-Json $owner } catch [IO.IOException] { return $false }
+        $published.pid -eq $wrapperPid -and $published.state -ceq 'started' -and $published.childPid -gt 0
+      } 'Gate barrier started owner publication'
+    }
     $ownerHash=Hash-File $owner;$ownerEntries=(@(Get-ChildItem $lock -Force|ForEach-Object Name)-join ',')
     Assert-LockBlocked (Invoke-Attempt $a $shape) "AC1 $shape A waits for owner"
     Assert-Refused (Invoke-Attempt $b $shape) "AC1 $shape B FIFO refusal" 'queued;.*ticket=\d+.*position=2'
