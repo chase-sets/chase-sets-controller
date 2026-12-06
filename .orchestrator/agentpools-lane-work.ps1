@@ -187,10 +187,13 @@ function Complete-AgentPoolsLaneWork($Work) {
     Write-Warning "AgentPools root session unavailable (launch $($Work.body.id)); usage remains unattributed." -WarningAction Continue
   }
   # Full identity makes terminal retry safe when the preceding HTTP result
-  # was lost. If start never arrived, a terminal-only upsert has no duration.
+  # was lost. A terminal-only upsert has no duration, so keep routing metadata
+  # on start/root writes and preserve the terminal request budget.
   $end = [ordered]@{id=$Work.body.id;ended=$true}
   if (-not $Work.accepted -or ($root -and -not $Work.rootAccepted)) {
-    foreach ($entry in $Work.body.GetEnumerator()) { $end[$entry.Key] = $entry.Value }
+    foreach ($entry in $Work.body.GetEnumerator()) {
+      if ($entry.Key -cnotin @('row','label')) { $end[$entry.Key] = $entry.Value }
+    }
   }
   Send-AgentPoolsLaneEnd $Work.receipt $end 2
 }

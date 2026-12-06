@@ -12,6 +12,7 @@ $script:replies = [Collections.Generic.Queue[object]]::new()
 $script:assertions = 0
 $script:lifecycleProcess = $null
 $script:endFailures = 0
+$script:legacyTerminal = $false
 
 function Assert-LaneWork([bool]$Condition, [string]$Message) {
   $script:assertions++
@@ -35,6 +36,9 @@ function Invoke-WebRequest {
     }
   }
   $script:requests.Add($request)
+  if ($script:legacyTerminal -and $request.ended -and $request.Contains('label')) {
+    return @{StatusCode=400;Content='{"error":"unknown field label"}'}
+  }
   if ($request.ended -and $script:endFailures -gt 0) { $script:endFailures--; throw 'mock terminal transport failed' }
   if ($script:fail.Count -gt 0 -and $script:fail.Dequeue()) { throw 'mock transport stopped receiving' }
   if ($script:replies.Count -gt 0) { return $script:replies.Dequeue() }
@@ -118,6 +122,25 @@ try {
   Assert-LaneWork (-not $script:requests[0].Contains('row') -and -not $script:requests[0].Contains('label')) 'no selected routing row and an overlength label leave baseline declaration intact'
   $script:requests.Clear()
 
+  $script:replies.Enqueue(@{StatusCode=503})
+  $legacyEnd = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row 11 -Label 'product-review' 3>$null
+  $script:replies.Enqueue(@{StatusCode=503})
+  $script:legacyTerminal = $true
+  try { Complete-AgentPoolsLaneWork $legacyEnd 3>$null }
+  finally { $script:legacyTerminal = $false }
+  $ends = @($script:requests | Where-Object ended)
+  Assert-LaneWork (-not $legacyEnd.accepted -and $ends.Count -eq 2 -and
+    @($ends | Where-Object { $_.Contains('row') -or $_.Contains('label') -or $_.id -cne $id -or $_.rootSid -cne $sid }).Count -eq 0) "unconfirmed legacy start retains baseline terminal identity in exactly two requests (got $($ends.Count))"
+  $script:requests.Clear()
+
+  foreach ($boundary in @(1,15)) {
+    $longestLabel = 'a'*100
+    $null=Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row $boundary -Label $longestLabel
+    Assert-LaneWork ($script:requests[0].row -is [string] -and $script:requests[0].row -ceq [string]$boundary -and
+      $script:requests[0].label -ceq $longestLabel) 'first and last rows and a 100-character label reach the wire'
+    $script:requests.Clear()
+  }
+
   # The same running child can recover a rejected start even if its root was
   # already visible, or attach a root after more than a minute has elapsed.
   foreach ($lateRoot in @($false,$true)) {
@@ -148,8 +171,8 @@ try {
   Complete-AgentPoolsLaneWork $unavailable 3>$null
   Assert-LaneWork (-not $unavailable.accepted -and $script:requests.Count -eq 3 -and
     $script:requests[2].ended -and $script:requests[2].project -ceq 'chase-sets' -and
-    $script:requests[2].rootSid -ceq $sid -and $script:requests[2].id -ceq $id -and $script:requests[2].row -ceq '11' -and
-    $script:requests[2].label -ceq 'product-review') 'no transport failure escapes, terminal remains self-contained'
+    $script:requests[2].rootSid -ceq $sid -and $script:requests[2].id -ceq $id -and -not $script:requests[2].Contains('row') -and
+    -not $script:requests[2].Contains('label')) 'no transport failure escapes, terminal retains baseline identity only'
 
   $parseErrors = $null
   $launcher = Join-Path $PSScriptRoot 'dispatch-lane.ps1'
@@ -208,7 +231,7 @@ try {
     if ($Script -cne $startOnly) { Assert-LaneWork ($process.receipt) 'canonical terminal seam runs after foreground wait with the exact child exit code' }
   }
 
-  foreach ($case in @(@{}, @{failStart=$true}, @{lateRoot=$true})) {
+  foreach ($case in @(@{}, @{failStart=$true}, @{lateRoot=$true}, @{product=$true;lateRoot=$true})) {
     $case.state='started'
     Invoke-LifecycleFixture $case
     $count = if ($case.failStart -or $case.lateRoot) { 3 } else { 2 }
@@ -216,6 +239,8 @@ try {
       -not $script:requests[$count-2].ended -and $script:requests[$count-1].ended -and
       @($script:requests | Where-Object { $_.id -cne $id }).Count -eq 0) "canonical verified launch sends same-ID start, reconciles while running when needed, then ends (expected $count calls, got $($script:requests.Count))"
     Assert-LaneWork (@($script:requests | Where-Object { -not $_.ended -and ($_.row -isnot [string] -or $_.row -cne '11' -or $_.label -cne 'test-lane') }).Count -eq 0) 'launcher start and reconciliation send the selected row and exact label'
+    $expectedProject = if ($case.product) { 'chase-sets' } else { 'chase-sets-controller' }
+    Assert-LaneWork ($script:requests[$count-2].project -ceq $expectedProject) 'launcher project survives metadata reconciliation'
   }
   foreach ($variant in @(
     @{state='launching';fake=$false;verifier=$false},
