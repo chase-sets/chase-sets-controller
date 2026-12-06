@@ -50,7 +50,21 @@ try {
     Check ($c.scanned -eq 1 -and $c.total -eq 1) "complete fixture inventory $name"
   }
   Check (-not $errors.Count) "string metadata controls: $($errors -join ',')"
-  "PASS ledger string metadata checks=$checks cases=$($cases.Count)"
+  # A literal .NET receiver does not make an instance method native:
+  # PowerShell's type data can replace ToString outside the observed source.
+  $instanceCalls=@('[guid]::Empty.ToString()','[System.Guid]::NewGuid().ToString(''N'')')
+  $probe=Join-Path $root 'type-data-probe.ps1'
+  $header=@'
+$ErrorActionPreference='Stop'
+Update-TypeData -TypeName System.Guid -MemberType ScriptMethod -MemberName ToString -Value {'synthetic-type-data'} -Force
+'@
+  [IO.File]::WriteAllText($probe, (@($header)+$instanceCalls -join [Environment]::NewLine))
+  $probeOutput=@(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $probe)
+  Check ($LASTEXITCODE -eq 0 -and $probeOutput.Count -eq 2 -and @($probeOutput | Where-Object {$_ -cne 'synthetic-type-data'}).Count -eq 0) 'fresh native process proves both literal receivers are shadowable'
+  $instanceSource=$instanceCalls -join [Environment]::NewLine
+  $instanceCensus=Get-LedgerReaderCensus -Root $root -SourceOverride @{'reader.ps1'=$instanceSource}
+  Check (@($instanceCensus.violations | Where-Object family -CEQ 'unknown-instance-type').Count -eq 2) 'both shadowable instance calls stay unresolved without local type-data syntax'
+  "PASS ledger string metadata checks=$checks stringCases=$($cases.Count) shadowableInstances=$($instanceCalls.Count)"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or
