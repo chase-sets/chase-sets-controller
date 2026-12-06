@@ -69,20 +69,21 @@ function Add-DispatchLedgerLockedReceipt([string]$Path,[byte[]]$Bytes,[switch]$R
 }
 
 function Initialize-DispatchHistoryStream {
-  if ('DispatchHistoryStreaming.ReaderV1' -as [type]) { return }
-  $gate=[string]::Intern('DispatchHistoryStreaming.ReaderV1 initialization')
+  if ('DispatchHistoryStreaming.ReaderV2' -as [type]) { return }
+  $gate=[string]::Intern('DispatchHistoryStreaming.ReaderV2 initialization')
   [Threading.Monitor]::Enter($gate)
   try {
-  if ('DispatchHistoryStreaming.ReaderV1' -as [type]) { return }
+  if ('DispatchHistoryStreaming.ReaderV2' -as [type]) { return }
   Add-Type -TypeDefinition @'
 using System;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 namespace DispatchHistoryStreaming {
   // The owner supplies its already-open shared stream. This class owns no path I/O.
-  public sealed class ReaderV1 : IDisposable {
+  public sealed class ReaderV2 : IDisposable {
     readonly Stream stream;
     readonly long length, prefixLength;
     readonly byte[] buffer = new byte[65536];
@@ -102,9 +103,28 @@ namespace DispatchHistoryStreaming {
     public bool DecodeFailed { get; private set; }
     public string SnapshotHash { get; private set; }
     public string PrefixHash { get; private set; }
-    public ReaderV1(Stream stream, long length, long prefixLength) {
+    public ReaderV2(Stream stream, long length, long prefixLength) {
       this.stream = stream; this.length = length; this.prefixLength = prefixLength;
       PrefixTerminated = prefixLength == 0;
+    }
+    public static void ValidateJsonPropertyNames(string line) {
+      using (var document = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 1024 })) {
+        var pending = new Stack<JsonElement>();
+        pending.Push(document.RootElement);
+        while (pending.Count != 0) {
+          var element = pending.Pop();
+          if (element.ValueKind == JsonValueKind.Object) {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in element.EnumerateObject()) {
+              if (!names.Add(property.Name))
+                throw new FormatException("Duplicate decoded JSON property name");
+              pending.Push(property.Value);
+            }
+          } else if (element.ValueKind == JsonValueKind.Array) {
+            foreach (var item in element.EnumerateArray()) pending.Push(item);
+          }
+        }
+      }
     }
     public string ReadLine() {
       while (lines.Count == 0 && !finished) {
@@ -280,7 +300,7 @@ function Read-DispatchCountHistory {
             $metrics.prefixRows=$PrefixHistory.audit.parsedRows
           } else { $prefixLength=0L;$prefixLines=0 }
         }
-        $reader=[DispatchHistoryStreaming.ReaderV1]::new($stream,$length,$prefixLength)
+        $reader=[DispatchHistoryStreaming.ReaderV2]::new($stream,$length,$prefixLength)
         $metrics.readPasses=1
         $lineNumber=0;$prefixRowIndex=0
         while ($null -ne ($line=$reader.ReadLine())) {
@@ -310,23 +330,7 @@ function Read-DispatchCountHistory {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $audit.rows++
         try {
-          $options=[System.Text.Json.JsonDocumentOptions]::new();$options.MaxDepth=1024
-          $document=[System.Text.Json.JsonDocument]::Parse($line,$options)
-          try {
-            $pending=[Collections.Generic.Stack[System.Text.Json.JsonElement]]::new();$pending.Push($document.RootElement)
-            while ($pending.Count) {
-              $element=$pending.Pop()
-              if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-                foreach ($property in $element.EnumerateObject()) {
-                  if (-not $names.Add($property.Name)) { throw 'Duplicate decoded JSON property name' }
-                  $pending.Push($property.Value)
-                }
-              } elseif ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
-                foreach ($item in $element.EnumerateArray()) { $pending.Push($item) }
-              }
-            }
-          } finally { $document.Dispose() }
+          [DispatchHistoryStreaming.ReaderV2]::ValidateJsonPropertyNames($line)
           $row=$line | ConvertFrom-Json -DateKind String -ErrorAction Stop
           $rawBytes=[Text.UTF8Encoding]::new($false).GetBytes($line)
           $rows.Add([pscustomobject][ordered]@{line=$lineNumber;raw=$line;byteLength=$rawBytes.Length

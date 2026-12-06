@@ -346,14 +346,24 @@ exit 0
     $receipts=Join-Path $EvidenceRoot 'reader-contention.receipts.txt'
     $writerAttempt=Join-Path $root 'reader-contention-attempt.txt'
     Write-TestFile $receipts ''
+    $source=[IO.File]::ReadAllText($readerModule)
+    # An archived subject can predate the validator change. Select exactly
+    # one closed constructor seam and check that the live handle matches it.
+    $versionMatches=@(foreach ($version in @('ReaderV2','ReaderV1')) {
+      if ($version -ceq 'ReaderV1' -and -not $Revision) { continue }
+      $typeName="DispatchHistoryStreaming.$version"
+      $constructor='$reader=['+$typeName+']::new($stream,$length,$prefixLength)'
+      $count=$source.Split([string[]]@($constructor),[StringSplitOptions]::None).Count-1
+      if ($count) { [pscustomobject]@{version=$version;typeName=$typeName;constructor=$constructor;count=$count} }
+    })
+    Assert-Retry ($versionMatches.Count -eq 1 -and $versionMatches[0].count -eq 1) 'held-open captured streaming owner seam is not unique'
+    $readerVersion=$versionMatches[0]
+    $needle=$readerVersion.constructor
     $startup=[Diagnostics.Stopwatch]::StartNew()
     try {
       foreach ($index in 1..2) {
         $directory=Join-Path $root "reader-$index";[void][IO.Directory]::CreateDirectory($directory)
         $marker=Join-Path $directory 'opened';$copy=Join-Path $directory 'dispatch-ledger-reader.psm1'
-        $source=[IO.File]::ReadAllText($readerModule)
-        $needle='$reader=[DispatchHistoryStreaming.ReaderV1]::new($stream,$length,$prefixLength)'
-        Assert-Retry (($source.Split([string[]]@($needle),[StringSplitOptions]::None).Count-1) -eq 1) 'held-open captured streaming owner seam is not unique'
         $pause=@'
 [IO.File]::WriteAllText('__MARKER__', (@{length=$length;prefixLength=$prefixLength;readerType=$reader.GetType().FullName;handleOpen=(-not $stream.SafeFileHandle.IsClosed)} | ConvertTo-Json))
 $deadline=[datetime]::UtcNow.AddSeconds(__BARRIER_SECONDS__)
@@ -386,7 +396,8 @@ while (-not [IO.File]::Exists('__RELEASE__')) {
       foreach ($reader in $readers) {
         $capture=[IO.File]::ReadAllText($reader.marker) | ConvertFrom-Json
         $captures+=$capture
-        Assert-Retry ($capture.length -eq $initialLength -and $capture.prefixLength -eq $reader.expectedPrefixLength -and $capture.handleOpen -and $capture.readerType -ceq 'DispatchHistoryStreaming.ReaderV1') 'reader barrier did not capture the expected open streaming owner and prefix'
+        Assert-Retry ($capture.length -eq $initialLength -and $capture.prefixLength -eq $reader.expectedPrefixLength -and $capture.handleOpen -and
+          [string]::Equals($capture.readerType,$readerVersion.typeName,[StringComparison]::Ordinal)) 'reader barrier did not capture the expected open streaming owner and prefix'
       }
       Assert-Retry ((Get-TestRetryCount $ledger) -eq 0) 'contention counter not initially zero'
       $writer=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru `
@@ -426,7 +437,7 @@ while (-not [IO.File]::Exists('__RELEASE__')) {
         $final=$null
         $completeCursors++
       }
-      Write-Output "PASS reader-contention heldFullReaders=$heldAtPersistence streamingOwner=ReaderV1 checkpointReaders=1 appends=2 persisted=2 completeCursors=$completeCursors exit=$($writer.ExitCode) appendSharingRetries=$(Get-TestRetryCount $ledger) seedRows=$seedRows seedBytes=$initialLength startupMs=$($startup.ElapsedMilliseconds) timingGate=none"
+      Write-Output "PASS reader-contention heldFullReaders=$heldAtPersistence streamingOwner=$($readerVersion.version) checkpointReaders=1 appends=2 persisted=2 completeCursors=$completeCursors exit=$($writer.ExitCode) appendSharingRetries=$(Get-TestRetryCount $ledger) seedRows=$seedRows seedBytes=$initialLength startupMs=$($startup.ElapsedMilliseconds) timingGate=none"
     } finally {
       Write-TestFile $release 'release on failure'
       if ($writer) {
