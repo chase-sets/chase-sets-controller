@@ -4,10 +4,15 @@ param(
 
   [string]$ExpectedControllerHead = "",
 
-  [string]$SuiteResultOut = ""
+  [string]$SuiteResultOut = "",
+
+  [string]$Part = ""
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "suite-parts.ps1")
+Assert-SuiteSelection $Part @('candidate','exact-head','executed-red','focused-mutants') $PSBoundParameters @('SuiteResultOut')
+$expectedLandingPreflightBlob = "cfe422eba7fbb3b92b4c2430777049482fd0b332"
 $controller = [IO.Path]::GetFullPath($ControllerRoot)
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("issue-6254-guard-evidence-" + [guid]::NewGuid().ToString("N"))
 $cloneRoot = Join-Path $testRoot "controller"
@@ -88,8 +93,8 @@ $mutations = @(
   [ordered]@{
     guardId = "LP-D15-RUN-LIST-EXIT"
     mutantId = "D15"
-    find = 'if ($listResult.exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($listResult.stdout)) {'
-    replace = 'if ([string]::IsNullOrWhiteSpace($listResult.stdout)) {'
+    find = 'if ($listResult.exitCode -ne 0) {'
+    replace = 'if ($listResult.exitCode -ne 0 -and [string]::IsNullOrWhiteSpace($listResult.stdout)) {'
   },
   [ordered]@{
     guardId = "LP-F1-EXECUTED-UNRECOGNIZED"
@@ -166,7 +171,7 @@ function New-ProductionClaim($Mutation) {
     controllerRoot = "."
     fixtureSet = "installed-final-16-control-sensitivity"
     parallelism = 1
-    productionBlob = "3cf2824ca386245b5309f6981b75b245ec979175"
+    productionBlob = $expectedLandingPreflightBlob
   }
   $signature = if ($Mutation.mutantId -ceq "D15") {
     "ASSERTION FAILED: a nonzero gh run list exit with valid runs JSON is terminal unreadable with no jobs query"
@@ -233,21 +238,31 @@ try {
   # 3f89a50 added exact-head check-suite identity and changed the production
   # blob; the same 16-mutation manifest remains the guard against regressions.
   Assert-6254Evidence ($LASTEXITCODE -eq 0 -and
-    $candidateBlob -ceq "ad64f4780ac2c4bb1c19218a4d37290ec56da33f") `
+    $candidateBlob -ceq $expectedLandingPreflightBlob) `
     "production landing-preflight blob changed (observed=$candidateBlob)"
 
   $applied = 0
   $killed = 0
-  [IO.File]::WriteAllText($production, $candidateSource, [Text.UTF8Encoding]::new($false))
-  $candidateSensitivity = Invoke-LandingTest $cloneRoot "SensitivityRequired"
-  Assert-6254Evidence ($candidateSensitivity.exitCode -eq 0) `
-    "candidate sensitivity suite failed: $($candidateSensitivity.output)"
-  $candidateAll = Invoke-LandingTest $cloneRoot "All"
-  Assert-6254Evidence ($candidateAll.exitCode -eq 0) `
-    "candidate complete landing suite failed: $($candidateAll.output)"
-  $d15Candidate = $candidateSensitivity.output
+  $d15Candidate = $null
+  if (Test-SuitePart $Part 'candidate') {
+    [IO.File]::WriteAllText($production, $candidateSource, [Text.UTF8Encoding]::new($false))
+    $candidateSensitivity = Invoke-LandingTest $cloneRoot "SensitivityRequired"
+    Assert-6254Evidence ($candidateSensitivity.exitCode -eq 0) `
+      "candidate sensitivity suite failed: $($candidateSensitivity.output)"
+    $candidateAll = Invoke-LandingTest $cloneRoot "All"
+    Assert-6254Evidence ($candidateAll.exitCode -eq 0) `
+      "candidate complete landing suite failed: $($candidateAll.output)"
+    $d15Candidate = $candidateSensitivity.output
+  }
   $d15Mutant = $null
   foreach ($mutation in $mutations) {
+    $owner = switch -CaseSensitive ($mutation.mutantId) {
+      'B3' { 'exact-head' }
+      'executed-red-demoted' { 'executed-red' }
+      default { 'focused-mutants' }
+    }
+    if (-not (Test-SuitePart $Part $owner)) { continue }
+
     [IO.File]::WriteAllText($production, $candidateSource, [Text.UTF8Encoding]::new($false))
     $regression = if ($mutation.mutantId -ceq "breaker-repair-frontier-default-refuse") {
       "BreakerRepairFrontierOnly"
@@ -273,13 +288,32 @@ try {
         )) "D15 mutant failed through a different clause: $($mutant.output)"
     }
     $killed += 1
-    Write-Host "CLAIM $($mutation.guardId) candidate=PASS mutant=$($mutation.mutantId):FAIL signature=$((New-ProductionClaim $mutation).failureSignature)"
+    if (-not $Part) {
+      Write-Host "CLAIM $($mutation.guardId) candidate=PASS mutant=$($mutation.mutantId):FAIL signature=$((New-ProductionClaim $mutation).failureSignature)"
+    } else {
+      Write-Host "MUTANT $($mutation.mutantId) killed by $regression"
+    }
   }
 
-  Assert-6254Evidence ($applied -eq 16 -and $killed -eq 16) "production summary is not 16/16"
-  Assert-6254Evidence ($d15Candidate -match "PASS required landing-preflight sensitivity controls") `
-    "D15 candidate did not execute the valid-runs-JSON/nonzero-exit control"
-  Assert-6254Evidence (-not [string]::IsNullOrWhiteSpace($d15Mutant)) "D15 mutant observation missing"
+  $expected = switch -CaseSensitive ($Part) {
+    'candidate' { 0 }
+    'exact-head' { 1 }
+    'executed-red' { 1 }
+    'focused-mutants' { 14 }
+    default { 16 }
+  }
+  Assert-6254Evidence ($applied -eq $expected -and $killed -eq $expected) "production summary is not $expected/$expected"
+  if (Test-SuitePart $Part 'candidate') {
+    Assert-6254Evidence ($d15Candidate -match "PASS required landing-preflight sensitivity controls") `
+      "D15 candidate did not execute the valid-runs-JSON/nonzero-exit control"
+  }
+  if (Test-SuitePart $Part 'focused-mutants') {
+    Assert-6254Evidence (-not [string]::IsNullOrWhiteSpace($d15Mutant)) "D15 mutant observation missing"
+  }
+  if ($Part) {
+    Write-Output "PASS #6254 hosted part=$Part applied=$applied killed=$killed"
+    return
+  }
 
   if ($resolvedOut) {
     $claims = foreach ($mutation in $mutations) { New-ProductionClaim $mutation }

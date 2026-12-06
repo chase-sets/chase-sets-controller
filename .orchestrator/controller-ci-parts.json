@@ -728,6 +728,19 @@
       "ownership": {
         "parts": ["portable", "local-smoke"]
       }
+    },
+    {
+      "identity": "test:issue-6254-fail-closed-guard-evidence.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "candidate", "weight": 1 },
+        { "name": "exact-head", "weight": 1 },
+        { "name": "executed-red", "weight": 1 },
+        { "name": "focused-mutants", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["candidate", "exact-head", "executed-red", "focused-mutants"]
+      }
     }
   ],
   "baselineHead": "e671d823b96d45a3b71d7b81cf05a24d173df73a",
@@ -957,6 +970,24 @@
           ]
         },
         {
+          "offset": 662,
+          "remove": 1,
+          "original": [
+            "      [hashtable]$Owners=@{},[hashtable]$ExpectedActions=@{},[scriptblock]$MutateOwnership,[scriptblock]$BeforeApply,[string]$Subject=$script,[switch]$Repeat,[switch]$RequirePlan,[string]$LegacyState=''){"
+          ],
+          "replacement": [
+            "      [hashtable]$Owners=@{},[hashtable]$ExpectedActions=@{},[scriptblock]$MutateOwnership,[scriptblock]$BeforeApply,[string]$Subject=$script,[switch]$Repeat,[switch]$RequirePlan,[string]$LegacyState='',[string]$ExpectedReason=''){"
+          ]
+        },
+        {
+          "offset": 723,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      if($ExpectedReason){Assert-True (@($planned.targets|Where-Object reason -CEQ $ExpectedReason).Count-eq1) \"$Name did not use the expected native collision reason\"}"
+          ]
+        },
+        {
           "offset": 767,
           "remove": 1,
           "original": [
@@ -964,6 +995,58 @@
           ],
           "replacement": [
             "  if(-not$OwnershipOnly){ if(Test-SuitePart $Part 'graph'){"
+          ]
+        },
+        {
+          "offset": 771,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "  $listShape=New-GraphQueue -TargetFileCount 1",
+            "  ($listShape | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].changedFiles=[long]-1",
+            "  Invoke-GraphControl 'open-list-shape-diagnostic' $listShape $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=list fields=changedFiles'",
+            "",
+            "  $listNumber=New-GraphQueue -TargetFileCount 1",
+            "  ($listNumber | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].number='not-a-pr-number'",
+            "  Invoke-GraphControl 'open-list-invalid-pr-number-diagnostic' $listNumber $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=unknown phase=list fields=number'",
+            "",
+            "  $recomputed=New-GraphQueue -TargetFileCount 1",
+            "  $listed=($recomputed | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0]",
+            "  $listed.mergeable='UNKNOWN';$listed.mergeStateStatus='UNKNOWN'",
+            "  foreach($step in @($recomputed|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
+            "    $step.payload.data.repository.pullRequest.mergeable='CONFLICTING'",
+            "    $step.payload.data.repository.pullRequest.mergeStateStatus='DIRTY'",
+            "  }",
+            "  ($recomputed | Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'",
+            "  Invoke-GraphControl 'open-roster-merge-state-recomputed' $recomputed $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason CONFLICTING",
+            "",
+            "  $moving=New-GraphQueue -TargetFileCount 1",
+            "  $after=($moving | Where-Object name -CEQ 'target-910001-after')",
+            "  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'CLEAN' 1",
+            "  Invoke-GraphControl 'direct-mergeable-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'",
+            "",
+            "  $moving=New-GraphQueue -TargetFileCount 1",
+            "  $after=($moving | Where-Object name -CEQ 'target-910001-after')",
+            "  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1",
+            "  Invoke-GraphControl 'direct-merge-state-status-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'",
+            "",
+            "  $nonString=New-GraphQueue -TargetFileCount 1",
+            "  foreach($step in @($nonString|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
+            "    $step.payload.data.repository.pullRequest.mergeable=@('MERGEABLE')",
+            "  }",
+            "  Invoke-GraphControl 'direct-mergeable-array' $nonString $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'",
+            "",
+            "  $unknown=New-GraphQueue -TargetFileCount 1",
+            "  foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
+            "    $step.payload.data.repository.pullRequest.mergeable='UNKNOWN'",
+            "    $step.payload.data.repository.pullRequest.mergeStateStatus='UNKNOWN'",
+            "  }",
+            "  Invoke-GraphControl 'direct-merge-state-still-unknown' $unknown $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'",
+            "",
+            "  $headMismatch=New-GraphQueue -TargetFileCount 1",
+            "  ($headMismatch | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].headRefOid=('9'*40)",
+            "  Invoke-GraphControl 'open-list-detail-head-mismatch' $headMismatch $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=headRefOid'",
+            ""
           ]
         },
         {

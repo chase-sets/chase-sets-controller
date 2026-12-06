@@ -133,16 +133,28 @@ function Get-ProductionCensus{
   $openNumbers=[Collections.Generic.HashSet[long]]::new()
   foreach($pr in @($open.nodes)){
     Assert-CensusKeys $pr @('number','headRefOid','headRefName','mergeable','mergeStateStatus','changedFiles') @('milestone')
-    if($null-eq$pr-or$pr.number-isnot[long]-or[int64]$pr.number-lt1-or[int64]$pr.number-gt[int]::MaxValue-or
-      -not$openNumbers.Add([int64]$pr.number)-or$pr.headRefOid-cnotmatch'^[a-f0-9]{40}$'-or
-      $pr.headRefName-cnotmatch'^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$'-or$pr.changedFiles-isnot[long]-or[int64]$pr.changedFiles-lt0){throw 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY'}
+    if($null-eq$pr-or$pr.number-isnot[long]-or[int64]$pr.number-lt1-or[int64]$pr.number-gt[int]::MaxValue){
+      throw 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=unknown phase=list fields=number'
+    }
+    $listFields=@(
+      if(-not$openNumbers.Add([int64]$pr.number)){'number'}
+      if($pr.headRefOid-cnotmatch'^[a-f0-9]{40}$'){'headRefOid'}
+      if($pr.headRefName-cnotmatch'^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$'){'headRefName'}
+      if($pr.changedFiles-isnot[long]-or[int64]$pr.changedFiles-lt0){'changedFiles'}
+    )
+    if($listFields.Count){throw "CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=$($pr.number) phase=list fields=$($listFields -join ',')"}
     $before=(Invoke-Graph $targetCoreQuery @{owner=$owner;name=$name;pr=[int]$pr.number}).data.repository.pullRequest
     Assert-CensusKeys $before @('number','state','headRefOid','headRefName','mergeable','mergeStateStatus','changedFiles') @('milestone')
     if($null-eq$pr.PSObject.Properties['milestone']-or$null-eq$before.PSObject.Properties['milestone']-or(Get-RebaseRecordIdentity $pr.milestone)-cne(Get-RebaseRecordIdentity $before.milestone)){$script:ownershipInvalid[[int]$pr.number]=$true}
-    if($null-eq$before-or$before.number-isnot[long]-or[string]$before.state-cne'OPEN'-or[int64]$before.number-ne[int64]$pr.number-or
-      [string]$before.headRefOid-cne[string]$pr.headRefOid-or[string]$before.headRefName-cne[string]$pr.headRefName-or
-      [string]$before.mergeable-cne[string]$pr.mergeable-or[string]$before.mergeStateStatus-cne[string]$pr.mergeStateStatus-or
-      $before.changedFiles-isnot[long]-or$pr.changedFiles-isnot[long]-or[int64]$before.changedFiles-ne[int64]$pr.changedFiles){throw 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY'}
+    $beforeFields=@(
+      if($null-eq$before-or$before.number-isnot[long]-or[int64]$before.number-ne[int64]$pr.number){'number'}
+      if([string]$before.state-cne'OPEN'){'state'}
+      foreach($field in 'headRefOid','headRefName'){
+        if([string]$before.$field-cne[string]$pr.$field){$field}
+      }
+      if($before.changedFiles-isnot[long]-or[int64]$before.changedFiles-ne[int64]$pr.changedFiles){'changedFiles'}
+    )
+    if($beforeFields.Count){throw "CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=$($pr.number) phase=before fields=$($beforeFields -join ',')"}
     $pr|Add-Member -NotePropertyName files -NotePropertyValue (Get-PrFiles ([int]$pr.number) ([string]$pr.headRefOid) ([int64]$before.changedFiles)) -Force
     $after=(Invoke-Graph $targetCoreQuery @{owner=$owner;name=$name;pr=[int]$pr.number}).data.repository.pullRequest
     Assert-CensusKeys $after @('number','state','headRefOid','headRefName','mergeable','mergeStateStatus','changedFiles') @('milestone')
@@ -151,6 +163,12 @@ function Get-ProductionCensus{
       [string]$after.headRefOid-cne[string]$before.headRefOid-or[string]$after.headRefName-cne[string]$before.headRefName-or
       [string]$after.mergeable-cne[string]$before.mergeable-or[string]$after.mergeStateStatus-cne[string]$before.mergeStateStatus-or
       $after.changedFiles-isnot[long]-or[int64]$after.changedFiles-ne[int64]$before.changedFiles){throw 'CENSUS_UNKNOWN_OPEN_PR_MOVED'}
+    if($before.mergeable-isnot[string]-or$before.mergeStateStatus-isnot[string]-or
+      $after.mergeable-isnot[string]-or$after.mergeStateStatus-isnot[string]){throw 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'}
+    # Merge state is computed, not identity. Use the agreeing per-PR reads
+    # that bracketed its file inventory, not a value from the older roster.
+    $pr.mergeable=$after.mergeable
+    $pr.mergeStateStatus=$after.mergeStateStatus
   }
   [pscustomobject]@{schemaVersion='landed-integration-census/v1';complete=$true;newBase=$base;landed=[pscustomobject]@{pr=$LandedPr;head=$LandedHead;files=$landedFiles};openPullRequests=$open}
 }
