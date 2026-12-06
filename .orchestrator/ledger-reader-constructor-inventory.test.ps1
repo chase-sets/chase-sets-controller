@@ -9,6 +9,9 @@ $root=Join-Path ([IO.Path]::GetTempPath()) ('ledger-constructor-inventory-'+[gui
 try {
   [void][IO.Directory]::CreateDirectory((Join-Path $root '.orchestrator'))
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination (Join-Path $root '.orchestrator')
+  $ownerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root '.orchestrator/dispatch-ledger-reader.psm1'),[ref]$null,[ref]$null)
+  $readFactory=@($ownerAst.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-DispatchLedgerReadStream'},$true))
+  Check ($readFactory.Count -eq 1) 'fixture has the actual dispatch snapshot read factory'
   $path=Join-Path $root 'reader.ps1'
   [IO.File]::WriteAllText($path,'# tracked constructor inventory')
   & git -C $root init -q
@@ -170,7 +173,8 @@ try {
     Check ($errors.Count -eq 0) "source parses $name"
     $c=Get-LedgerReaderCensus -Root $root
     Check ($c.scanned -eq 2 -and $c.total -eq 2) "complete tracked inventory $name"
-    $canonicalOwner=@($c.rows|Where-Object {$_.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.owner})
+    $canonicalOwner=@($c.rows|Where-Object {$_.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and $_.family -ceq 'IO.File.Open' -and
+      $_.line -ge $readFactory[0].Extent.StartLineNumber -and $_.line -le $readFactory[0].Extent.EndLineNumber -and $_.owner})
     Check ($canonicalOwner.Count -eq 1 -and $canonicalOwner[0].handled -and $canonicalOwner[0].authority -eq 'dispatch') "authenticated native owner retained $name"
     $rows=@($c.rows|Where-Object path -CEQ 'reader.ps1')
     $violations=@($c.violations|Where-Object path -CEQ 'reader.ps1')
@@ -178,21 +182,20 @@ try {
       @($rows|Where-Object {[bool]$_.handled -ne $cases[$name][1]}).Count -eq 0 -and
       $violations.Count -eq $(if($cases[$name][1]){0}else{$cases[$name][0]})
     if($name -cin @('fakeReaderGuarded','nonNativeReadAlias','nativeComputedMember','genericNativeMethod','genericNativeFileMethod','dynamicNativeMember','nativeTypeAlias','reboundTypeAlias','nativeFileAlias','nativeAliasAfterCall','nativeAliasConditional','literalReaderGuarded','literalFileGuarded')) {
-      # Instance-bearing guard implementations add a forwarding refusal, not
-      # authority for their opaque output. Keep every original native control.
+      # Binding the guard does not prove what an opaque consumer does with it.
       $forwarded=@($rows|Where-Object family -CEQ 'get-nondispatchledgerpath')
       $native=@($rows|Where-Object family -CNE 'get-nondispatchledgerpath')
-      Check ($forwarded.Count -eq 1 -and -not $forwarded[0].handled -and $forwarded[0].authority -ceq 'indeterminate' -and $forwarded[0].role -ceq 'path-forwarder') "guard forwarding uncertainty retained $name"
+      Check ($forwarded.Count -eq 1 -and $forwarded[0].handled -and $forwarded[0].authority -ceq 'non-ledger' -and $forwarded[0].role -ceq 'path-forwarder') "exact guard invocation retained $name"
       $valid=$rows.Count -eq ($cases[$name][0]+1) -and @($rows|Where-Object owner).Count -eq 0 -and
         $native.Count -eq $cases[$name][0] -and @($native|Where-Object {[bool]$_.handled -ne $cases[$name][1]}).Count -eq 0 -and
-        $violations.Count -eq $(if($cases[$name][1]){1}else{$cases[$name][0]+1})
+        $violations.Count -eq $(if($cases[$name][1]){0}else{$cases[$name][0]})
     }
     if($name -ceq 'uncertainGuardedFile') {
-      # The actual native value guard retains authority; its uncertain input
-      # forwarding command is additionally inventoried, not silently discarded.
+      # A computed input does not grant authority outside the bound guard and native read.
       $valid=$rows.Count -eq 2 -and @($rows|Where-Object owner).Count -eq 0 -and
         @($rows|Where-Object {$_.family -eq 'IO.File.ReadAllText' -and $_.handled -and $_.authority -eq 'non-ledger'}).Count -eq 1 -and
-        $violations.Count -eq 1 -and $violations[0].family -eq 'get-nondispatchledgerpath'
+        @($rows|Where-Object {$_.family -ceq 'get-nondispatchledgerpath' -and $_.handled -and $_.authority -ceq 'non-ledger'}).Count -eq 1 -and
+        $violations.Count -eq 0
     }
     if($name -ceq 'scriptBlockPlus') {
       # Both the original constructor and the opaque call operator must remain

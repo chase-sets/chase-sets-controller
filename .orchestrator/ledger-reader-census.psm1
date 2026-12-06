@@ -400,6 +400,45 @@ function Get-LedgerReaderCensus {
     return $parameter -is [Management.Automation.Language.CommandParameterAst] -and $parameter.ParameterName -ceq 'Path' -and -not $parameter.Argument -and
       $value -isnot [Management.Automation.Language.CommandParameterAst] -and -not ($value -is [Management.Automation.Language.VariableExpressionAst] -and $value.Splatted)
   }
+  function BoundNonDispatchValueForwarder($Node,$Unit) {
+    if ((OpaqueInvocation $Node $Unit) -or $Node.Parent -isnot [Management.Automation.Language.PipelineAst] -or
+        $Node.Parent.Background -or $Node.Parent.PipelineElements.Count -ne 1 -or
+        -not [string]::Equals($Node.GetCommandName(),'dispatch-ledger-reader\Get-NonDispatchLedgerPath',[StringComparison]::Ordinal) -or
+        -not $valueGuardImports.ContainsKey($Unit.path) -or $valueGuardImports[$Unit.path] -ge $Node.Extent.StartOffset -or
+        -not (NonDispatchValuePath $Node $Unit)) { return $false }
+    if (-not [string]::Equals($Node.CommandElements[1].ParameterName,'Path',[StringComparison]::Ordinal)) { return $false }
+    for ($parent=$Node.Parent;$parent -and $parent -ne $Unit.ast;$parent=$parent.Parent) {
+      if ($parent -is [Management.Automation.Language.ScriptBlockAst] -and
+          $parent.Parent -isnot [Management.Automation.Language.FunctionDefinitionAst]) { return $false }
+    }
+    if (-not $valueForwarderBinding.ContainsKey($Unit.path)) {
+      # Do not infer binding through another import or a scope-mutating call.
+      # This handles only the guard command, not I/O in its argument or users.
+      $valueForwarderBinding[$Unit.path]=& {
+        if (@(Find-LedgerCensusAst $Unit.ast ([Management.Automation.Language.UsingStatementAst]) | Where-Object UsingStatementKind -EQ Module).Count) { return $false }
+        foreach ($definition in (Find-LedgerCensusAst $Unit.ast ([Management.Automation.Language.FunctionDefinitionAst]))) {
+          if (($definition.Name -split '[:\\]')[-1] -in @('Import-Module','Join-Path','Get-NonDispatchLedgerPath')) { return $false }
+        }
+        foreach ($assignment in $Unit.assignments) {
+          if (@(Find-LedgerCensusAst $assignment.Left ([Management.Automation.Language.VariableExpressionAst]) |
+              Where-Object { ($_.VariablePath.UserPath -split ':')[-1] -ieq 'PSScriptRoot' }).Count) { return $false }
+        }
+        foreach ($parameter in $Unit.parameters) {
+          if ($parameter.Name.VariablePath.UserPath -ieq 'PSScriptRoot') { return $false }
+        }
+        foreach ($call in $Unit.calls) {
+          if ($guardImportCalls.Contains($call)) { continue }
+          if (($call.InvocationOperator -ne [Management.Automation.Language.TokenKind]::Unknown) -or
+              (CommandName $call $Unit) -in @('import-module','ipmo','remove-module','rmo','new-module','nmo','import-pssession',
+                'invoke-expression','iex','set-item','si','new-item','ni','copy-item','cpi','cp','copy','remove-item','ri','rm','rmdir','rd','del','erase',
+                'rename-item','rni','ren','move-item','mi','mv','move','clear-item','cli','set-variable','sv','set','new-variable','nv',
+                'remove-variable','rv','clear-variable','clv')) { return $false }
+        }
+        return $true
+      }
+    }
+    return $valueForwarderBinding[$Unit.path]
+  }
   function NonDispatchValueStream($Node,$Unit) {
     if (-not $nonDispatchStreamValid -or -not $Node -or -not (TerminalUnitTrap $Unit) -or -not $guardImports.ContainsKey($Unit.path) -or $guardImports[$Unit.path] -ge $Node.Extent.StartOffset) { return $false }
     if ($Node -is [Management.Automation.Language.ParenExpressionAst]) { return NonDispatchValueStream $Node.Pipeline $Unit }
@@ -655,6 +694,10 @@ function Open-OrchestrationLogAppendStream {
   $streamNameLookup=$null
   $nativeMemoryBytesValid=$false
   $guardImports=@{}
+  $guardImportCalls=[Collections.Generic.HashSet[Management.Automation.Language.CommandAst]]::new()
+  $valueGuardImports=@{}
+  $valueForwarderBinding=@{}
+  $valueImportOptionNames=[Collections.Generic.HashSet[string]]::new([string[]]@('Global','Force','DisableNameChecking','ErrorAction'),[StringComparer]::OrdinalIgnoreCase)
   function GuardModuleInitialization($Unit) {
     $ast=$Unit.ast
     if ($ast.ParamBlock -or $ast.Attributes.Count -or $ast.UsingStatements.Count -or $ast.ScriptRequirements -or
@@ -801,16 +844,19 @@ function ConvertFrom-LedgerMemoryText {
         if ($call -isnot [Management.Automation.Language.CommandAst] -or $call.Redirections.Count -or $call.GetCommandName() -ine 'Import-Module' -or $call.CommandElements.Count -lt 2) { continue }
         $options=@($call.CommandElements | Select-Object -Skip 2)
         $validOptions=$true
+        $ordinalOptions=$true
         $seenOptions=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         for ($i=0;$i -lt $options.Count;$i++) {
           $option=$options[$i]
           if ($option -isnot [Management.Automation.Language.CommandParameterAst] -or $option.Argument -or
               -not $seenOptions.Add($option.ParameterName)) { $validOptions=$false;break }
+          if (-not $valueImportOptionNames.Contains($option.ParameterName)) { $ordinalOptions=$false }
           if ($option.ParameterName -in @('Global','Force','DisableNameChecking')) { continue }
           # Literal Stop preserves fail-closed imports; other common-parameter
           # values and dynamic/inline arguments are not provenance evidence.
           if ($option.ParameterName -ieq 'ErrorAction' -and $i+1 -lt $options.Count -and
               $options[$i+1] -is [Management.Automation.Language.StringConstantExpressionAst] -and $options[$i+1].Value -ieq 'Stop') {
+            if (-not [string]::Equals($options[$i+1].Value,'Stop',[StringComparison]::OrdinalIgnoreCase)) { $ordinalOptions=$false }
             $i++;continue
           }
           $validOptions=$false;break
@@ -823,7 +869,19 @@ function ConvertFrom-LedgerMemoryText {
         $base=$join.CommandElements[1];$leaf=$join.CommandElements[2]
         if ($base -isnot [Management.Automation.Language.VariableExpressionAst] -or $base.VariablePath.UserPath -ine 'PSScriptRoot' -or $leaf -isnot [Management.Automation.Language.StringConstantExpressionAst]) { continue }
         $directory=Split-Path -Parent (Join-Path $Root $unit.path)
-        if ([IO.Path]::GetFullPath((Join-Path $directory $leaf.Value)) -ceq $ownerPath -and -not $guardImports.ContainsKey($unit.path)) { $guardImports[$unit.path]=$statement.Extent.EndOffset }
+        $importedPath=[IO.Path]::GetFullPath((Join-Path $directory $leaf.Value))
+        if ($importedPath -ceq $ownerPath) {
+          if (-not $guardImports.ContainsKey($unit.path)) { $guardImports[$unit.path]=$statement.Extent.EndOffset }
+          if ($ordinalOptions -and [string]::Equals($importedPath,$ownerPath,[StringComparison]::Ordinal) -and
+              [string]::Equals($call.GetCommandName(),'Import-Module',[StringComparison]::OrdinalIgnoreCase) -and
+              [string]::Equals($join.GetCommandName(),'Join-Path',[StringComparison]::OrdinalIgnoreCase) -and
+              [string]::Equals($base.VariablePath.UserPath,'PSScriptRoot',[StringComparison]::OrdinalIgnoreCase) -and
+              $call.InvocationOperator -eq [Management.Automation.Language.TokenKind]::Unknown -and
+              $join.InvocationOperator -eq [Management.Automation.Language.TokenKind]::Unknown -and -not $base.Splatted) {
+            [void]$guardImportCalls.Add($call)
+            if (-not $valueGuardImports.ContainsKey($unit.path)) { $valueGuardImports[$unit.path]=$statement.Extent.EndOffset }
+          }
+        }
       }
     }
   }
@@ -1108,6 +1166,10 @@ function ConvertFrom-LedgerMemoryText {
         if ($text -match 'dispatch-log\\\.jsonl|cost-ledger\\\.jsonl') {
           $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family='pattern';role='retention-pattern';authority='dispatch/cost';owner=$false;test=$unit.test;handled=$true})
         }
+        continue
+      }
+      if ($role -ceq 'path-forwarder' -and $family -ceq 'get-nondispatchledgerpath' -and (BoundNonDispatchValueForwarder $node $unit)) {
+        $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family=$family;role=$role;authority='non-ledger';owner=$false;test=$unit.test;handled=$true})
         continue
       }
       $mask=Fact $argument $unit

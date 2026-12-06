@@ -120,6 +120,8 @@ try {
     trappedValue=@(1,$native.Replace('param($Path);','param($Path);trap {continue};'))
     redirectedValue=@(1,$native.Replace('-Path $Path))','-Path $Path 2>&1))'))
   }
+  $provedForwarders=@('native','globalImport','stopImport','quotedStopImport','checkpointImport','content','expression',
+    'dispatchLiteral','assigned','originalObject','interveningCommand','changedValue','nestedNative','changedLeaf')
   foreach($name in $cases.Keys) {
     if ($cases[$name].Count -gt 2 -and $cases[$name][2] -ceq $ownerSource) { throw "path-value mutant not applied: $name" }
     [IO.File]::WriteAllText($reader,$cases[$name][1])
@@ -131,21 +133,55 @@ try {
     $nativeUnknown=@($violations | Where-Object role -CEQ 'reader').Count
     $forwarding=@($violations | Where-Object role -CEQ 'path-forwarder')
     $opaque=@($violations | Where-Object role -CEQ 'unclassified')
-    # Keep instance-derived forwarding uncertainty enforced independently of
-    # the native path-value proof; neither inventory nor old mutants disappear.
+    # Proving the guard invocation must not erase native or opaque rows.
+    $handledForwarders=@($c.rows | Where-Object { $_.path -ceq 'reader.ps1' -and $_.family -ceq 'get-nondispatchledgerpath' -and $_.handled })
     $badForwarding=@($forwarding | Where-Object { $_.family -cne 'get-nondispatchledgerpath' -or $_.authority -cne 'indeterminate' -or $_.handled -or $_.owner -or $_.test })
+    $badHandled=@($handledForwarders | Where-Object { $_.role -cne 'path-forwarder' -or $_.authority -cne 'non-ledger' -or $_.owner -or $_.test })
     $badOpaque=@($opaque | Where-Object { $_.family -cne 'unknown-static-type' -or $_.authority -cne 'indeterminate' -or $_.handled -or $_.owner -or $_.test })
-    $expectedForwarding=if($name -in @('missingGuardCall','literalAssigned')){0}else{1}
+    $expectHandled=[int]($name -cin $provedForwarders)
+    $expectedForwarding=if($expectHandled -or $name -in @('missingGuardCall','literalAssigned')){0}else{1}
     $expectedOpaque=if($name -eq 'changedLeaf'){1}else{0}
     $observed.Add([pscustomobject]@{case=$name;expectedNativeViolation=$expected;nativeViolations=$nativeUnknown;forwardingViolations=$forwarding.Count;opaqueViolations=$opaque.Count;violations=$violations.Count;allViolations=$c.violations.Count;rows=@($c.rows)})
     if ($c.scanned -ne 2 -or $c.total -ne 2 -or -not $readerRows.Count -or (($nativeUnknown -gt 0) -ne $expected) -or
         $violations.Count -ne ($nativeUnknown+$forwarding.Count+$opaque.Count) -or $badForwarding.Count -or $badOpaque.Count -or
-        $forwarding.Count -ne $expectedForwarding -or $opaque.Count -ne $expectedOpaque) { $failures.Add($name) }
+        $forwarding.Count -ne $expectedForwarding -or $opaque.Count -ne $expectedOpaque -or
+        $handledForwarders.Count -ne $expectHandled -or $badHandled.Count) { $failures.Add($name) }
     Write-Output "PATH-VALUE case=$name nativeViolations=$nativeUnknown forwardingViolations=$($forwarding.Count) expectedNative=$([int]$expected) globalUnknown=$($c.violations.Count)"
+  }
+  $bindingCases=[ordered]@{
+    stable=@(1,"$import;$value")
+    callOperator=@(0,"$import;& 'dispatch-ledger-reader\Get-NonDispatchLedgerPath' -Path `$Path")
+    background=@(0,"$import;$value &")
+    deferredBlock=@(0,"$import;`$body={ $value }")
+    shadowedImport=@(0,"function Import-Module {}; $import;$value")
+    shadowedJoin=@(0,"function Join-Path {}; $import;$value")
+    competingImport=@(0,"$import;Import-Module `$untrusted;$value")
+    sameNameImport=@(0,"$import;Import-Module (Join-Path `$PSScriptRoot 'other/dispatch-ledger-reader.psm1');$value")
+    nestedImport=@(0,"$import;if (`$reload) { Import-Module `$untrusted };$value")
+    dynamicImport=@(0,"$import;& `$load `$untrusted;$value")
+    dotSource=@(0,"$import;. ./unverified.ps1;$value")
+    moduleRemoval=@(0,"$import;Remove-Module dispatch-ledger-reader;$value")
+    aliasRebind=@(0,"$import;Set-Alias Join-Path Write-Output;$value")
+    functionProvider=@(0,"$import;Set-Item function:Join-Path { Write-Output fake };$value")
+    scriptRootRebind=@(0,"`$PSScriptRoot='unverified';$import;$value")
+    usingModule=@(0,"using module Microsoft.PowerShell.Management`nparam(`$Path);$import;$value")
+  }
+  [IO.File]::WriteAllText($owner,$ownerSource)
+  foreach ($name in $bindingCases.Keys) {
+    $source=$bindingCases[$name][1]
+    if ($name -cne 'usingModule') { $source='param($Path);'+$source }
+    [IO.File]::WriteAllText($reader,$source)
+    $c=Get-LedgerReaderCensus -Root $root
+    $guardRows=@($c.rows | Where-Object { $_.path -ceq 'reader.ps1' -and $_.family -ceq 'get-nondispatchledgerpath' })
+    if ($guardRows.Count -ne 1 -or [int]$guardRows[0].handled -ne $bindingCases[$name][0] -or $guardRows[0].role -cne 'path-forwarder' -or
+        $guardRows[0].authority -cne $(if ($bindingCases[$name][0]) {'non-ledger'} else {'indeterminate'}) -or $guardRows[0].owner -or $guardRows[0].test) {
+      $failures.Add("binding/$name")
+    }
+    Write-Output "PATH-VALUE binding=$name rows=$($guardRows.Count) handled=$($guardRows[0].handled)"
   }
   if ($EvidencePath) { $observed.ToArray()|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $EvidencePath -Encoding utf8 }
   if ($failures.Count) { throw "SURVIVED path-value controls: $($failures -join ',')" }
-  Write-Output "PASS ledger path-value controls=$($cases.Count) oneConversion=true guardBeforeNative=true realTrackedInventory=true"
+  Write-Output "PASS ledger path-value controls=$($cases.Count) bindingControls=$($bindingCases.Count) oneConversion=true guardBeforeNative=true realTrackedInventory=true"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or (Split-Path -Leaf $full) -cnotlike 'ledger-path-value-*') { throw 'unsafe path-value fixture cleanup' }
