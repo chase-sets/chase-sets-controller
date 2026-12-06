@@ -451,21 +451,24 @@ function Get-LedgerReaderCensus {
     return $safe
   }
   function NonDispatchValuePath($Node,$Unit) {
-    if (-not $nonDispatchValueValid -or -not $Node -or -not (TerminalUnitTrap $Unit) -or -not $guardImports.ContainsKey($Unit.path) -or $guardImports[$Unit.path] -ge $Node.Extent.StartOffset) { return $false }
+    if (-not $nonDispatchValueValid -or -not $Node -or -not (TerminalUnitTrap $Unit) -or
+        -not $valueGuardImports.ContainsKey($Unit.path) -or $valueGuardImports[$Unit.path] -ge $Node.Extent.StartOffset) { return $false }
     if ($Node -is [Management.Automation.Language.ParenExpressionAst]) { return NonDispatchValuePath $Node.Pipeline $Unit }
     if ($Node -is [Management.Automation.Language.PipelineAst] -and -not $Node.Background -and $Node.PipelineElements.Count -eq 1) { return NonDispatchValuePath $Node.PipelineElements[0] $Unit }
-    if ($Node -isnot [Management.Automation.Language.CommandAst] -or $Node.Redirections.Count -or $Node.GetCommandName() -cne 'dispatch-ledger-reader\Get-NonDispatchLedgerPath' -or $Node.CommandElements.Count -ne 3) { return $false }
+    # Both the native operand and the forwarder start with the same literal
+    # invocation/import proof. A culture-equal spelling is not a binding.
+    if ($Node -isnot [Management.Automation.Language.CommandAst] -or $Node.Redirections.Count -or
+        $Node.InvocationOperator -ne [Management.Automation.Language.TokenKind]::Unknown -or $Node.CommandElements.Count -ne 3 -or
+        -not [string]::Equals($Node.GetCommandName(),'dispatch-ledger-reader\Get-NonDispatchLedgerPath',[StringComparison]::Ordinal)) { return $false }
     $parameter=$Node.CommandElements[1];$value=$Node.CommandElements[2]
-    return $parameter -is [Management.Automation.Language.CommandParameterAst] -and $parameter.ParameterName -ceq 'Path' -and -not $parameter.Argument -and
+    return $parameter -is [Management.Automation.Language.CommandParameterAst] -and
+      [string]::Equals($parameter.ParameterName,'Path',[StringComparison]::Ordinal) -and -not $parameter.Argument -and
       $value -isnot [Management.Automation.Language.CommandParameterAst] -and -not ($value -is [Management.Automation.Language.VariableExpressionAst] -and $value.Splatted)
   }
   function BoundNonDispatchValueForwarder($Node,$Unit) {
     if ((OpaqueInvocation $Node $Unit) -or $Node.Parent -isnot [Management.Automation.Language.PipelineAst] -or
         $Node.Parent.Background -or $Node.Parent.PipelineElements.Count -ne 1 -or
-        -not [string]::Equals($Node.GetCommandName(),'dispatch-ledger-reader\Get-NonDispatchLedgerPath',[StringComparison]::Ordinal) -or
-        -not $valueGuardImports.ContainsKey($Unit.path) -or $valueGuardImports[$Unit.path] -ge $Node.Extent.StartOffset -or
         -not (NonDispatchValuePath $Node $Unit)) { return $false }
-    if (-not [string]::Equals($Node.CommandElements[1].ParameterName,'Path',[StringComparison]::Ordinal)) { return $false }
     for ($parent=$Node.Parent;$parent -and $parent -ne $Unit.ast;$parent=$parent.Parent) {
       if ($parent -is [Management.Automation.Language.ScriptBlockAst] -and
           $parent.Parent -isnot [Management.Automation.Language.FunctionDefinitionAst]) { return $false }

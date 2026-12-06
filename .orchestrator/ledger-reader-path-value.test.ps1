@@ -167,6 +167,31 @@ try {
     usingModule=@(0,"using module Microsoft.PowerShell.Management`nparam(`$Path);$import;$value")
   }
   [IO.File]::WriteAllText($owner,$ownerSource)
+  $shy=[string][char]0x00ad
+  $strictNativeCases=[ordered]@{
+    commandCallOperator=$native.Replace($value,"& 'dispatch-ledger-reader\Get-NonDispatchLedgerPath' -Path `$Path")
+    guardSpelling=$native.Replace('ledger-reader\Get','ledger-reader'+$shy+'\Get')
+    parameterSpelling=$native.Replace('-Path $Path','-Pa'+$shy+'th $Path')
+    importCallOperator=$native.Replace('Import-Module',"& 'Import-Module'")
+    importSpelling=$native.Replace('Import-Module','Import-'+$shy+'Module')
+    joinCallOperator=$native.Replace('Join-Path',"& 'Join-Path'")
+    switchSpelling=$native.Replace($import,"$import -Glo${shy}bal")
+    fileSpelling=$native.Replace('dispatch-ledger-reader.psm1','dispatch-ledger-reader'+$shy+'.psm1')
+  }
+  foreach ($name in $strictNativeCases.Keys) {
+    $source=$strictNativeCases[$name]
+    if ([string]::Equals($source,$native,[StringComparison]::Ordinal)) { throw "closed binding control unchanged: $name" }
+    $tokens=$null;$parseErrors=$null
+    $null=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$parseErrors)
+    if ($parseErrors.Count) { throw "closed binding control did not parse: $name" }
+    [IO.File]::WriteAllText($reader,$source)
+    $c=Get-LedgerReaderCensus -Root $root
+    $nativeRows=@($c.rows | Where-Object { $_.path -ceq 'reader.ps1' -and $_.family -ceq 'IO.File.ReadAllText' })
+    $handledGuards=@($c.rows | Where-Object { $_.path -ceq 'reader.ps1' -and $_.family -ceq 'get-nondispatchledgerpath' -and $_.handled })
+    if ($nativeRows.Count -ne 1 -or $nativeRows[0].role -cne 'reader' -or $nativeRows[0].handled -or
+        $nativeRows[0].authority -cne 'indeterminate' -or $handledGuards.Count) { $failures.Add("strict/$name") }
+    Write-Output "PATH-VALUE strict=$name nativeHandled=$($nativeRows[0].handled) handledGuards=$($handledGuards.Count)"
+  }
   foreach ($name in $bindingCases.Keys) {
     $source=$bindingCases[$name][1]
     if ($name -cne 'usingModule') { $source='param($Path);'+$source }
@@ -181,7 +206,7 @@ try {
   }
   if ($EvidencePath) { $observed.ToArray()|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $EvidencePath -Encoding utf8 }
   if ($failures.Count) { throw "SURVIVED path-value controls: $($failures -join ',')" }
-  Write-Output "PASS ledger path-value controls=$($cases.Count) bindingControls=$($bindingCases.Count) oneConversion=true guardBeforeNative=true realTrackedInventory=true"
+  Write-Output "PASS ledger path-value controls=$($cases.Count) bindingControls=$($bindingCases.Count) strictNativeControls=$($strictNativeCases.Count) oneConversion=true guardBeforeNative=true realTrackedInventory=true"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or (Split-Path -Leaf $full) -cnotlike 'ledger-path-value-*') { throw 'unsafe path-value fixture cleanup' }
