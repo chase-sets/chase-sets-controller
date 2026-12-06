@@ -1245,8 +1245,12 @@ function ConvertFrom-LedgerMemoryText {
       # A branch flag (or a mention in its body) does not constrain the path.
       # Mixed helpers stay candidates until an actual path exclusion is proved.
       $isStreamWriter=$role -eq 'writer' -and $family -in @('IO.File.Open','FileStream')
+      # These two native overloads contain only one path; never infer this for
+      # Move, Copy or Replace from a guard on the first operand.
+      $isTextWriter=$role -eq 'writer' -and -not $unknown -and $family -ceq 'IO.File.WriteAllText' -and
+        $node.Expression.TypeName.FullName -cmatch '\A(?:System\.)?IO\.File\z' -and $node.Arguments.Count -in @(2,3)
       $needsNativePathProof=$role -eq 'reader' -or $isStreamWriter
-      $authority=if ($owner) {'dispatch'} elseif ($isStreamWriter -and (NonDispatchValuePath $pathArgument $unit)) {
+      $authority=if ($owner) {'dispatch'} elseif (($isStreamWriter -or $isTextWriter) -and (NonDispatchValuePath $pathArgument $unit)) {
         'non-ledger'
       } elseif ($role -eq 'reader' -and ((HasPathGuard $node $pathArgument $unit) -or
           ($family -eq 'StreamReader' -and (InlineNonDispatchStreamReader $node $unit)))) {

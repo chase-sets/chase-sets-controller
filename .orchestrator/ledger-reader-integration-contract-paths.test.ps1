@@ -213,7 +213,43 @@ foreach($iteration in 1..2) {
   $receiptRows={ $_.path -cin $unguarded.Keys -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer' -and -not $_.owner }
   Check ($writerCount -eq 4 -and @($guardedCensus.rows|Where-Object $receiptRows|Where-Object {$_.handled -and $_.authority -ceq 'non-ledger'}).Count -eq 4) 'four receipt opens are positively bound, not ledger-owner exemptions'
   Check (@($unguardedCensus.violations|Where-Object $receiptRows).Count -eq 4) 'all four unbound native writes remain unresolved'
-  Write-Output "PASS ledger-reader-integration-contract-paths checks=$script:checks native=11 unguarded=0 nestedImports=16 receiptWrites=$writerCount"
+
+  $promptSource=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'landed-integration-dispatch.ps1'),[ref]$tokens,[ref]$errors)
+  Check ($errors.Count -eq 0) 'landed dispatcher prompt source parses'
+  $promptWrite=@($promptSource.FindAll({param($node)
+    $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Expression.Extent.Text -ceq '[IO.File]' -and
+    $node.Member.Value -ceq 'WriteAllText' -and $node.Arguments.Count -eq 3 -and $node.Arguments[1].Extent.Text -ceq '$text'
+  },$true))
+  $promptGuard='(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $prompt)'
+  Check ($promptWrite.Count -eq 1 -and $promptWrite[0].Extent.Text -ceq ('[IO.File]::WriteAllText('+$promptGuard+',$text,[Text.UTF8Encoding]::new($false))')) 'actual prompt write uses the sole guarded path and preserves text/encoding'
+  $promptImport=@($promptSource.EndBlock.Statements|Where-Object {$_.Extent.Text -ceq $import})
+  Check ($promptImport.Count -eq 1 -and $promptImport[0].Extent.EndOffset -lt $promptWrite[0].Extent.StartOffset) 'actual owner import precedes prompt write'
+  $promptProbe=[scriptblock]::Create("param([string]`$prompt,[string]`$text)`n"+$promptWrite[0].Extent.Text)
+  $promptPath=Join-Path $root 'integration.prompt.txt'
+  & $promptProbe $promptPath $payload
+  Check ([Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($promptPath),$bytes)) 'actual prompt write preserves exact UTF8 bytes without BOM'
+  foreach($alias in $aliases) {
+    $target=Join-Path $root $alias
+    $failure=''
+    try {& $promptProbe $target 'must-not-write'} catch {$failure=$_.Exception.Message}
+    Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and [IO.File]::ReadAllText($target) -ceq $payload) "ledger alias refused before prompt overwrite: $alias"
+  }
+  $absentAlias=Join-Path $inventoryRoot 'dispatch-log.jsonl'
+  $failure=''
+  try {& $promptProbe $absentAlias 'must-not-create'} catch {$failure=$_.Exception.Message}
+  Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and -not [IO.File]::Exists($absentAlias)) 'prompt cannot create an absent ledger'
+
+  $tracked='.orchestrator/landed-integration-dispatch.ps1'
+  $write=$promptWrite[0].Extent.Text
+  $negativeWrite=$write.Replace($promptGuard,'$prompt')
+  $inventoryText=$promptImport[0].Extent.Text+"`n"+'$prompt=Join-Path $RuntimeRoot "$dispatchLabel.prompt.txt"'+"`n"+$write+"`n"+$negativeWrite+"`n"+
+    $write.Replace($promptGuard,"(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path `$prompt | ForEach-Object { 'dispatch-log.jsonl' })")+"`n"+
+    "[IO.File]::Move($promptGuard,`$prompt)"
+  $promptCensus=Get-LedgerReaderCensus -Root $inventoryRoot -SourceOverride @{$tracked=$inventoryText}
+  $promptRows=@($promptCensus.rows|Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.WriteAllText' -and $_.role -ceq 'writer' -and -not $_.owner})
+  Check ($promptRows.Count -eq 3 -and $promptRows[0].handled -and $promptRows[0].authority -ceq 'non-ledger' -and -not $promptRows[1].handled -and -not $promptRows[2].handled) "only foreground, inline guarded prompt write is proved non-ledger: $($promptRows|ConvertTo-Json -Compress)"
+  Check (@($promptCensus.violations|Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.Move'}).Count -eq 1) 'a guarded source cannot qualify a move with an unknown destination'
+  Write-Output "PASS ledger-reader-integration-contract-paths checks=$script:checks native=11 unguarded=0 nestedImports=16 receiptWrites=$writerCount promptWrites=1"
 } finally {
   if($module){Remove-Module $module -Force}
   $full=[IO.Path]::GetFullPath($root)
