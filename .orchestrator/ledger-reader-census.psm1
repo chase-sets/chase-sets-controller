@@ -716,11 +716,13 @@ function Open-DispatchLedgerLockedStream([string]$Path,[switch]$Writable) {
     $expected=@'
 function Open-OrchestrationLogAppendStream {
   [CmdletBinding()]
-  param([Parameter(Mandatory)][string]$Path)
+  param([Parameter(Mandatory)][string]$Path,[switch]$ReadBeforeAppend)
   $budgetMilliseconds = 30000
   $delayMilliseconds = 100
   $timer = [Diagnostics.Stopwatch]::StartNew()
   $lastSharingViolation = $null
+  $mode = if ($ReadBeforeAppend) { [IO.FileMode]::OpenOrCreate } else { [IO.FileMode]::Append }
+  $access = if ($ReadBeforeAppend) { [IO.FileAccess]::ReadWrite } else { [IO.FileAccess]::Write }
   while ($true) {
     if ($lastSharingViolation -and $timer.ElapsedMilliseconds -ge $budgetMilliseconds) {
       $errorRecord = [Management.Automation.ErrorRecord]::new(
@@ -729,7 +731,7 @@ function Open-OrchestrationLogAppendStream {
       $PSCmdlet.ThrowTerminatingError($errorRecord)
     }
     try {
-      return [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+      return [IO.File]::Open($Path, $mode, $access, [IO.FileShare]::Read)
     } catch {
       $exception = $_.Exception
       while ($exception.InnerException) { $exception = $exception.InnerException }
@@ -1187,8 +1189,11 @@ function ConvertFrom-LedgerMemoryText {
             }
           }
         } else { $role='unclassified';$unknown=$true }
-        $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens -or
-          ($role -ceq 'writer' -and $null -ne $appendFactoryOpen -and $node -eq $appendFactoryOpen)
+        # Both proved branches of this factory grant write access. The
+        # generic native classifier cannot infer that from a mutable variable.
+        $appendOwner=$null -ne $appendFactoryOpen -and $node -eq $appendFactoryOpen
+        if ($appendOwner) { $role='writer' }
+        $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens -or $appendOwner
       } elseif ($node -is [Management.Automation.Language.CommandAst]) {
         $name=CommandName $node $unit
         if ($name -in $contentNames) { $family='Get-Content';$role='reader' }

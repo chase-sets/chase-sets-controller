@@ -71,7 +71,10 @@ try {
   $appendCases=[ordered]@{
     canonical=$appendSource
     trivia=$appendSource.Replace('return [IO.File]',"return <# same append operation #> [IO.File]")
-    broadened=$appendSource.Replace('[IO.FileAccess]::Write,','[IO.FileAccess]::ReadWrite,')
+    broadened=$appendSource.Replace('else { [IO.FileAccess]::Write }','else { [IO.FileAccess]::ReadWrite }')
+    readBranchChanged=$appendSource.Replace('if ($ReadBeforeAppend) { [IO.FileAccess]::ReadWrite }','if ($ReadBeforeAppend) { [IO.FileAccess]::Read }')
+    readModeChanged=$appendSource.Replace('if ($ReadBeforeAppend) { [IO.FileMode]::OpenOrCreate }','if ($ReadBeforeAppend) { [IO.FileMode]::Create }')
+    wrongSelector=$appendSource.Replace('if ($ReadBeforeAppend) { [IO.FileAccess]', 'if ($true) { [IO.FileAccess]')
     changedShare=$appendSource.Replace('[IO.FileShare]::Read)','[IO.FileShare]::ReadWrite)')
     changedMode=$appendSource.Replace('[IO.FileMode]::Append','[IO.FileMode]::OpenOrCreate')
     changedPath=$appendSource.Replace('::Open($Path,','::Open($Other,')
@@ -95,7 +98,7 @@ try {
   Check (@($c.rows|Where-Object {$_.path -ceq $appendPath -and $_.family -ceq 'IO.File.Open' -and $_.owner}).Count -eq 1 -and
     @($c.violations|Where-Object {$_.path -ceq $appendPath -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer'}).Count -eq 1) 'identical sibling open remains an unresolved writer'
   $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$appendPath='# moved';'other.psm1'=$appendSource}
-  Check (@($c.violations|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer'}).Count -eq 1) 'same append code outside owner module remains unresolved'
+  Check (@($c.violations|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'reader' -and -not $_.owner -and -not $_.handled}).Count -eq 1) 'outside the owner, variable access remains an unresolved possible read'
   $nonLedger=$sibling.Replace('::Open($Path,',"::Open('fixture-only.tmp',")
   $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{'other.psm1'=$nonLedger}
   Check (@($c.rows|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer' -and $_.handled -and -not $_.owner -and $_.authority -ceq 'non-ledger'}).Count -eq 1) 'exact non-ledger open remains a handled but non-owner writer'
@@ -129,6 +132,17 @@ try {
       } finally { $appendStream.Dispose() }
     }
     Check ([IO.File]::ReadAllText($ledger) -ceq "one`ntwo`nthree`nfour`n") 'canonical lock and append succeed with both shared readers held'
+    Invoke-WithOrchestrationLogLock -Root $root -Body {
+      $appendStream=Open-OrchestrationLogAppendStream -Path $ledger -ReadBeforeAppend
+      try {
+        Check ($appendStream.CanRead -and $appendStream.CanWrite -and $appendStream.ReadByte() -eq 111) 'read-before-append can read the existing prefix on the writer handle'
+        $appendStream.Position=$appendStream.Length
+        $next=[Text.Encoding]::UTF8.GetBytes("five`n")
+        $appendStream.Write($next,0,$next.Length)
+        $appendStream.Flush($true)
+      } finally { $appendStream.Dispose() }
+    }
+    Check ([IO.File]::ReadAllText($ledger) -ceq "one`ntwo`nthree`nfour`nfive`n") 'read-before-append preserves the original prefix with both shared readers held'
   } finally {foreach($stream in $streams){$stream.Dispose()}}
   $locked=@($actual.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-DispatchLedgerLockedStream'},$true))
   Check ($locked.Count -eq 1) 'one transaction-only native factory'
