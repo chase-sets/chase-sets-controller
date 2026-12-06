@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -DisableNameChecking -ErrorAction Stop
 if (-not $ProjectRoot) { $ProjectRoot = Split-Path -Parent $PSScriptRoot }
 $ScriptPath = Join-Path $ProjectRoot "UPDATE_MAIN_FROM_ORIGIN.ps1"
 $LogPath = Join-Path $ProjectRoot '.orchestrator/main-sync.log'
@@ -22,7 +23,7 @@ $Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 function Write-SyncStatus([string]$Outcome, [string]$ErrorText) {
   $lastSuccess = $null
   if (Test-Path -LiteralPath $StatusPath) {
-    try { $lastSuccess = (Get-Content -LiteralPath $StatusPath -Raw | ConvertFrom-Json).lastSuccessAt } catch {}
+    try { $lastSuccess = (Get-Content -LiteralPath (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $StatusPath) -Raw | ConvertFrom-Json).lastSuccessAt } catch {}
   }
   $now = [DateTime]::UtcNow.ToString('o')
   if ($Outcome -eq 'success') { $lastSuccess = $now }
@@ -33,7 +34,7 @@ function Write-SyncStatus([string]$Outcome, [string]$ErrorText) {
 function Get-IndexLockSkipReason {
   $path = @(& git.exe -C $MainPath rev-parse --path-format=absolute --git-path index.lock 2>&1)
   if ($LASTEXITCODE -ne 0 -or $path.Count -ne 1) { throw 'Cannot resolve main Git index lock.' }
-  $lockPath = [string]$path[0]
+  $lockPath = dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path ([string]$path[0])
   if (-not (Test-Path -LiteralPath $lockPath)) { return $null }
   $lockFile = Get-Item -LiteralPath $lockPath -Force
   $newest = $lockFile.LastWriteTimeUtc
@@ -45,7 +46,7 @@ function Get-IndexLockSkipReason {
   if ($gitProcesses.Count) { return 'git process is running; index lock ownership is unknown' }
   $handle = $null
   try {
-    try { $handle = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete) }
+    try { $handle = [IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $lockPath), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete) }
     catch [IO.IOException] { return 'main index lock is in use' }
     Remove-Item -LiteralPath $lockPath -Force
     Add-Content -LiteralPath $LogPath -Encoding utf8 -Value 'removed stale main index lock (older than ten minutes, no git process, exclusive write access)'

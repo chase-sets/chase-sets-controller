@@ -20,6 +20,10 @@ function Run-Sync([string]$Probe = 'empty', [switch]$DefaultProjectRoot) {
   $mock = switch ($Probe) {
     'busy' { "function Get-CimInstance { [pscustomobject]@{ProcessId=123} }" }
     'unknown' { "function Get-CimInstance { throw 'process inventory unavailable' }" }
+    'ledger-as-index' {
+      $wrongPath=Join-Path $root '.orchestrator/dispatch-log.jsonl'
+      "function git.exe { `$global:LASTEXITCODE=0; '$($wrongPath.Replace("'","''"))' }"
+    }
     default { 'function Get-CimInstance { }' }
   }
   [IO.File]::WriteAllText($wrapper, $mock + "`n& '$($source.Replace("'","''"))' -ProjectRoot '$($root.Replace("'","''"))' -MutexName 'main-sync-test-$([guid]::NewGuid().ToString('N'))'`nexit `$LASTEXITCODE", [Text.UTF8Encoding]::new($false))
@@ -35,6 +39,7 @@ try {
   [void][IO.Directory]::CreateDirectory((Join-Path $root '.orchestrator'))
   $source = Join-Path $root '.orchestrator/run-main-sync.ps1'
   Copy-Item -LiteralPath $SourcePath -Destination $source
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination (Split-Path -Parent $source)
   if ($FailureOnly) {
     $failureMain = Join-Path $root 'main'; [void][IO.Directory]::CreateDirectory($failureMain)
     Git $failureMain @('init','--initial-branch=main') | Out-Null
@@ -107,6 +112,14 @@ exit $LASTEXITCODE
   Assert-Sync ((Get-Content (Join-Path $root '.orchestrator/main-sync.log') -Raw).Contains('synthetic sync failure')) 'actual child error remains in log'
   $vbs = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'run-main-sync.vbs'))
   Assert-Sync ($vbs.Contains('WScript.Quit exitCode')) 'scheduled VBS launcher propagates worker exit unchanged'
+  $ledgerPath=Join-Path $root '.orchestrator/dispatch-log.jsonl'
+  $ledgerBody='synthetic receipt, not a Git index lock'
+  [IO.File]::WriteAllText($ledgerPath,$ledgerBody)
+  $r=Run-Sync 'ledger-as-index'
+  $status=Get-Content $statusPath -Raw | ConvertFrom-Json
+  Assert-Sync ($r.code -ne 0 -and $status.outcome -ceq 'failed' -and
+    $status.lastError -ceq 'DISPATCH_LEDGER_OWNER_REQUIRED' -and
+    [IO.File]::ReadAllText($ledgerPath) -ceq $ledgerBody) 'resolver output that names a dispatch ledger refuses without changing ledger bytes'
   'PASS main sync: real stale-lock fast-forward, fresh/busy/unknown refusal, exact child exit and durable one-line status; production updater NOT_RUN'
 } finally {
   $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/')
