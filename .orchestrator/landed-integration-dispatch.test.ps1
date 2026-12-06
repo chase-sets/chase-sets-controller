@@ -692,7 +692,7 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
     }
   }
   function Invoke-GraphControl([string]$Name,$Queue,[bool]$ExpectPass,[string]$ExpectedAction='LAUNCHED',[string]$ExpectedFailure='',[int]$ExpectedTargets=1,[switch]$TerminalStop,
-      [hashtable]$Owners=@{},[hashtable]$ExpectedActions=@{},[scriptblock]$MutateOwnership,[scriptblock]$BeforeApply,[string]$Subject=$script,[switch]$Repeat,[switch]$RequirePlan,[string]$LegacyState=''){
+      [hashtable]$Owners=@{},[hashtable]$ExpectedActions=@{},[scriptblock]$MutateOwnership,[scriptblock]$BeforeApply,[string]$Subject=$script,[switch]$Repeat,[switch]$RequirePlan,[string]$LegacyState='',[string]$ExpectedReason=''){
     $controlRuntime=Join-Path $productionRoot "runtime-$Name";New-Item -ItemType Directory -Path $controlRuntime|Out-Null
     $graphPath=Join-Path $controlRuntime 'graph.json'
     $controlCalls=Join-Path $controlRuntime 'calls.txt';$env:SYNTHETIC_DISPATCH_CALLS=$controlCalls;$failure=$null;$value=$null
@@ -753,6 +753,7 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
       $planned=Get-Content $plans[0].FullName -Raw|ConvertFrom-Json
       Assert-True ($planned.targets.Count-eq$apiNodes.Count) "$Name partial plan"
       foreach($target in $planned.targets){Assert-True (($target.PSObject.Properties.Name|Sort-Object)-join',' -ceq 'action,branch,head,pr,reason,worktree') "$Name plan shape changed"}
+      if($ExpectedReason){Assert-True (@($planned.targets|Where-Object reason -CEQ $ExpectedReason).Count-eq1) "$Name did not use the expected native collision reason"}
       if($ExpectedFailure-like'CENSUS_UNKNOWN_OWNERSHIP_*'-and$RequirePlan){
         Assert-True (@($planned.targets|Where-Object action -CEQ 'OWNERSHIP_UNKNOWN').Count-eq1) "$Name missing scoped unknown"
         if($apiNodes.Count-gt1){Assert-True (@($planned.targets|Where-Object action -CEQ 'LAUNCH').Count-eq1) "$Name eligible sibling was not fully planned"}
@@ -809,11 +810,38 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   ($listNumber | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].number='not-a-pr-number'
   Invoke-GraphControl 'open-list-invalid-pr-number-diagnostic' $listNumber $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=unknown phase=list fields=number'
 
-  $beforeMismatch=New-GraphQueue -TargetFileCount 1
-  $beforeNode=($beforeMismatch | Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest
-  $beforeNode.mergeable='UNKNOWN'
-  $beforeNode.mergeStateStatus='UNKNOWN'
-  Invoke-GraphControl 'open-list-detail-merge-state-mismatch' $beforeMismatch $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=mergeable,mergeStateStatus'
+  $recomputed=New-GraphQueue -TargetFileCount 1
+  $listed=($recomputed | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0]
+  $listed.mergeable='UNKNOWN';$listed.mergeStateStatus='UNKNOWN'
+  foreach($step in @($recomputed|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+    $step.payload.data.repository.pullRequest.mergeable='CONFLICTING'
+    $step.payload.data.repository.pullRequest.mergeStateStatus='DIRTY'
+  }
+  ($recomputed | Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'
+  Invoke-GraphControl 'open-roster-merge-state-recomputed' $recomputed $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason CONFLICTING
+
+  $moving=New-GraphQueue -TargetFileCount 1
+  $after=($moving | Where-Object name -CEQ 'target-910001-after')
+  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'CLEAN' 1
+  Invoke-GraphControl 'direct-mergeable-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+
+  $moving=New-GraphQueue -TargetFileCount 1
+  $after=($moving | Where-Object name -CEQ 'target-910001-after')
+  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1
+  Invoke-GraphControl 'direct-merge-state-status-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+
+  $nonString=New-GraphQueue -TargetFileCount 1
+  foreach($step in @($nonString|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+    $step.payload.data.repository.pullRequest.mergeable=@('MERGEABLE')
+  }
+  Invoke-GraphControl 'direct-mergeable-array' $nonString $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'
+
+  $unknown=New-GraphQueue -TargetFileCount 1
+  foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+    $step.payload.data.repository.pullRequest.mergeable='UNKNOWN'
+    $step.payload.data.repository.pullRequest.mergeStateStatus='UNKNOWN'
+  }
+  Invoke-GraphControl 'direct-merge-state-still-unknown' $unknown $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'
 
   $headMismatch=New-GraphQueue -TargetFileCount 1
   ($headMismatch | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].headRefOid=('9'*40)
