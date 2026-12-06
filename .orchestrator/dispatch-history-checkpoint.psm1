@@ -70,7 +70,7 @@ function Get-CheckpointInteger {
 }
 
 function Assert-CheckpointEnvelope {
-  param([System.Text.Json.JsonElement]$Root,$Identity)
+  param([System.Text.Json.JsonElement]$Root,$Identity,[Collections.Generic.List[object]]$ValidatedValues)
   Assert-CheckpointJsonNames $Root
   Assert-CheckpointKeys $Root @('schemaVersion','sourcePath','sourceKey','reducerVersion','contractVersion',
     'complete','snapshotLength','snapshotLines','snapshotHash','cursor','rows','audit','partialTrailingRow')
@@ -137,6 +137,7 @@ function Assert-CheckpointEnvelope {
       $rawNode = [System.Text.Json.Nodes.JsonNode]::Parse((ConvertTo-CheckpointJson $normalized),$null,$nodeOptions)
       $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($row.GetProperty('value').GetRawText(),$null,$nodeOptions)
       if (-not [System.Text.Json.Nodes.JsonNode]::DeepEquals($rawNode,$valueNode)) { throw 'CHECKPOINT_VALUE_MISMATCH' }
+      if ($null -ne $ValidatedValues) { $ValidatedValues.Add($normalized) }
     } finally { $rawDocument.Dispose() }
   }
   return 'valid'
@@ -172,12 +173,15 @@ function Read-CheckpointFile {
     if ($json.StartsWith([string][char]0xfeff,[StringComparison]::Ordinal)) { $json=$json.Substring(1) }
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($json,$options)
-    $result.state = Assert-CheckpointEnvelope $document.RootElement $Identity
+    $validatedValues = [Collections.Generic.List[object]]::new()
+    $result.state = Assert-CheckpointEnvelope $document.RootElement $Identity $validatedValues
     if ($result.state -eq 'valid') {
-      $result.checkpoint = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth $script:CheckpointMaxDepth -ErrorAction Stop
-      foreach ($row in $result.checkpoint.rows) {
-        $row.value = ConvertFrom-CheckpointProjectionJson $row.raw
+      $checkpoint = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth $script:CheckpointMaxDepth -ErrorAction Stop
+      if ($validatedValues.Count -ne $checkpoint.rows.Count) { throw 'CHECKPOINT_ROWS_INVALID' }
+      for ($i=0; $i -lt $validatedValues.Count; $i++) {
+        $checkpoint.rows[$i].value = $validatedValues[$i]
       }
+      $result.checkpoint = $checkpoint
       $result.reason = 'CHECKPOINT_STRUCTURALLY_VALID'
     } else { $result.reason = 'CHECKPOINT_SCHEMA_VERSION' }
   } catch [IO.FileNotFoundException] { $result.state='missing'; $result.reason='CHECKPOINT_MISSING'

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
-Import-Module (Join-Path $PSScriptRoot 'dispatch-history-checkpoint.psm1') -Force
+$checkpointModule=Import-Module (Join-Path $PSScriptRoot 'dispatch-history-checkpoint.psm1') -Force -PassThru
 Import-Module (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Force
 $root=Join-Path ([IO.Path]::GetTempPath()) ('checkpoint-projection-private-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
@@ -29,6 +29,14 @@ $cases=[ordered]@{
 }
 foreach($depth in @(62,65,101,200,1020,1024)){$cases['depth'+$depth]=('{"x":'*$depth)+'0'+('}'*$depth)}
 try {
+  & $checkpointModule {
+    $script:testOriginalProjectionDecoder=${function:ConvertFrom-CheckpointProjectionJson}
+    $script:testProjectionDecodes=0
+    function script:ConvertFrom-CheckpointProjectionJson([string]$Raw) {
+      $script:testProjectionDecodes++
+      & $script:testOriginalProjectionDecoder $Raw
+    }
+  }
   foreach($case in $cases.GetEnumerator()){
     try {
       $directory=Join-Path $root $case.Key;[void][IO.Directory]::CreateDirectory($directory)
@@ -38,8 +46,11 @@ try {
       Assert ($history.complete -and $history.rows.Count -eq 1) 'sole owner refused fixture'
       $publish=Publish-DispatchHistoryCheckpoint $path $history
       Assert $publish.published ("owner-valid publication refused: "+$publish.reason)
+      & $checkpointModule { $script:testProjectionDecodes=0 }
       $read=Read-DispatchHistoryCheckpoint $path
       Assert ($read.state -ceq 'valid') ("checkpoint read refused: "+$read.reason)
+      $decodes=& $checkpointModule { $script:testProjectionDecodes }
+      Assert ($decodes -eq $history.rows.Count) "checkpoint verified and decoded the same raw projection more than once: count=$decodes"
       Assert ((Json $read.checkpoint.rows) -ceq (Json $history.rows)) 'ordered row projection changed'
       Assert ((Json $read.checkpoint.audit) -ceq (Json $history.audit)) 'audit changed'
       Assert ($read.checkpoint.cursor -eq $history.cursor -and $read.checkpoint.snapshotHash -ceq $history.snapshotHash) 'snapshot identity changed'
@@ -58,9 +69,25 @@ try {
       $checks++;"PASS checkpoint projection $($case.Key)"
     } catch {$failures.Add("$($case.Key): $($_.Exception.Message)");"FAIL checkpoint projection $($case.Key): $($_.Exception.Message)"}
   }
+  $mixed=Join-Path $root 'mixed.jsonl'
+  [IO.File]::WriteAllText($mixed,($cases.ordinary+"`n`n"+$cases.null+"`n"+$cases.nestedArrays+"`n"))
+  $mixedHistory=Read-DispatchCountHistory $mixed
+  Assert ($mixedHistory.complete -and $mixedHistory.rows.Count -eq 3) 'mixed checkpoint fixture refused'
+  Assert ((Publish-DispatchHistoryCheckpoint $mixed $mixedHistory).published) 'mixed checkpoint publication refused'
+  & $checkpointModule { $script:testProjectionDecodes=0 }
+  $mixedResult=Read-DispatchHistoryCheckpoint $mixed
+  $mixedDecodes=& $checkpointModule { $script:testProjectionDecodes }
+  Assert ($mixedResult.state -ceq 'valid' -and $mixedDecodes -eq 3 -and
+    (Json $mixedResult.checkpoint.rows) -ceq (Json $mixedHistory.rows)) 'mixed projection order, line identity or decode count changed'
   if($failures.Count){throw ($failures -join '; ')}
-  "PASS checkpoint projection cases=$checks ownerTypes=retained rawIdentity=retained depth=1024"
+  "PASS checkpoint projection cases=$checks mixedRows=3 rawDecodesPerRow=1 ownerTypes=retained rawIdentity=retained depth=1024"
 } finally {
+  & $checkpointModule {
+    if (Test-Path variable:script:testOriginalProjectionDecoder) {
+      Set-Item function:script:ConvertFrom-CheckpointProjectionJson -Value $script:testOriginalProjectionDecoder
+      Remove-Variable testOriginalProjectionDecoder,testProjectionDecodes -Scope Script -ErrorAction SilentlyContinue
+    }
+  }
   $full=[IO.Path]::GetFullPath($root)
   $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
   if(-not $full.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($full) -notlike 'checkpoint-projection-private-*'){throw 'cleanup escaped private fixture'}
