@@ -60,7 +60,7 @@ function Invoke-WithOrchestrationLogLock {
 
 function Open-OrchestrationLogAppendStream {
   [CmdletBinding()]
-  param([Parameter(Mandatory)][string]$Path)
+  param([Parameter(Mandatory)][string]$Path,[switch]$ReadBeforeAppend)
 
   # Retry only acquisition, never a body or write that may already have effects.
   # The caller retains the governed writer mutex throughout this bounded wait.
@@ -68,6 +68,10 @@ function Open-OrchestrationLogAppendStream {
   $delayMilliseconds = 100
   $timer = [Diagnostics.Stopwatch]::StartNew()
   $lastSharingViolation = $null
+  # Read-before-append callers keep this same handle under the mutex and
+  # position it at the end after reading. Ordinary append mode is unchanged.
+  $mode = if ($ReadBeforeAppend) { [IO.FileMode]::OpenOrCreate } else { [IO.FileMode]::Append }
+  $access = if ($ReadBeforeAppend) { [IO.FileAccess]::ReadWrite } else { [IO.FileAccess]::Write }
   while ($true) {
     if ($lastSharingViolation -and $timer.ElapsedMilliseconds -ge $budgetMilliseconds) {
       $errorRecord = [Management.Automation.ErrorRecord]::new(
@@ -76,7 +80,7 @@ function Open-OrchestrationLogAppendStream {
       $PSCmdlet.ThrowTerminatingError($errorRecord)
     }
     try {
-      return [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+      return [IO.File]::Open($Path, $mode, $access, [IO.FileShare]::Read)
     } catch {
       $exception = $_.Exception
       while ($exception.InnerException) { $exception = $exception.InnerException }
