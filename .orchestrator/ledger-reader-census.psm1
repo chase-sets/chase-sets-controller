@@ -368,6 +368,65 @@ function Get-LedgerReaderCensus {
     if ($element -isnot [Management.Automation.Language.CommandExpressionAst] -or $element.Redirections.Count) { return $null }
     return $element.Expression
   }
+  function ProvenStringOperand($Node,$Unit) {
+    for ($depth=0;$depth -lt 8 -and $Node -is [Management.Automation.Language.ParenExpressionAst];$depth++) {
+      $Node=SingleExpression $Node.Pipeline
+    }
+    if ($Node -is [Management.Automation.Language.StringConstantExpressionAst]) { return $true }
+    if ($Node -isnot [Management.Automation.Language.VariableExpressionAst] -or
+        $Node.Splatted -or $Node.VariablePath.UserPath -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]*\z') { return $false }
+    $name=$Node.VariablePath.UserPath
+    if ($name -ceq 'null') { return $true }
+    if (-not $stringParameters.Contains((Key $Node $Unit))) { return $false }
+
+    # Bind a constrained parameter in the actual lexical script block, not a
+    # cast/property access or a captured variable in a deferred script block.
+    $scope=$Node.Parent
+    while ($scope -and $scope -isnot [Management.Automation.Language.ScriptBlockAst]) { $scope=$scope.Parent }
+    if (-not $scope -or ($scope -ne $Unit.ast -and $scope.Parent -isnot [Management.Automation.Language.FunctionDefinitionAst])) { return $false }
+    $parameters=if ($scope.ParamBlock) { $scope.ParamBlock.Parameters } elseif ($scope -ne $Unit.ast) { $scope.Parent.Parameters }
+    $match=@($parameters | Where-Object { $_.Name.VariablePath.UserPath -ieq $name })
+    if ($match.Count -ne 1 -or @($match[0].Attributes | Where-Object {
+      $_ -is [Management.Automation.Language.TypeConstraintAst] -and $_.TypeName.FullName -cmatch '\A(?:string|System\.String)\z'
+    }).Count -ne 1 -or $Unit.traps.Count) { return $false }
+    if (-not $stringBindingSafe.ContainsKey($Unit.path)) {
+      $stringBindingSafe[$Unit.path]=& {
+        foreach ($call in $Unit.calls) {
+          if ((OpaqueInvocation $call $Unit) -or (CommandName $call $Unit) -in @('invoke-expression','iex',
+            'set-variable','sv','set','clear-variable','clv','new-variable','nv','remove-variable','rv',
+            'set-item','si','new-item','ni','clear-item','cli','remove-item','ri','rm','rmdir','rd','del','erase',
+            'copy-item','cpi','cp','copy','move-item','mi','mv','move','rename-item','rni','ren')) { return $false }
+        }
+        return $true
+      }
+    }
+    return $stringBindingSafe[$Unit.path]
+  }
+  function IsClosedStringPredicate($Node,$Unit) {
+    if (-not $Node.Static -or $Node.NullConditional -or $Node.GenericTypeArguments.Count -or
+        $Node.Expression -isnot [Management.Automation.Language.TypeExpressionAst] -or
+        $Node.Expression.TypeName.FullName -cnotmatch '\A(?:string|System\.String)\z' -or
+        $Node.Member -isnot [Management.Automation.Language.StringConstantExpressionAst] -or
+        $Unit.source -match '(?i)TypeAccelerators') { return $false }
+    switch -CaseSensitive ($Node.Member.Value) {
+      { $_ -cin @('IsNullOrEmpty','IsNullOrWhiteSpace') } {
+        return $Node.Arguments.Count -eq 1 -and (ProvenStringOperand $Node.Arguments[0] $Unit)
+      }
+      'Equals' {
+        if ($Node.Arguments.Count -ne 3) { return $false }
+        $comparison=$Node.Arguments[2]
+        return $comparison -is [Management.Automation.Language.MemberExpressionAst] -and
+          $comparison -isnot [Management.Automation.Language.InvokeMemberExpressionAst] -and
+          $comparison.Static -and -not $comparison.NullConditional -and
+          $comparison.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+          $comparison.Expression.TypeName.FullName -cmatch '\A(?:System\.)?StringComparison\z' -and
+          $comparison.Member -is [Management.Automation.Language.StringConstantExpressionAst] -and
+          $comparison.Member.Value -cin @('Ordinal','OrdinalIgnoreCase') -and
+          (ProvenStringOperand $Node.Arguments[0] $Unit) -and (ProvenStringOperand $Node.Arguments[1] $Unit)
+      }
+    }
+    return $false
+  }
   function TerminalUnitTrap($Unit) {
     if (-not $Unit.traps.Count) { return $true }
     if ($terminalTrapProof.ContainsKey($Unit.path)) { return $terminalTrapProof[$Unit.path] }
@@ -697,6 +756,7 @@ function Open-OrchestrationLogAppendStream {
   $guardImportCalls=[Collections.Generic.HashSet[Management.Automation.Language.CommandAst]]::new()
   $valueGuardImports=@{}
   $valueForwarderBinding=@{}
+  $stringBindingSafe=@{}
   $valueImportOptionNames=[Collections.Generic.HashSet[string]]::new([string[]]@('Global','Force','DisableNameChecking','ErrorAction'),[StringComparer]::OrdinalIgnoreCase)
   function GuardModuleInitialization($Unit) {
     $ast=$Unit.ast
@@ -1071,6 +1131,11 @@ function ConvertFrom-LedgerMemoryText {
           if ($opaqueStatic -or ($invocationMask -band 5) -or $constructorCandidate -or
               ($node.Static -and $node.Member.Value -match '(?i)read|open' -and
                $node.Arguments.Count -and -not (NonLedgerPath $node.Arguments[0] $unit))) {
+            if (IsClosedStringPredicate $node $unit) {
+              $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family='string-predicate'
+                role='metadata';authority='non-ledger';owner=$false;test=$unit.test;handled=$true})
+              continue
+            }
             $unknownFamily=if ($node.Static) {'unknown-static-type'} else {'unknown-instance-type'}
             $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family=$unknownFamily;role='unclassified';authority='indeterminate';owner=$false;test=$unit.test;handled=$false})
           }
