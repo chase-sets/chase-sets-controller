@@ -1,5 +1,6 @@
 [CmdletBinding()]
 param(
+  [string]$Part = '',
   [switch]$CostAttributionOnly,
   [switch]$ExistingAdmissionOnly,
   [switch]$JsonCensusOnly,
@@ -7,6 +8,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'suite-parts.ps1')
+Assert-SuiteSelection $Part @('cost-attribution','existing-admission') $PSBoundParameters @('CostAttributionOnly','ExistingAdmissionOnly','JsonCensusOnly','CostPart')
+if ($Part -ceq 'cost-attribution') { $CostAttributionOnly = $true }
+if ($Part -ceq 'existing-admission') { $ExistingAdmissionOnly = $true }
 if (([int][bool]$CostAttributionOnly + [int][bool]$ExistingAdmissionOnly + [int][bool]$JsonCensusOnly) -gt 1) { throw 'Select only one focused diagnostic-admission control set' }
 if ($CostPart -ne 'All' -and -not $CostAttributionOnly) { throw 'CostPart requires the explicit CostAttributionOnly focus' }
 $guard = Join-Path $PSScriptRoot 'invoke-heavy-verifier.ps1'

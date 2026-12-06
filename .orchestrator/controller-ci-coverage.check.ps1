@@ -111,8 +111,8 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
   }
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1')
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
-  $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
-  Assert-Ci (@($Manifest.items).Count-eq18-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1','test:diagnostic-admission.test.ps1')
+  Assert-Ci (@($Manifest.items).Count-eq19-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
@@ -1301,3 +1301,27 @@ foreach($badCount in @(15,49)){
   Refuses-Coverage {New-CiAssignments $splitInventory '' $manifest -ShardCount $badCount}
 }
 Write-Output 'PASS full manifest execution coverage preserved at every shard count 16..48; 15/49 refused'
+
+$diagnosticPath=Join-Path $PSScriptRoot 'diagnostic-admission.test.ps1'
+$diagnosticSource=[IO.File]::ReadAllText($diagnosticPath).Replace("`r`n","`n")
+$diagnosticOriginal=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','06ae137fe8864951e9f61196062365ca3d39cedf'))).Replace("`r`n","`n")
+$diagnosticParameter='  [string]$Part = ' + "'',`n"
+$diagnosticRoute=@'
+. (Join-Path $PSScriptRoot 'suite-parts.ps1')
+Assert-SuiteSelection $Part @('cost-attribution','existing-admission') $PSBoundParameters @('CostAttributionOnly','ExistingAdmissionOnly','JsonCensusOnly','CostPart')
+if ($Part -ceq 'cost-attribution') { $CostAttributionOnly = $true }
+if ($Part -ceq 'existing-admission') { $ExistingAdmissionOnly = $true }
+'@
+$diagnosticRoute=$diagnosticRoute.Replace("`r`n","`n") + "`n"
+function Assert-DiagnosticPartConservation([string]$Source) {
+  foreach ($insert in @($diagnosticParameter,$diagnosticRoute)) {
+    Assert-Ci ([regex]::Matches($Source,[regex]::Escape($insert)).Count -eq 1) 'missing, duplicate or changed diagnostic parts route'
+    $Source=$Source.Replace($insert,'')
+  }
+  Assert-Ci ($Source -ceq $diagnosticOriginal) 'diagnostic part split changed the original proof or fixture'
+}
+Assert-DiagnosticPartConservation $diagnosticSource
+Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace('$CostAttributionOnly = $true','$ExistingAdmissionOnly = $true')) }
+Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace($diagnosticRoute,$diagnosticRoute+$diagnosticRoute)) }
+Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace('  Test-IgnoredChromiumPackage' + "`n",'')) }
+Write-Output 'PASS diagnostic split conservation: existing and cost parts route to original entrypoints, proof/mutant bodies unchanged; misrouted, duplicated and dropped controls refused'
