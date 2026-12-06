@@ -66,15 +66,26 @@ try {
     Assert-LaneWork ((Get-AgentPoolsLaneRootSid $case.provider $path) -ceq $case.expected) 'bounded native first root record'
   }
 
-  Set-RootRecord ($claude+"`n")
+  Set-RootRecord ($claude+"`n"+'{"type":"result","session_id":"'+$otherSid+'","model":"switched-model","effort":"low"}'+"`n")
   $work = Start-AgentPoolsLaneWork $id $true 'claude' 'claude-opus' 'high' $path
-  Assert-LaneWork ($work.accepted -and $work.rootAccepted -and $work.rootSid -ceq $sid) 'immediately known root accepted'
+  Assert-LaneWork ($work.accepted -and $work.rootAccepted -and $work.rootSid -ceq $sid) 'native Claude init supplies this lane root, not a later session'
   $first = $script:requests[0]
   Assert-LaneWork ($first.id -ceq $id -and $first.rootSid -ceq $sid -and $first.provider -ceq 'claude' -and
     $first.project -ceq 'chase-sets-controller' -and $first.kind -ceq 'controller-lane' -and
     $first.model -ceq 'claude-opus' -and $first.effort -ceq 'high') 'controller declaration identity'
   Complete-AgentPoolsLaneWork $work
   Assert-LaneWork ($script:requests[1].id -ceq $id -and $script:requests[1].ended -eq $true -and $script:requests[1].Count -eq 2) 'terminal-only known identity'
+  $script:requests.Clear()
+
+  $nextId = '20000000-0000-4000-8000-000000000002'
+  $nextPath = Join-Path $root 'next-lane.jsonl'
+  [IO.File]::WriteAllText($nextPath, $claude.Replace($sid,$otherSid)+"`n")
+  $next = Start-AgentPoolsLaneWork $nextId $true 'claude' 'claude-opus' 'high' $nextPath
+  Assert-LaneWork ($script:requests[0].id -ceq $nextId -and $next.rootSid -ceq $otherSid -and
+    $next.rootSid -cne $work.rootSid) 'second lane uses its own launched session, not the first lane root'
+  Complete-AgentPoolsLaneWork $next
+  Assert-LaneWork ($script:requests[1].id -ceq $nextId -and $script:requests[1].ended -and
+    $script:requests[1].Count -eq 2) 'second lane terminates its own declaration only'
   $script:requests.Clear()
 
   # A root arrives after acknowledged start. Test the same stable launch ID

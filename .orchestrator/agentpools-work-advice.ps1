@@ -12,7 +12,7 @@ function Assert-AgentPoolsAdviceJsonMembers($Element) {
   }
 }
 
-function Get-AgentPoolsAdviceField($Object, [string]$Name) {
+function Get-AgentPoolsAdviceField($Object, [string]$Name, $IfMissing = $null) {
   if ($Object -is [Collections.IDictionary]) {
     foreach ($key in $Object.Keys) {
       if ($key -is [string] -and [StringComparer]::Ordinal.Equals($key, $Name)) {
@@ -20,6 +20,7 @@ function Get-AgentPoolsAdviceField($Object, [string]$Name) {
       }
     }
   }
+  return ,$IfMissing
 }
 
 function ConvertTo-AgentPoolsAdviceInstant($Value) {
@@ -95,13 +96,12 @@ function Get-AgentPoolsCandidateAdvice {
     }
     if (-not $ordinal.Equals($nativeMode, 'pace')) { return 'WORK_ADVICE_UNKNOWN' }
 
-    $spare = Get-AgentPoolsAdviceField $advice 'spareUnitsPerHour'
-    if (-not (Test-AgentPoolsAdviceNumber $spare)) { return 'WORK_ADVICE_UNKNOWN' }
+    # The pool has already charged estimated pending work to its serving
+    # provider. Nominal spare and pending telemetry are not admission inputs.
+    $spare = Get-AgentPoolsAdviceField $advice 'conservativeSpareUnitsPerHour' -IfMissing 'missing'
+    if ($null -eq $spare) { return 'WORK_ADVICE_UNKNOWN' }
+    if (-not (Test-AgentPoolsAdviceNumber $spare)) { return 'WORK_ADVICE_INVALID' }
     if ($spare -le 0) { return 'WORK_ADVICE_NO_SPARE' }
-    $pendingUnknown = Get-AgentPoolsAdviceField $advice 'pendingUnknown'
-    if (($pendingUnknown -isnot [int] -and $pendingUnknown -isnot [long]) -or $pendingUnknown -ne 0) {
-      return 'WORK_ADVICE_PENDING_UNKNOWN'
-    }
     if (@($Project, $Kind, $Model, $Effort | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count) {
       return 'WORK_ADVICE_COST_UNKNOWN'
     }
@@ -116,7 +116,7 @@ function Get-AgentPoolsCandidateAdvice {
     if ($matched.Count -ne 1) { return 'WORK_ADVICE_COST_UNKNOWN' }
     $cost = Get-AgentPoolsAdviceField $matched[0] 'unitsPerHour'
     $samples = Get-AgentPoolsAdviceField $matched[0] 'samples'
-    $fit = Get-AgentPoolsAdviceField $matched[0] 'fitsInSpare'
+    $fit = Get-AgentPoolsAdviceField $matched[0] 'fitsInConservativeSpare'
     if (-not (Test-AgentPoolsAdviceNumber $cost) -or $cost -le 0 -or
         ($samples -isnot [int] -and $samples -isnot [long]) -or $samples -le 0 -or
         ($fit -isnot [int] -and $fit -isnot [long]) -or $fit -lt 0) {
@@ -129,7 +129,6 @@ function Get-AgentPoolsCandidateAdvice {
     WORK_ADVICE_BURN { $mode = 'burn'; $allowsCandidate = $true }
     WORK_ADVICE_PACE_FITS { $mode = 'pace'; $allowsCandidate = $true }
     WORK_ADVICE_NO_SPARE { $mode = 'pace' }
-    WORK_ADVICE_PENDING_UNKNOWN { $mode = 'pace' }
     WORK_ADVICE_COST_UNKNOWN { $mode = 'pace' }
     WORK_ADVICE_IDLE { $mode = 'idle' }
   }
