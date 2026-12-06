@@ -915,32 +915,12 @@ function ConvertFrom-LedgerMemoryText {
   })
   if ($nonDispatchGuardValid -and $landedLookups.Count -eq 1) {
     $target=$landedLookups[0]
-    $expectedLookup=@'
-function Find-DispatchLedgerRecordedLanding([IO.FileStream]$Stream,[int]$Number,[string]$Head) {
-  if ($Stream.Length -eq 0) { return }
-  $Stream.Position = $Stream.Length - 1
-  if ($Stream.ReadByte() -ne 10) { throw 'LANDED_HISTORY_UNTERMINATED: refusing to append or retry' }
-  $Stream.Position = 0
-  $reader = [IO.StreamReader]::new($Stream,[Text.Encoding]::UTF8,$true,65536,$true)
-  try {
-    $options = [System.Text.Json.JsonDocumentOptions]::new()
-    $options.MaxDepth = 1024
-    while ($null -ne ($priorLine = $reader.ReadLine())) {
-      if (-not $priorLine.Contains($Head,[StringComparison]::Ordinal)) { continue }
-      $document = [System.Text.Json.JsonDocument]::Parse($priorLine,$options)
-      try {
-        if (Test-RecordedLandingIdentity $document.RootElement $Number $Head) {
-          return $priorLine
-        }
-      } finally { $document.Dispose() }
-    }
-  } finally { $reader.Dispose() }
-}
-'@
-    $lookupAst=[Management.Automation.Language.Parser]::ParseInput($expectedLookup,[ref]$tokens,[ref]$errors)
+    # Pin SHA-256(UTF8(TokenShape)) of the closed lookup, not a source string
+    # that the embedded-native scanner would itself inventory as code.
+    $lookupDigest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((TokenShape $target.node))))
     if ($target.unit.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and
         $target.node.Parent -eq $target.unit.ast.EndBlock -and
-        [string]::Equals((TokenShape $target.node),(TokenShape $lookupAst.EndBlock.Statements[0]),[StringComparison]::Ordinal)) {
+        $lookupDigest -ceq 'DB0670C7CAEA2A16A47756DEE0FB847FAFC57DBEBC736BD1F93D46C54B06CD89') {
       $landedBorrowOpen=$target.node.Body.Find({param($call)
         $call -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
         $call.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
