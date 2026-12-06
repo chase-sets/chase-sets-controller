@@ -450,6 +450,19 @@ function Get-LedgerReaderCensus {
     $terminalTrapProof[$Unit.path]=$safe
     return $safe
   }
+  function GuardImportSourceUnshadowed($Unit) {
+    foreach ($definition in (Find-LedgerCensusAst $Unit.ast ([Management.Automation.Language.FunctionDefinitionAst]))) {
+      if (($definition.Name -split '[:\\]')[-1] -in @('Import-Module','Join-Path')) { return $false }
+    }
+    foreach ($assignment in $Unit.assignments) {
+      if (@(Find-LedgerCensusAst $assignment.Left ([Management.Automation.Language.VariableExpressionAst]) |
+          Where-Object { ($_.VariablePath.UserPath -split ':')[-1] -ieq 'PSScriptRoot' }).Count) { return $false }
+    }
+    foreach ($parameter in $Unit.parameters) {
+      if (($parameter.Name.VariablePath.UserPath -split ':')[-1] -ieq 'PSScriptRoot') { return $false }
+    }
+    return $true
+  }
   function NonDispatchValuePath($Node,$Unit) {
     if (-not $nonDispatchValueValid -or -not $Node -or -not (TerminalUnitTrap $Unit) -or
         -not $valueGuardImports.ContainsKey($Unit.path) -or $valueGuardImports[$Unit.path] -ge $Node.Extent.StartOffset) { return $false }
@@ -479,14 +492,7 @@ function Get-LedgerReaderCensus {
       $valueForwarderBinding[$Unit.path]=& {
         if (@(Find-LedgerCensusAst $Unit.ast ([Management.Automation.Language.UsingStatementAst]) | Where-Object UsingStatementKind -EQ Module).Count) { return $false }
         foreach ($definition in (Find-LedgerCensusAst $Unit.ast ([Management.Automation.Language.FunctionDefinitionAst]))) {
-          if (($definition.Name -split '[:\\]')[-1] -in @('Import-Module','Join-Path','Get-NonDispatchLedgerPath')) { return $false }
-        }
-        foreach ($assignment in $Unit.assignments) {
-          if (@(Find-LedgerCensusAst $assignment.Left ([Management.Automation.Language.VariableExpressionAst]) |
-              Where-Object { ($_.VariablePath.UserPath -split ':')[-1] -ieq 'PSScriptRoot' }).Count) { return $false }
-        }
-        foreach ($parameter in $Unit.parameters) {
-          if ($parameter.Name.VariablePath.UserPath -ieq 'PSScriptRoot') { return $false }
+          if (($definition.Name -split '[:\\]')[-1] -ieq 'Get-NonDispatchLedgerPath') { return $false }
         }
         foreach ($call in $Unit.calls) {
           if ($guardImportCalls.Contains($call)) { continue }
@@ -901,6 +907,9 @@ function ConvertFrom-LedgerMemoryText {
   if ($nonDispatchGuardValid) {
     $ownerPath=[IO.Path]::GetFullPath((Join-Path $Root '.orchestrator/dispatch-ledger-reader.psm1'))
     foreach ($unit in $units | Where-Object { -not $_.test -and $_.ast }) {
+      # A matching import spelling is not a binding if the source shadows
+      # either command or supplies a different script root.
+      if (-not (GuardImportSourceUnshadowed $unit)) { continue }
       foreach ($statement in $unit.ast.EndBlock.Statements) {
         if ($statement -isnot [Management.Automation.Language.PipelineAst] -or $statement.Background -or $statement.PipelineElements.Count -ne 1) { continue }
         $call=$statement.PipelineElements[0]

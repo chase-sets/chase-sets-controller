@@ -177,6 +177,12 @@ try {
     joinCallOperator=$native.Replace('Join-Path',"& 'Join-Path'")
     switchSpelling=$native.Replace($import,"$import -Glo${shy}bal")
     fileSpelling=$native.Replace('dispatch-ledger-reader.psm1','dispatch-ledger-reader'+$shy+'.psm1')
+    shadowedImport="function Import-Module {}; $native"
+    shadowedJoin="function Join-Path {}; $native"
+    scopedImportShadow="function script:Import-Module {}; $native"
+    shadowedGuard="function Get-NonDispatchLedgerPath {}; $native"
+    scriptRootRebind="`$PSScriptRoot='unverified';$native"
+    scriptRootParameter="param(`$PSScriptRoot);$native"
   }
   foreach ($name in $strictNativeCases.Keys) {
     $source=$strictNativeCases[$name]
