@@ -2,7 +2,7 @@
 param(
   [string]$Revision = '',
   [ValidateSet('', 'no-retry', 'reader-share')][string]$Mutant = '',
-  [ValidateSet('all', 'transient', 'exhausted', 'non-sharing', 'reader-prefix', 'reader-contention', 'forced-sharing', 'writer-acknowledgement')][string]$Scenario = 'all',
+  [ValidateSet('all', 'transient', 'exhausted', 'non-sharing', 'reader-prefix', 'reader-contention', 'forced-sharing', 'writer-acknowledgement', 'writer-caller-acknowledgement')][string]$Scenario = 'all',
   [string]$EvidenceRoot = '',
   [switch]$LargeContention
 )
@@ -186,15 +186,22 @@ exit 0
     }
   }
 
-  if ($Scenario -eq 'writer-acknowledgement') {
+  if ($Scenario -in @('all','writer-acknowledgement','writer-caller-acknowledgement')) {
     # Exercise the public writer boundary, not the runner's catch or exit map.
     # Keep a nonempty prefix so both unexpected growth and overwrites fail.
     $ledger=Join-Path $root 'writer-acknowledgement-dispatch-log.jsonl'
     Write-TestFile $ledger "{`"kind`":`"dispatch`",`"issue`":1}`n"
     $before=[IO.File]::ReadAllBytes($ledger)
     $reader=$null;$process=$null
-    $arguments=@('-NoProfile','-NonInteractive','-File',('"'+$logger+'"'),'-Log','dispatch','-Kind','deploy-verified',
-      '-Issue','2','-Outcome','GREEN','-OutFile',('"'+$ledger+'"'),'-NoBoard')
+    $caller=$Scenario -cne 'writer-acknowledgement'
+    $case=if ($caller) {'writer-caller-acknowledgement'} else {'writer-acknowledgement'}
+    $arguments=if ($caller) {
+      $command="& '$($logger.Replace("'","''"))' -Log dispatch -Kind deploy-verified -Pr 2 -Note 'synthetic deploy proof' -OutFile '$($ledger.Replace("'","''"))' -NoBoard"
+      @('-NoProfile','-NonInteractive','-Command',('"'+$command+'"'))
+    } else {
+      @('-NoProfile','-NonInteractive','-File',('"'+$logger+'"'),'-Log','dispatch','-Kind','deploy-verified',
+        '-Issue','2','-Outcome','GREEN','-OutFile',('"'+$ledger+'"'),'-NoBoard')
+    }
     try {
       $reader=[IO.File]::Open((Get-Item -LiteralPath $ledger).FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
       foreach ($phase in @('exhausted','recovered')) {
@@ -209,20 +216,21 @@ exit 0
         $retries=Get-TestRetryCount $ledger
         if ($phase -ceq 'exhausted') {
           Assert-Retry ($retries -gt 0 -and $errorText.Contains('ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED')) 'direct deploy-verified did not exhaust genuine sharing retries'
-          Assert-Retry ($code -ne 0 -and [string]::IsNullOrWhiteSpace($output)) "direct deploy-verified acknowledged refusal: exit=$code outputBytes=$($output.Length)"
           $reader.Dispose();$reader=$null
           Assert-Retry ([Linq.Enumerable]::SequenceEqual[byte]($before,[IO.File]::ReadAllBytes($ledger))) 'direct writer changed ledger bytes on refusal'
-          Write-Output "PASS writer-acknowledgement exhausted exit=$code appendSharingRetries=$retries outputBytes=0 unchanged=true"
+          Assert-Retry ($code -ne 0 -and [string]::IsNullOrWhiteSpace($output)) "$case acknowledged refusal: exit=$code outputChars=$($output.Length) ledgerUnchanged=true"
+          Write-Output "PASS $case exhausted exit=$code appendSharingRetries=$retries outputBytes=0 unchanged=true"
           $refusedRetries=$retries
         } else {
           $lines=[IO.File]::ReadAllLines($ledger)
           $bytes=[IO.File]::ReadAllBytes($ledger)
           $row=$lines[-1] | ConvertFrom-Json -DateKind String
           Assert-Retry ($code -eq 0 -and [string]::IsNullOrWhiteSpace($errorText) -and $retries -eq $refusedRetries) 'unblocked direct deploy-verified did not complete cleanly'
-          Assert-Retry ($lines.Count -eq 2 -and $row.kind -ceq 'deploy-verified' -and $row.issue -eq 2 -and $row.outcome -ceq 'GREEN' -and
+          $identityMatches=if ($caller) { $row.pr -eq 2 -and $row.note -ceq 'synthetic deploy proof' } else { $row.issue -eq 2 -and $row.outcome -ceq 'GREEN' }
+          Assert-Retry ($lines.Count -eq 2 -and $row.kind -ceq 'deploy-verified' -and $identityMatches -and
               [string]::Equals($lines[-1],$output.TrimEnd("`r","`n"),[StringComparison]::Ordinal) -and
               [Linq.Enumerable]::SequenceEqual[byte]($before,[byte[]]($bytes[0..($before.Length-1)]))) 'direct acknowledgement did not match the single durable append'
-          Write-Output "PASS writer-acknowledgement recovered exit=$code persisted=1 outputMatchesDurableRow=true prefixUnchanged=true"
+          Write-Output "PASS $case recovered exit=$code persisted=1 outputMatchesDurableRow=true prefixUnchanged=true"
         }
         $process.Dispose();$process=$null
       }

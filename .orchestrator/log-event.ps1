@@ -1101,7 +1101,9 @@ if ($strictController -and -not $controllerCorrection) {
 $integrationDuplicate = $false
 $laneTimeAlreadyRecorded = $false
 $targetParent = Split-Path -Parent ([IO.Path]::GetFullPath($target))
-Invoke-WithOrchestrationLogLock -Root $targetParent -Body {
+# The lock helper is an advanced function. Escalate its errors here so an
+# in-process script caller cannot reach the board update or print a receipt.
+Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
   if (-not (Test-Path -LiteralPath $targetParent -PathType Container)) {
     throw "log target parent does not exist: $targetParent"
   }
