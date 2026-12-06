@@ -2,7 +2,7 @@
 param(
   [string]$Revision = '',
   [ValidateSet('', 'no-retry', 'reader-share')][string]$Mutant = '',
-  [ValidateSet('all', 'transient', 'exhausted', 'non-sharing', 'reader-prefix', 'reader-contention', 'forced-sharing')][string]$Scenario = 'all',
+  [ValidateSet('all', 'transient', 'exhausted', 'non-sharing', 'reader-prefix', 'reader-contention', 'forced-sharing', 'writer-acknowledgement')][string]$Scenario = 'all',
   [string]$EvidenceRoot = '',
   [switch]$LargeContention
 )
@@ -182,6 +182,55 @@ exit 0
         Write-TestFile (Join-Path $EvidenceRoot 'forced-sharing.state.json') (@{exitCode=$control.ExitCode;appendAttempt=[IO.File]::Exists($controlAttempt);appendSharingRetries=(Get-TestRetryCount $controlLedger);receipts=[IO.File]::ReadAllLines($controlReceipts).Count} | ConvertTo-Json)
         if ([IO.File]::Exists((Get-TestRetryPath $controlLedger))) { [IO.File]::Copy((Get-TestRetryPath $controlLedger),(Join-Path $EvidenceRoot 'forced-sharing.retry-events.txt'),$true) }
         $control.Dispose()
+      }
+    }
+  }
+
+  if ($Scenario -eq 'writer-acknowledgement') {
+    # Exercise the public writer boundary, not the runner's catch or exit map.
+    # Keep a nonempty prefix so both unexpected growth and overwrites fail.
+    $ledger=Join-Path $root 'writer-acknowledgement-dispatch-log.jsonl'
+    Write-TestFile $ledger "{`"kind`":`"dispatch`",`"issue`":1}`n"
+    $before=[IO.File]::ReadAllBytes($ledger)
+    $reader=$null;$process=$null
+    $arguments=@('-NoProfile','-NonInteractive','-File',('"'+$logger+'"'),'-Log','dispatch','-Kind','deploy-verified',
+      '-Issue','2','-Outcome','GREEN','-OutFile',('"'+$ledger+'"'),'-NoBoard')
+    try {
+      $reader=[IO.File]::Open((Get-Item -LiteralPath $ledger).FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+      foreach ($phase in @('exhausted','recovered')) {
+        $stdout=Join-Path $EvidenceRoot "writer-$phase.out.log"
+        $stderr=Join-Path $EvidenceRoot "writer-$phase.err.log"
+        $process=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru -ArgumentList $arguments `
+          -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        Assert-Retry ($process.WaitForExit(90000)) "direct $phase writer exceeded bounded startup and completion wait"
+        $code=$process.ExitCode
+        $output=[IO.File]::ReadAllText($stdout)
+        $errorText=[IO.File]::ReadAllText($stderr)
+        $retries=Get-TestRetryCount $ledger
+        if ($phase -ceq 'exhausted') {
+          Assert-Retry ($retries -gt 0 -and $errorText.Contains('ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED')) 'direct deploy-verified did not exhaust genuine sharing retries'
+          Assert-Retry ($code -ne 0 -and [string]::IsNullOrWhiteSpace($output)) "direct deploy-verified acknowledged refusal: exit=$code outputBytes=$($output.Length)"
+          $reader.Dispose();$reader=$null
+          Assert-Retry ([Linq.Enumerable]::SequenceEqual[byte]($before,[IO.File]::ReadAllBytes($ledger))) 'direct writer changed ledger bytes on refusal'
+          Write-Output "PASS writer-acknowledgement exhausted exit=$code appendSharingRetries=$retries outputBytes=0 unchanged=true"
+          $refusedRetries=$retries
+        } else {
+          $lines=[IO.File]::ReadAllLines($ledger)
+          $bytes=[IO.File]::ReadAllBytes($ledger)
+          $row=$lines[-1] | ConvertFrom-Json -DateKind String
+          Assert-Retry ($code -eq 0 -and [string]::IsNullOrWhiteSpace($errorText) -and $retries -eq $refusedRetries) 'unblocked direct deploy-verified did not complete cleanly'
+          Assert-Retry ($lines.Count -eq 2 -and $row.kind -ceq 'deploy-verified' -and $row.issue -eq 2 -and $row.outcome -ceq 'GREEN' -and
+              [string]::Equals($lines[-1],$output.TrimEnd("`r","`n"),[StringComparison]::Ordinal) -and
+              [Linq.Enumerable]::SequenceEqual[byte]($before,[byte[]]($bytes[0..($before.Length-1)]))) 'direct acknowledgement did not match the single durable append'
+          Write-Output "PASS writer-acknowledgement recovered exit=$code persisted=1 outputMatchesDurableRow=true prefixUnchanged=true"
+        }
+        $process.Dispose();$process=$null
+      }
+    } finally {
+      if ($reader) { $reader.Dispose() }
+      if ($process) {
+        if (-not $process.HasExited -and -not $process.WaitForExit(45000)) { $process.Kill($true);$process.WaitForExit() }
+        $process.Dispose()
       }
     }
   }
