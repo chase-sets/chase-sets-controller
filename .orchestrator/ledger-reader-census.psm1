@@ -677,6 +677,32 @@ function Get-LedgerMemoryBytes {
     $nativeMemoryBytesValid=$target.unit.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and $target.node.Parent -eq $target.unit.ast.EndBlock -and
       (TokenShape $target.node.Body) -ceq (TokenShape $memoryAst.EndBlock.Statements[0].Body)
   }
+  $bufferedTextOpen=$null
+  $expectedBufferedText=@'
+function ConvertFrom-LedgerMemoryText {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+  $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes, $false), [Text.Encoding]::UTF8, $true)
+  try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+'@
+  $bufferedTextAst=[Management.Automation.Language.Parser]::ParseInput($expectedBufferedText,[ref]$tokens,[ref]$errors)
+  $bufferedTextFunctions=@(foreach($name in $functions.Keys) {
+    if (($name -split ':')[-1] -ieq 'ConvertFrom-LedgerMemoryText') { $functions[$name] }
+  })
+  if ($nonDispatchGuardValid -and $bufferedTextFunctions.Count -eq 1) {
+    $target=$bufferedTextFunctions[0]
+    if ($target.unit.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and
+        $target.node.Name -ceq 'ConvertFrom-LedgerMemoryText' -and
+        $target.node.Parent -eq $target.unit.ast.EndBlock -and
+        (TokenShape $target.node) -ceq (TokenShape $bufferedTextAst.EndBlock.Statements[0])) {
+      $bufferedTextOpen=$target.node.Body.Find({param($call)
+        $call -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $call.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+        $call.Expression.TypeName.FullName -ceq 'IO.StreamReader'
+      },$true)
+    }
+  }
   if ($nonDispatchGuardValid) {
     $ownerPath=[IO.Path]::GetFullPath((Join-Path $Root '.orchestrator/dispatch-ledger-reader.psm1'))
     foreach ($unit in $units | Where-Object { -not $_.test -and $_.ast }) {
@@ -845,6 +871,13 @@ function Get-LedgerMemoryBytes {
     foreach ($node in $nodes) {
       $family=$null;$role=$null;$argument=$node;$owner=$false;$unknown=$false
       if ($node -is [Management.Automation.Language.InvokeMemberExpressionAst]) {
+        if ($null -ne $bufferedTextOpen -and $node -eq $bufferedTextOpen) {
+          # This closed constructor can only decode an existing byte array.
+          # Any upstream stream acquisition is still evaluated independently.
+          $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family='StreamReader'
+            role='memory-decoder';authority='non-ledger';owner=$false;test=$unit.test;handled=$true})
+          continue
+        }
         # The closed guard reads handle metadata, not file contents. Bind the
         # proved AST node so other reflection or native opens still get checked.
         if ($null -ne $streamNameLookup -and $node -eq $streamNameLookup) {

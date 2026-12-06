@@ -363,4 +363,11 @@ function Get-LedgerMemoryBytes {
   return ,([IO.MemoryStream].GetMethod('ToArray', [type[]]@()).Invoke($Stream,$null))
 }
 
-Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Get-NonDispatchLedgerPath,Get-NonDispatchLedgerStream,Get-LedgerMemoryBytes,Read-DispatchLedgerSnapshot,Read-DispatchLedgerLines,Read-DispatchLedgerBytes,Read-DispatchCountHistory
+function ConvertFrom-LedgerMemoryText {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+  $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes, $false), [Text.Encoding]::UTF8, $true)
+  try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Get-NonDispatchLedgerPath,Get-NonDispatchLedgerStream,Get-LedgerMemoryBytes,ConvertFrom-LedgerMemoryText,Read-DispatchLedgerSnapshot,Read-DispatchLedgerLines,Read-DispatchLedgerBytes,Read-DispatchCountHistory

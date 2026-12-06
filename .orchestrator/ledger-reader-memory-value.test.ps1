@@ -4,10 +4,51 @@ Import-Module (Join-Path $PSScriptRoot 'ledger-reader-census.psm1') -Force
 $checks=0
 function Check([bool]$Ok,[string]$Message){$script:checks++;if(-not $Ok){throw "ASSERTION FAILED: $Message"}}
 Check ([bool](Get-Command 'dispatch-ledger-reader\Get-LedgerMemoryBytes' -ErrorAction SilentlyContinue)) 'native memory operation exported'
+Check ([bool](Get-Command 'dispatch-ledger-reader\ConvertFrom-LedgerMemoryText' -ErrorAction SilentlyContinue)) 'closed byte-array text decoder exported'
+$text='{"lane":"caf'+[char]0xe9+'"}'
+$encodings=@(
+  [Text.UTF8Encoding]::new($false),[Text.UTF8Encoding]::new($true),
+  [Text.UnicodeEncoding]::new($false,$true),[Text.UnicodeEncoding]::new($true,$true),
+  [Text.UTF32Encoding]::new($false,$true),[Text.UTF32Encoding]::new($true,$true)
+)
+foreach($codec in $encodings){
+  $sample=[byte[]]($codec.GetPreamble()+$codec.GetBytes($text))
+  Check ((dispatch-ledger-reader\ConvertFrom-LedgerMemoryText -Bytes $sample) -ceq $text) 'buffered owner text preserves UTF-8 and legacy BOM decoding'
+}
+Check ((dispatch-ledger-reader\ConvertFrom-LedgerMemoryText -Bytes ([byte[]]@())) -ceq '') 'buffered text handles empty bytes without opening a file'
+Check ((dispatch-ledger-reader\ConvertFrom-LedgerMemoryText -Bytes ([byte[]]@(0xff,65))) -ceq ([string][char]0xfffd+'A')) 'legacy UTF-8 replacement semantics are preserved'
 $root=Join-Path ([IO.Path]::GetTempPath()) ('ledger-memory-value-'+[guid]::NewGuid().ToString('N'))
 try {
   [void][IO.Directory]::CreateDirectory((Join-Path $root '.orchestrator'))
   Copy-Item (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') (Join-Path $root '.orchestrator')
+  $verifier=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'invoke-heavy-verifier.ps1'),[ref]$null,[ref]$null)
+  $snapshotHelpers=@('Test-SafeFile','Test-SafeDirectory','Test-SamePath','Read-NativeJson','Get-OwnerSnapshot')
+  $snapshotFunctions=@($verifier.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -cin $snapshotHelpers
+  },$true))
+  Check ($snapshotFunctions.Count -eq $snapshotHelpers.Count -and
+    -not (Compare-Object $snapshotHelpers @($snapshotFunctions.Name) -CaseSensitive)) 'exact inert owner-snapshot functions found'
+  $snapshotProgram=[scriptblock]::Create((@('param($lockPath,$ownerPath)')+$snapshotFunctions.Extent.Text+@('Get-OwnerSnapshot')) -join [Environment]::NewLine)
+  $lockFixture=Join-Path $root 'synthetic-owner'
+  [void][IO.Directory]::CreateDirectory($lockFixture)
+  $ownerFixture=Join-Path $lockFixture 'owner.json'
+  $legacy='{"schemaVersion":5,"label":"caf'+[char]0xe9+'"}'
+  $legacyCodec=[Text.UnicodeEncoding]::new($false,$true)
+  [IO.File]::WriteAllBytes($ownerFixture,[byte[]]($legacyCodec.GetPreamble()+$legacyCodec.GetBytes($legacy)))
+  $legacyRead=& $snapshotProgram $lockFixture $ownerFixture
+  Check ($legacyRead.Raw -ceq $legacy -and $legacyRead.Record.schemaVersion -eq 5) 'actual verifier accepts existing legacy owner BOM'
+  $strict='{"schemaVersion":6,"label":"native"}'
+  [IO.File]::WriteAllBytes($ownerFixture,[Text.Encoding]::UTF8.GetBytes($strict))
+  $strictRead=& $snapshotProgram $lockFixture $ownerFixture
+  Check ($strictRead.Raw -ceq $strict -and $strictRead.Record.schemaVersion -eq 6) 'actual verifier accepts strict UTF-8 owner'
+  $bad=[byte[]]([Text.Encoding]::UTF8.GetBytes('{"schemaVersion":6,"label":"')+[byte[]]@(255)+[Text.Encoding]::UTF8.GetBytes('"}'))
+  [IO.File]::WriteAllBytes($ownerFixture,$bad)
+  Check ($null -eq (& $snapshotProgram $lockFixture $ownerFixture)) 'native owner still refuses invalid UTF-8'
+  $otherFixture=Join-Path $root 'synthetic-ledger'
+  [void][IO.Directory]::CreateDirectory($otherFixture)
+  $ledgerInput=Join-Path $otherFixture 'dispatch-log.jsonl'
+  [IO.File]::WriteAllBytes($ledgerInput,[Text.Encoding]::UTF8.GetBytes($legacy))
+  Check ($null -eq (& $snapshotProgram $otherFixture $ledgerInput)) 'owner snapshot still refuses a canonical ledger leaf'
   foreach($bytes in @([byte[]]@(),[byte[]]@(7),[byte[]]@(0,255,13,10,239,187,191))){
     $stream=[IO.MemoryStream]::new()
     try {
@@ -66,6 +107,18 @@ public class LedgerMemoryValueSpoof : MemoryStream {
   & git -C $root add reader.ps1 .orchestrator/dispatch-ledger-reader.psm1
   & git -C $root -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -qm memory-value
   Check ($LASTEXITCODE -eq 0) 'synthetic census HEAD'
+  $ownerPath='.orchestrator/dispatch-ledger-reader.psm1'
+  $ownerText=[IO.File]::ReadAllText((Join-Path $root $ownerPath))
+  $closed=@((Get-LedgerReaderCensus -Root $root).rows|Where-Object role -CEQ 'memory-decoder')
+  Check ($closed.Count -eq 1 -and $closed[0].path -ceq $ownerPath -and $closed[0].handled -and -not $closed[0].owner) 'exact buffered decoder is not a native file reader'
+  $decoderOperand='[IO.MemoryStream]::new($Bytes, $false), [Text.Encoding]::UTF8, $true'
+  Check ($ownerText.Contains($decoderOperand)) 'buffered decoder file mutant has an exact anchor'
+  $fileDecoder=$ownerText.Replace($decoderOperand,'''dispatch-log.jsonl'', [Text.Encoding]::UTF8, $true')
+  $changed=Get-LedgerReaderCensus -Root $root -SourceOverride @{$ownerPath=$fileDecoder}
+  Check (-not @($changed.rows|Where-Object role -CEQ 'memory-decoder').Count -and
+    @($changed.violations|Where-Object family -CEQ 'StreamReader').Count -eq 1) 'a file constructor cannot inherit the buffered decoder classification'
+  $duplicates=Get-LedgerReaderCensus -Root $root -SourceOverride @{'reader.ps1'='function global:ConvertFrom-LedgerMemoryText { param($Bytes) return "unexpected" }'}
+  Check (-not @($duplicates.rows|Where-Object role -CEQ 'memory-decoder').Count) 'duplicate scoped decoder does not inherit the closed proof'
   $import='Import-Module (Join-Path $PSScriptRoot ''.orchestrator/dispatch-ledger-reader.psm1'') -Global -DisableNameChecking'
   $copy='$bytes=dispatch-ledger-reader\Get-LedgerMemoryBytes -Stream $buffer'
   $decode='$reader=[IO.StreamReader]::new([IO.MemoryStream]::new($bytes,$false),[Text.Encoding]::UTF8,$true)'
