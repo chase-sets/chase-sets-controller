@@ -20,6 +20,54 @@ function Open-DispatchLedgerReadStream([string]$Path) {
   return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
 }
 
+function Open-DispatchLedgerLockedStream([string]$Path,[switch]$Writable) {
+  if ($Writable) { return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::Read) }
+  return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+}
+
+function Test-DispatchLedgerTailBytes($Stream,[string]$Raw,[long]$ByteLength) {
+  $tail=[byte[]]::new([int][Math]::Min($ByteLength + 2,$Stream.Length))
+  [void]$Stream.Seek(-$tail.Length,[IO.SeekOrigin]::End)
+  $Stream.ReadExactly($tail)
+  $text=[Text.UTF8Encoding]::new($false).GetString($tail)
+  return ($text.EndsWith($Raw + "`n",[StringComparison]::Ordinal) -or
+    $text.EndsWith($Raw + "`r`n",[StringComparison]::Ordinal))
+}
+
+# Landing calls these inside its existing orchestration log writer lock. Keep
+# same-handle checks and no-create/read-sharing semantics out of the reducers.
+function Test-DispatchLedgerLockedTail([string]$Path,[long]$Length,[string]$Raw,[long]$ByteLength) {
+  $stream=Open-DispatchLedgerLockedStream -Path $Path
+  try { return ($stream.Length -eq $Length -and (Test-DispatchLedgerTailBytes $stream $Raw $ByteLength)) }
+  finally { $stream.Dispose() }
+}
+
+function Test-DispatchLedgerBytesAt($Stream,[long]$Offset,[byte[]]$Expected) {
+  if ($Stream.Seek($Offset,[IO.SeekOrigin]::Begin) -ne $Offset) { return $false }
+  $actual=[byte[]]::new($Expected.Length)
+  $Stream.ReadExactly($actual)
+  return [Convert]::ToHexString($actual) -ceq [Convert]::ToHexString($Expected)
+}
+
+function Confirm-DispatchLedgerLockedAppend([string]$Path,[long]$Offset,[byte[]]$Expected) {
+  $stream=Open-DispatchLedgerLockedStream -Path $Path
+  try { return ($stream.Length -eq ($Offset + $Expected.Length) -and (Test-DispatchLedgerBytesAt $stream $Offset $Expected)) }
+  finally { $stream.Dispose() }
+}
+
+function Add-DispatchLedgerLockedReceipt([string]$Path,[byte[]]$Bytes,[switch]$RequireTail,[long]$ExpectedLength,[string]$Raw,[long]$ByteLength) {
+  $stream=Open-DispatchLedgerLockedStream -Path $Path -Writable
+  try {
+    $length=$stream.Length
+    if ($length -le 0 -or $stream.Seek(-1,[IO.SeekOrigin]::End) -ne ($length - 1) -or $stream.ReadByte() -ne 10) { return $false }
+    if ($RequireTail -and ($length -ne $ExpectedLength -or -not (Test-DispatchLedgerTailBytes $stream $Raw $ByteLength))) { return $false }
+    $stream.Position=$length
+    $stream.Write($Bytes,0,$Bytes.Length)
+    $stream.Flush($true)
+    return (Test-DispatchLedgerBytesAt $stream $length $Bytes)
+  } finally { $stream.Dispose() }
+}
+
 function Initialize-DispatchHistoryStream {
   if ('DispatchHistoryStreaming.ReaderV1' -as [type]) { return }
   $gate=[string]::Intern('DispatchHistoryStreaming.ReaderV1 initialization')
@@ -370,4 +418,4 @@ function ConvertFrom-LedgerMemoryText {
   try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
-Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Get-NonDispatchLedgerPath,Get-NonDispatchLedgerStream,Get-LedgerMemoryBytes,ConvertFrom-LedgerMemoryText,Read-DispatchLedgerSnapshot,Read-DispatchLedgerLines,Read-DispatchLedgerBytes,Read-DispatchCountHistory
+Export-ModuleMember -Function Assert-NonDispatchLedgerPath,Get-NonDispatchLedgerPath,Get-NonDispatchLedgerStream,Get-LedgerMemoryBytes,ConvertFrom-LedgerMemoryText,Read-DispatchLedgerSnapshot,Read-DispatchLedgerLines,Read-DispatchLedgerBytes,Read-DispatchCountHistory,Test-DispatchLedgerLockedTail,Confirm-DispatchLedgerLockedAppend,Add-DispatchLedgerLockedReceipt

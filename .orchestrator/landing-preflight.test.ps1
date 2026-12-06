@@ -1551,7 +1551,7 @@ foreach ($functionName in @(
     "Get-FrontierIssueLabels", "Get-FrontierIssueBlockers", "Get-FrontierClosure",
     "Get-FrontierPullRequestFiles", "Get-FrontierOpenPullRequests", "Get-StandingNativeField", "Get-FrontierConfiguration",
     "Get-RepairQueueSourceBinding", "Get-RepairQueueTimeline", "ConvertTo-RepairMergeGroupRun",
-    "Save-ConfirmedQueueSource", "Test-ExactHistoryTail",
+    "Save-ConfirmedQueueSource",
     "Get-RepairMergeGroupRuns", "Join-RepairQueueWorkflowHistory", "Get-RepairFailedStepWindow", "Get-RepairFailedJobInventory",
     "Get-RepairQueueWorkflowHistory", "Test-RepairQueueHistorySource", "Test-RepairQueueBindingShape", "Get-RepairQueueLedgerBindings",
     "ConvertTo-RepairQueueSourceBinding", "Get-PipelineBreakerObservation", "Test-StandingRepairClearHistory",

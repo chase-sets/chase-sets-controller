@@ -1828,23 +1828,10 @@ function Invoke-StandingRepairReservation(
       if ($bytes.Length -gt ($MaxBytes - $originalLength) -or $history.rows[-1].line -ge $MaxRows) {
         return [ordered]@{ reserved = $false; reason = 'HISTORY_TRUNCATED' }
       }
-      $inputStream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-      try {
-        # The reader skips blank lines. Require the last decoded row to be the
-        # physical tail so its line number is also the append budget boundary.
-        $tailLength = $history.rows[-1].byteLength + 2
-        $tail = [byte[]]::new([int][Math]::Min($tailLength, $originalLength))
-        if ($inputStream.Length -ne $originalLength) {
-          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' }
-        }
-        [void]$inputStream.Seek(-$tail.Length, [IO.SeekOrigin]::End)
-        $inputStream.ReadExactly($tail)
-        $tailText = $encoding.GetString($tail)
-        if (-not ($tailText.EndsWith($history.rows[-1].raw + "`n", [StringComparison]::Ordinal) -or
-            $tailText.EndsWith($history.rows[-1].raw + "`r`n", [StringComparison]::Ordinal))) {
-          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' }
-        }
-      } finally { $inputStream.Dispose() }
+      # The last parsed row must also be the physical append budget boundary.
+      if (-not (dispatch-ledger-reader\Test-DispatchLedgerLockedTail -Path $path -Length $originalLength -Raw $history.rows[-1].raw -ByteLength $history.rows[-1].byteLength)) {
+        return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' }
+      }
       $stream = Open-OrchestrationLogAppendStream -Path $path
       try {
         if ($stream.Length -ne $originalLength) {
@@ -1853,18 +1840,9 @@ function Invoke-StandingRepairReservation(
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush($true)
       } finally { $stream.Dispose() }
-      $reread = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-      try {
-        $actual = [byte[]]::new($bytes.Length)
-        if ($reread.Length -ne ($originalLength + $bytes.Length) -or
-            $reread.Seek($originalLength, [IO.SeekOrigin]::Begin) -ne $originalLength) {
-          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_UNCONFIRMED' }
-        }
-        $reread.ReadExactly($actual)
-        if ([Convert]::ToHexString($actual) -cne [Convert]::ToHexString($bytes)) {
-          return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_UNCONFIRMED' }
-        }
-      } finally { $reread.Dispose() }
+      if (-not (dispatch-ledger-reader\Confirm-DispatchLedgerLockedAppend -Path $path -Offset $originalLength -Expected $bytes)) {
+        return [ordered]@{ reserved = $false; reason = 'REPAIR_RESERVATION_UNCONFIRMED' }
+      }
       [ordered]@{ reserved = $true; reason = 'STANDING_CIRCUIT_REPAIR'; record = $record }
     }
   } catch {
@@ -2157,15 +2135,6 @@ fragment BindingEntry on MergeQueueEntry{
   $second
 }
 
-function Test-ExactHistoryTail($Stream, $Row) {
-  $tail = [byte[]]::new([int][Math]::Min($Row.byteLength + 2, $Stream.Length))
-  [void]$Stream.Seek(-$tail.Length, [IO.SeekOrigin]::End)
-  $Stream.ReadExactly($tail)
-  $text = [Text.UTF8Encoding]::new($false).GetString($tail)
-  $text.EndsWith($Row.raw + "`n", [StringComparison]::Ordinal) -or
-    $text.EndsWith($Row.raw + "`r`n", [StringComparison]::Ordinal)
-}
-
 function Save-ConfirmedQueueSource($Pull, $MutationResult, [string]$StandingGroup = '', $Reservation) {
   if ($Action -cne 'Apply' -or $MutationDisabled -or $ControllerCandidate -or
       (-not $fixtureScenario -and $GhCommand -cne 'gh') -or $Repository -cne 'chase-sets/chase-sets' -or
@@ -2206,23 +2175,11 @@ function Save-ConfirmedQueueSource($Pull, $MutationResult, [string]$StandingGrou
           return 'UNAVAILABLE'
         }
       }
-      # Never create a replacement ledger, join an unterminated row, or
-      # release exclusivity between checking the boundary and writing.
-      $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
-      try {
-        $length = $stream.Length
-        if ($length -le 0 -or $stream.Seek(-1, [IO.SeekOrigin]::End) -ne ($length - 1) -or
-            $stream.ReadByte() -ne 10) { return 'UNAVAILABLE' }
-        if ($StandingGroup -and ($length -ne $before.audit.bytes -or
-            -not (Test-ExactHistoryTail $stream $before.rows[-1]))) { return 'UNAVAILABLE' }
-        $stream.Position = $length
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Flush($true)
-        $stream.Position = $length
-        $actual = [byte[]]::new($bytes.Length)
-        $stream.ReadExactly($actual)
-        if ([Convert]::ToHexString($actual) -cne [Convert]::ToHexString($bytes)) { return 'UNAVAILABLE' }
-      } finally { $stream.Dispose() }
+      $tail=@{}
+      if ($StandingGroup) {
+        $tail=@{RequireTail=$true;ExpectedLength=$before.audit.bytes;Raw=$before.rows[-1].raw;ByteLength=$before.rows[-1].byteLength}
+      }
+      if (-not (dispatch-ledger-reader\Add-DispatchLedgerLockedReceipt -Path $path -Bytes $bytes @tail)) { return 'UNAVAILABLE' }
       if ($StandingGroup) {
         $after = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes -RequireTerminated
         $bound = Get-RepairQueueLedgerBindings $after $Pr $Pull.id $Pull.head

@@ -80,7 +80,54 @@ try {
     [IO.File]::AppendAllText($ledger,"three`n")
     Check ([IO.File]::ReadAllText($ledger) -ceq "one`ntwo`nthree`n") 'two appends succeed while actual owner streams held'
   } finally {foreach($stream in $streams){$stream.Dispose()}}
-  "PASS owner factory checks=$checks mutants=$($cases.Count) sibling=REFUSED moved=REFUSED nativeReaders=2 appends=2; not global census qualification"
+  $locked=@($actual.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-DispatchLedgerLockedStream'},$true))
+  Check ($locked.Count -eq 1) 'one transaction-only native factory'
+  $lockedSource=$locked[0].Extent.Text
+  $lockedCases=[ordered]@{
+    canonical=$lockedSource
+    widenedShare=$lockedSource.Replace('[IO.FileShare]::Read)','[IO.FileShare]::ReadWrite)')
+    create=$lockedSource.Replace('[IO.FileMode]::Open','[IO.FileMode]::OpenOrCreate')
+    rebound=$lockedSource.Replace('::Open($Path,','::Open($Other,')
+    duplicate=$lockedSource+"`n"+'function script:Open-DispatchLedgerLockedStream([string]$Path,[switch]$Writable) { return $null }'
+  }
+  foreach($name in $lockedCases.Keys){
+    $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$path=$lockedCases[$name]}
+    $sites=@($c.rows|Where-Object family -CEQ 'IO.File.Open')
+    if($name -ceq 'canonical'){
+      Check ($sites.Count -eq 2 -and @($sites|Where-Object {$_.owner -and $_.handled -and $_.authority -ceq 'dispatch'}).Count -eq 2) 'exact transaction opens bound to owner'
+    }else{
+      Check ($lockedCases[$name] -cne $lockedSource -and $sites.Count -eq 2 -and @($sites|Where-Object {$_.owner -or $_.handled}).Count -eq 0) "transaction factory control refused: $name"
+    }
+  }
+  Import-Module (Join-Path $PSScriptRoot 'orchestration-log-lock.psm1') -Force
+  Invoke-WithOrchestrationLogLock -Root $root -Body {
+    $utf8=[Text.UTF8Encoding]::new($false)
+    $raw='{"kind":"synthetic"}'
+    $rawSize=$utf8.GetByteCount($raw)
+    $bytes=$utf8.GetBytes('{"kind":"synthetic-receipt"}'+"`n")
+    $other=[byte[]]$bytes.Clone();$other[1]=0x21
+    $missing=Join-Path $root 'missing.jsonl'
+    $failure=$false
+    try {$null=Add-DispatchLedgerLockedReceipt -Path $missing -Bytes $bytes}catch{$failure=$true}
+    Check ($failure -and -not [IO.File]::Exists($missing)) 'receipt refuses without creating a ledger'
+    foreach($ending in @("`n","`r`n")){
+      $prefix='{}'+$ending+$raw+$ending
+      [IO.File]::WriteAllText($ledger,$prefix,$utf8)
+      $size=$utf8.GetByteCount($prefix)
+      Check (Test-DispatchLedgerLockedTail -Path $ledger -Length $size -Raw $raw -ByteLength $rawSize) 'stored physical LF or CRLF tail matches'
+      Check (-not (Test-DispatchLedgerLockedTail -Path $ledger -Length ($size+1) -Raw $raw -ByteLength $rawSize)) 'changed extent refuses'
+      Check (-not (Add-DispatchLedgerLockedReceipt -Path $ledger -Bytes $bytes -RequireTail -ExpectedLength $size -Raw ($raw.Replace('kind','type')) -ByteLength $rawSize) -and
+        [IO.File]::ReadAllText($ledger) -ceq $prefix) 'same-length tail drift refuses before write'
+      Check (Add-DispatchLedgerLockedReceipt -Path $ledger -Bytes $bytes -RequireTail -ExpectedLength $size -Raw $raw -ByteLength $rawSize) 'exact receipt write and readback pass'
+      Check ((Confirm-DispatchLedgerLockedAppend -Path $ledger -Offset $size -Expected $bytes) -and
+        -not (Confirm-DispatchLedgerLockedAppend -Path $ledger -Offset $size -Expected $other)) 'durable readback refuses same-length changed bytes'
+      Check (-not (Add-DispatchLedgerLockedReceipt -Path $ledger -Bytes $bytes -RequireTail -ExpectedLength $size -Raw $raw -ByteLength $rawSize) -and
+        [IO.File]::ReadAllText($ledger) -ceq ($prefix+$utf8.GetString($bytes))) 'same expected prefix cannot produce a second receipt'
+    }
+    [IO.File]::WriteAllText($ledger,$raw,$utf8)
+    Check (-not (Add-DispatchLedgerLockedReceipt -Path $ledger -Bytes $bytes) -and [IO.File]::ReadAllText($ledger) -ceq $raw) 'unterminated legacy tail cannot be joined'
+  }
+  "PASS owner factory checks=$checks mutants=$($cases.Count) lockedCases=$($lockedCases.Count); not global census qualification"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or (Split-Path -Leaf $full) -cnotlike 'ledger-owner-factory-*'){throw 'unsafe fixture cleanup'}

@@ -576,6 +576,28 @@ function Get-LedgerReaderCensus {
       }
     }
   }
+  # The transaction-only factory retains the existing read/write and share
+  # distinction. Its exact tracked body, not any native open in this file,
+  # earns ownership. A changed or second definition remains a finding.
+  $lockedFactoryOpens=@()
+  $lockedFactories=@(foreach ($name in $functions.Keys) {
+    if (($name -split ':')[-1] -ieq 'Open-DispatchLedgerLockedStream') { $functions[$name] }
+  })
+  if ($lockedFactories.Count -eq 1) {
+    $target=$lockedFactories[0]
+    $expected=@'
+function Open-DispatchLedgerLockedStream([string]$Path,[switch]$Writable) {
+  if ($Writable) { return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::Read) }
+  return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+}
+'@
+    $expectedAst=[Management.Automation.Language.Parser]::ParseInput($expected,[ref]$tokens,[ref]$errors)
+    if ($target.unit.path -ceq '.orchestrator/dispatch-ledger-reader.psm1' -and
+        $target.node.Parent -eq $target.unit.ast.EndBlock -and -not $target.unit.traps.Count -and
+        (TokenShape $target.node) -ceq (TokenShape $expectedAst.EndBlock.Statements[0])) {
+      $lockedFactoryOpens=@(Find-LedgerCensusAst $target.node.Body ([Management.Automation.Language.InvokeMemberExpressionAst]))
+    }
+  }
   # A guard name alone earns no census credit. Bind the actual owner's
   # fail-closed body and an unconditional import of that tracked module.
   $nonDispatchGuardValid=$false
@@ -968,7 +990,7 @@ function ConvertFrom-LedgerMemoryText {
             if ($writeMode -or $writeAccess) { $role='writer' }
           }
         } else { $role='unclassified';$unknown=$true }
-        $owner=$null -ne $factoryOpen -and $node -eq $factoryOpen
+        $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens
       } elseif ($node -is [Management.Automation.Language.CommandAst]) {
         $name=CommandName $node $unit
         if ($name -in $contentNames) { $family='Get-Content';$role='reader' }
