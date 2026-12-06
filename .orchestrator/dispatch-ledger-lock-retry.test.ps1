@@ -3,10 +3,12 @@ param(
   [string]$Revision = '',
   [ValidateSet('', 'no-retry', 'reader-share')][string]$Mutant = '',
   [ValidateSet('all', 'transient', 'exhausted', 'non-sharing', 'reader-prefix', 'reader-contention', 'forced-sharing')][string]$Scenario = 'all',
-  [string]$EvidenceRoot = ''
+  [string]$EvidenceRoot = '',
+  [switch]$LargeContention
 )
 
 $ErrorActionPreference = 'Stop'
+if ($LargeContention -and $Scenario -ne 'reader-contention') { throw '-LargeContention requires -Scenario reader-contention' }
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('synthetic-8604-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
@@ -252,14 +254,33 @@ exit 0
     # substitute stream-only reader. Both readers stay open across BOTH writes.
     $ledger=Join-Path $root 'held-dispatch-log.jsonl';$release=Join-Path $root 'reader-release'
     Write-TestFile $ledger "{`"kind`":`"dispatch`",`"issue`":1}`n"
+    $seedRows=1
+    $readerWaitMs=10000
+    $readerStartupSeconds=30
+    $barrierSeconds=180
+    if ($LargeContention) {
+      $seedRows=63700
+      $readerWaitMs=90000
+      $readerStartupSeconds=180
+      $barrierSeconds=360
+      $padding='{"padding":"'+('x'*620)+'"}'
+      $seedWriter=[IO.StreamWriter]::new($ledger,$true,[Text.UTF8Encoding]::new($false),65536)
+      try {
+        for ($row=1; $row -lt $seedRows; $row++) { $seedWriter.Write($padding);$seedWriter.Write("`n") }
+      } finally { $seedWriter.Dispose() }
+    }
     $initialLength=(Get-Item -LiteralPath $ledger).Length
+    if ($LargeContention) { Assert-Retry ($initialLength -gt 33554432 -and $seedRows -gt 50000) 'contention fixture did not cross both released limits' }
+    $initialHash=(Get-FileHash -LiteralPath $ledger -Algorithm SHA256).Hash.ToLowerInvariant()
     # Exercise the available store, not a second implementation of cache state.
     # One held owner resumes the stored prefix; the other is a cold owner.
     $checkpointModule=Join-Path $scripts 'dispatch-history-checkpoint.psm1'
     Import-Module $checkpointModule -Force -DisableNameChecking
     $seedHistory=Read-DispatchCountHistory -Path $ledger
+    Assert-Retry ($seedHistory.complete -and $seedHistory.snapshotLines -eq $seedRows -and $seedHistory.snapshotHash -ceq $initialHash) 'contention checkpoint seed was not the complete original file'
     $publication=Publish-DispatchHistoryCheckpoint -Path $ledger -History $seedHistory
     Assert-Retry $publication.published 'contention fixture checkpoint seed was not published'
+    $seedHistory=$null
     $readers=[Collections.Generic.List[object]]::new()
     $writer=$null
     $captures=@();$heldAtStart=0;$heldAtPersistence=0;$completeCursors=0
@@ -268,6 +289,7 @@ exit 0
     $receipts=Join-Path $EvidenceRoot 'reader-contention.receipts.txt'
     $writerAttempt=Join-Path $root 'reader-contention-attempt.txt'
     Write-TestFile $receipts ''
+    $startup=[Diagnostics.Stopwatch]::StartNew()
     try {
       foreach ($index in 1..2) {
         $directory=Join-Path $root "reader-$index";[void][IO.Directory]::CreateDirectory($directory)
@@ -276,14 +298,14 @@ exit 0
         $needle='$reader=[DispatchHistoryStreaming.ReaderV1]::new($stream,$length,$prefixLength)'
         Assert-Retry (($source.Split([string[]]@($needle),[StringSplitOptions]::None).Count-1) -eq 1) 'held-open captured streaming owner seam is not unique'
         $pause=@'
-[IO.File]::WriteAllText('__MARKER__', (@{length=$length;readerType=$reader.GetType().FullName;handleOpen=(-not $stream.SafeFileHandle.IsClosed)} | ConvertTo-Json))
-$deadline=[datetime]::UtcNow.AddSeconds(180)
+[IO.File]::WriteAllText('__MARKER__', (@{length=$length;prefixLength=$prefixLength;readerType=$reader.GetType().FullName;handleOpen=(-not $stream.SafeFileHandle.IsClosed)} | ConvertTo-Json))
+$deadline=[datetime]::UtcNow.AddSeconds(__BARRIER_SECONDS__)
 while (-not [IO.File]::Exists('__RELEASE__')) {
   if ([datetime]::UtcNow -ge $deadline) { throw 'reader barrier expired' }
   [Threading.Thread]::Sleep(10)
 }
 '@
-        $pause=$pause.Replace('__MARKER__',$marker.Replace("'","''")).Replace('__RELEASE__',$release.Replace("'","''"))
+        $pause=$pause.Replace('__MARKER__',$marker.Replace("'","''")).Replace('__RELEASE__',$release.Replace("'","''")).Replace('__BARRIER_SECONDS__',[string]$barrierSeconds)
         Write-TestFile $copy ($source.Replace($needle,$needle+"`n"+$pause))
         $checkpointCopy=Join-Path $directory 'dispatch-history-checkpoint.psm1'
         [IO.File]::Copy($checkpointModule,$checkpointCopy)
@@ -297,16 +319,17 @@ while (-not [IO.File]::Exists('__RELEASE__')) {
             Read-DispatchCountHistory -Path $path -PrefixHistory $stored.checkpoint
           } else { Import-Module $module -Force; Read-DispatchCountHistory -Path $path }
         }).AddArgument($copy).AddArgument($ledger).AddArgument($checkpointCopy).AddArgument(($index -eq 2))
-        $pending=$shell.BeginInvoke();$readers.Add(@{shell=$shell;pending=$pending;marker=$marker;module=$copy})
+        $pending=$shell.BeginInvoke();$readers.Add(@{shell=$shell;pending=$pending;marker=$marker;expectedPrefixLength=$(if ($index -eq 2) { $initialLength } else { 0L })})
       }
-      $deadline=[datetime]::UtcNow.AddSeconds(30)
+      $deadline=[datetime]::UtcNow.AddSeconds($readerStartupSeconds)
       while (@($readers | Where-Object { -not [IO.File]::Exists($_.marker) }).Count -and [datetime]::UtcNow -lt $deadline) { [Threading.Thread]::Sleep(10) }
+      $startup.Stop()
       $heldAtStart=@($readers | Where-Object { [IO.File]::Exists($_.marker) -and -not $_.pending.IsCompleted }).Count
-      Assert-Retry ($heldAtStart -eq 2) 'N=2 full readers not genuinely held open'
+      Assert-Retry ($heldAtStart -eq 2) "N=2 full readers not genuinely held open: observed=$heldAtStart startupMs=$($startup.ElapsedMilliseconds)"
       foreach ($reader in $readers) {
         $capture=[IO.File]::ReadAllText($reader.marker) | ConvertFrom-Json
         $captures+=$capture
-        Assert-Retry ($capture.length -eq $initialLength -and $capture.handleOpen -and $capture.readerType -ceq 'DispatchHistoryStreaming.ReaderV1') 'reader barrier did not capture the actual open streaming owner'
+        Assert-Retry ($capture.length -eq $initialLength -and $capture.prefixLength -eq $reader.expectedPrefixLength -and $capture.handleOpen -and $capture.readerType -ceq 'DispatchHistoryStreaming.ReaderV1') 'reader barrier did not capture the expected open streaming owner and prefix'
       }
       Assert-Retry ((Get-TestRetryCount $ledger) -eq 0) 'contention counter not initially zero'
       $writer=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru `
@@ -325,24 +348,28 @@ while (-not [IO.File]::Exists('__RELEASE__')) {
       Assert-Retry ($heldAtPersistence -eq 2) 'readers released before append completion'
       Assert-Retry (-not [IO.File]::Exists($release)) 'reader barrier released before persistence'
       Assert-Retry ([IO.File]::ReadAllLines($receipts).Count -eq 2) 'actual log-event append calls did not both return'
-      $persisted=@(Get-Content -LiteralPath $ledger | ConvertFrom-Json -DateKind String)
-      Assert-Retry (($persisted.issue -join ',') -ceq '1,2,3') 'both actual appends were not persisted while readers held open'
+      $persisted=@(Get-Content -LiteralPath $ledger -Tail 2 | ConvertFrom-Json -DateKind String)
+      Assert-Retry (($persisted.issue -join ',') -ceq '2,3') 'both actual appends were not persisted while readers held open'
       Assert-Retry ((Get-TestRetryCount $ledger) -eq 0) 'shared streaming readers caused actual append sharing retries'
+      $finalLength=(Get-Item -LiteralPath $ledger).Length
+      $finalHash=(Get-FileHash -LiteralPath $ledger -Algorithm SHA256).Hash.ToLowerInvariant()
       Write-TestFile $release 'release after both persisted appends'
       foreach ($reader in $readers) {
-        Assert-Retry ($reader.pending.AsyncWaitHandle.WaitOne(10000)) 'full reader failed to complete'
+        Assert-Retry ($reader.pending.AsyncWaitHandle.WaitOne($readerWaitMs)) 'full reader failed to complete'
         $history=@($reader.shell.EndInvoke($reader.pending))[-1]
-        Assert-Retry (-not $reader.shell.HadErrors -and $history.complete -and $history.cursor -eq $initialLength -and $history.rows.Count -eq 1) 'held reader returned torn/incomplete captured prefix'
+        Assert-Retry (-not $reader.shell.HadErrors -and $history.complete -and $history.cursor -eq $initialLength -and $history.rows.Count -eq $seedRows -and $history.snapshotHash -ceq $initialHash) 'held reader returned torn/incomplete captured prefix'
+        $history=$null
         $reader.shell.Commands.Clear()
         [void]$reader.shell.AddScript({param($path) Read-DispatchCountHistory -Path $path}).AddArgument($ledger)
         $reader.pending=$reader.shell.BeginInvoke()
-        Assert-Retry ($reader.pending.AsyncWaitHandle.WaitOne(10000)) 'final reader exceeded bounded worker wait'
+        Assert-Retry ($reader.pending.AsyncWaitHandle.WaitOne($readerWaitMs)) 'final reader exceeded bounded worker wait'
         $final=@($reader.shell.EndInvoke($reader.pending))[-1]
-        Assert-Retry ($final.complete -and $final.rows.Count -eq 3 -and $final.cursor -eq (Get-Item -LiteralPath $ledger).Length -and -not $final.partialTrailingRow) 'reader final cursor omitted persisted append'
-        Assert-Retry ((@($final.rows | ForEach-Object { $_.value.issue }) -join ',') -ceq '1,2,3') 'append lost or duplicated'
+        Assert-Retry (-not $reader.shell.HadErrors -and $final.complete -and $final.rows.Count -eq ($seedRows+2) -and $final.cursor -eq $finalLength -and $final.snapshotHash -ceq $finalHash -and -not $final.partialTrailingRow) 'reader final cursor omitted persisted append'
+        Assert-Retry ($final.rows[0].value.issue -eq 1 -and $final.rows[-2].value.issue -eq 2 -and $final.rows[-1].value.issue -eq 3) 'append lost or duplicated'
+        $final=$null
         $completeCursors++
       }
-      Write-Output "PASS reader-contention heldFullReaders=$heldAtPersistence streamingOwner=ReaderV1 checkpointReaders=1 appends=2 persisted=2 completeCursors=$completeCursors exit=$($writer.ExitCode) appendSharingRetries=$(Get-TestRetryCount $ledger) timingGate=none"
+      Write-Output "PASS reader-contention heldFullReaders=$heldAtPersistence streamingOwner=ReaderV1 checkpointReaders=1 appends=2 persisted=2 completeCursors=$completeCursors exit=$($writer.ExitCode) appendSharingRetries=$(Get-TestRetryCount $ledger) seedRows=$seedRows seedBytes=$initialLength startupMs=$($startup.ElapsedMilliseconds) timingGate=none"
     } finally {
       Write-TestFile $release 'release on failure'
       if ($writer) {
