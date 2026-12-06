@@ -1305,7 +1305,8 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
 $diagnosticPath=Join-Path $PSScriptRoot 'diagnostic-admission.test.ps1'
 $diagnosticSource=[IO.File]::ReadAllText($diagnosticPath).Replace("`r`n","`n")
 $diagnosticOriginal=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','06ae137fe8864951e9f61196062365ca3d39cedf'))).Replace("`r`n","`n")
-$diagnosticParameter='  [string]$Part = ' + "'',`n"
+$diagnosticParameterAnchor='  [ValidateSet(''All'',''Admission'',''Protocol'',''Cutoff'',''MissingWork'')][string]$CostPart = ''All'''
+$diagnosticRouteAnchor='$ErrorActionPreference = ''Stop''' + "`n"
 $diagnosticRoute=@'
 . (Join-Path $PSScriptRoot 'suite-parts.ps1')
 Assert-SuiteSelection $Part @('cost-attribution','existing-admission') $PSBoundParameters @('CostAttributionOnly','ExistingAdmissionOnly','JsonCensusOnly','CostPart')
@@ -1313,15 +1314,33 @@ if ($Part -ceq 'cost-attribution') { $CostAttributionOnly = $true }
 if ($Part -ceq 'existing-admission') { $ExistingAdmissionOnly = $true }
 '@
 $diagnosticRoute=$diagnosticRoute.Replace("`r`n","`n") + "`n"
+foreach ($anchor in @($diagnosticParameterAnchor,$diagnosticRouteAnchor)) {
+  Assert-Ci ([regex]::Matches($diagnosticOriginal,[regex]::Escape($anchor)).Count -eq 1) 'diagnostic split anchor must occur exactly once in the original'
+}
+$diagnosticExpected=$diagnosticOriginal.Replace($diagnosticParameterAnchor,($diagnosticParameterAnchor + ",`n  [string]" + '$Part' + " = ''")).Replace($diagnosticRouteAnchor,($diagnosticRouteAnchor+$diagnosticRoute))
 function Assert-DiagnosticPartConservation([string]$Source) {
-  foreach ($insert in @($diagnosticParameter,$diagnosticRoute)) {
-    Assert-Ci ([regex]::Matches($Source,[regex]::Escape($insert)).Count -eq 1) 'missing, duplicate or changed diagnostic parts route'
-    $Source=$Source.Replace($insert,'')
-  }
-  Assert-Ci ($Source -ceq $diagnosticOriginal) 'diagnostic part split changed the original proof or fixture'
+  Assert-Ci ($Source -ceq $diagnosticExpected) 'diagnostic part split moved its selector or changed the original proof or fixture'
 }
 Assert-DiagnosticPartConservation $diagnosticSource
 Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace('$CostAttributionOnly = $true','$ExistingAdmissionOnly = $true')) }
 Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace($diagnosticRoute,$diagnosticRoute+$diagnosticRoute)) }
+Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace($diagnosticRoute,'')+$diagnosticRoute) }
 Refuses-Coverage { Assert-DiagnosticPartConservation ($diagnosticSource.Replace('  Test-IgnoredChromiumPackage' + "`n",'')) }
-Write-Output 'PASS diagnostic split conservation: existing and cost parts route to original entrypoints, proof/mutant bodies unchanged; misrouted, duplicated and dropped controls refused'
+
+# The conserved prefix runs the real binder and selector before any fixture work.
+$diagnosticFixtureStart=$diagnosticSource.IndexOf('$guard = Join-Path',[StringComparison]::Ordinal)
+Assert-Ci ($diagnosticFixtureStart -gt 0) 'diagnostic fixture boundary missing'
+$diagnosticProbe=[scriptblock]::Create($diagnosticSource.Substring(0,$diagnosticFixtureStart).Replace('. (Join-Path $PSScriptRoot ''suite-parts.ps1'')','. (Join-Path $diagnosticHelperRoot ''suite-parts.ps1'')') +
+  '[pscustomobject]@{cost=[bool]$CostAttributionOnly;existing=[bool]$ExistingAdmissionOnly;census=[bool]$JsonCensusOnly;costPart=$CostPart}')
+$diagnosticHelperRoot=$PSScriptRoot
+$legacyCost=& $diagnosticProbe -CostAttributionOnly Admission
+$legacyFull=& $diagnosticProbe All
+$namedCost=& $diagnosticProbe -Part cost-attribution
+$namedExisting=& $diagnosticProbe -Part existing-admission
+Assert-Ci ($legacyCost.cost -and -not $legacyCost.existing -and -not $legacyCost.census -and $legacyCost.costPart -ceq 'Admission') 'legacy positional cost focus changed'
+Assert-Ci (-not $legacyFull.cost -and -not $legacyFull.existing -and -not $legacyFull.census -and $legacyFull.costPart -ceq 'All') 'legacy positional whole focus changed'
+Assert-Ci ($namedCost.cost -and -not $namedCost.existing -and -not $namedCost.census -and $namedCost.costPart -ceq 'All') 'hosted cost part binding changed'
+Assert-Ci (-not $namedExisting.cost -and $namedExisting.existing -and -not $namedExisting.census) 'hosted existing part binding changed'
+Refuses-Coverage { & $diagnosticProbe -Part cost-attribution -CostPart All }
+Refuses-Coverage { & $diagnosticProbe -Part existing-admission -CostAttributionOnly:$false }
+Write-Output 'PASS diagnostic split conservation and binding: original bodies, positional and named routes preserved; misrouted, relocated, duplicate, dropped and mixed controls refused'

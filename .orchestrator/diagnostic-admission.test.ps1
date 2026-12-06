@@ -1,10 +1,10 @@
 [CmdletBinding()]
 param(
-  [string]$Part = '',
   [switch]$CostAttributionOnly,
   [switch]$ExistingAdmissionOnly,
   [switch]$JsonCensusOnly,
-  [ValidateSet('All','Admission','Protocol','Cutoff','MissingWork')][string]$CostPart = 'All'
+  [ValidateSet('All','Admission','Protocol','Cutoff','MissingWork')][string]$CostPart = 'All',
+  [string]$Part = ''
 )
 
 $ErrorActionPreference = 'Stop'
