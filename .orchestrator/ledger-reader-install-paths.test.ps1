@@ -122,9 +122,69 @@ try {
   $snapshot=& $module {param($p) Get-ControllerInstallOwnerSnapshot $p} $lockPath
   Check ($snapshot.Raw -ceq $json -and $snapshot.Record.synthetic) 'complete owner snapshot body'
   $claimPath=Join-Path $lockPath 'owner.reclaim.synthetic.json'
-  [IO.File]::Move($ownerPath,$claimPath)
+  $lockAst=$asts['controller-install-lock.psm1']
+  $moves=@($lockAst.FindAll({param($node)
+    $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Expression.Extent.Text -ceq '[IO.File]' -and $node.Member.Value -ceq 'Move'
+  },$true))
+  $restoreArgs=@('$ClaimPath','$ownerPath')
+  $claimArgs=@("(Join-Path `$lockPath 'owner.json')",'$claimPath')
+  $guard={param($argument) "(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $argument)"}
+  Check ($moves.Count -eq 2) 'exact installer move census'
+  for($index=0;$index -lt 2;$index++){
+    $argsForMove=if($index -eq 0){$restoreArgs}else{$claimArgs}
+    $native=$moves[$index]
+    $moveGuards=@($argsForMove | ForEach-Object {& $guard $_})
+    Check ($native.Arguments.Count -eq 2 -and $native.Arguments[0].Extent.Text -ceq $moveGuards[0] -and
+      $native.Arguments[1].Extent.Text -ceq $moveGuards[1]) "installer move binds both path operands without adding overwrite: $index"
+  }
+  $restore=[scriptblock]::Create('param([string]$ClaimPath,[string]$ownerPath)'+[Environment]::NewLine+$moves[0].Extent.Text)
+  $claim=[scriptblock]::Create('param([string]$lockPath,[string]$claimPath)'+[Environment]::NewLine+$moves[1].Extent.Text)
+  & $claim $lockPath $claimPath
+  Check (-not [IO.File]::Exists($ownerPath) -and [IO.File]::ReadAllText($claimPath) -ceq $json) 'real native claim carries exact synthetic owner bytes'
+  $badRelease=& $module {param($l,$c) Remove-ClaimedOwnerLock $l $c 'wrong expected bytes'} $lockPath $claimPath
+  Check (-not $badRelease -and -not [IO.File]::Exists($claimPath) -and [IO.File]::ReadAllText($ownerPath) -ceq $json) 'refused removal restores the original owner via real rollback move'
+  [IO.File]::WriteAllText($claimPath,'existing')
+  $blocked=$false
+  try {& $claim $lockPath $claimPath}catch{$blocked=$true}
+  Check ($blocked -and [IO.File]::ReadAllText($ownerPath) -ceq $json -and [IO.File]::ReadAllText($claimPath) -ceq 'existing') 'native claim still cannot overwrite an existing claim'
+  $blocked=$false
+  try {& $restore $claimPath $ownerPath}catch{$blocked=$true}
+  Check ($blocked -and [IO.File]::ReadAllText($claimPath) -ceq 'existing' -and [IO.File]::ReadAllText($ownerPath) -ceq $json) 'native rollback still cannot overwrite an existing owner'
+  [IO.File]::Delete($claimPath)
+  foreach($alias in $aliases){
+    $target=Join-Path $root $alias
+    foreach($route in @(@($claim,$lockPath,$target),@($restore,$target,$claimPath),@($restore,$ownerPath,$target))){
+      $failure=''
+      try {& $route[0] $route[1] $route[2]}catch{$failure=$_.Exception.Message}
+      Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and [IO.File]::ReadAllText($ownerPath) -ceq $json -and
+        [IO.File]::ReadAllText($target) -ceq $json -and -not [IO.File]::Exists($claimPath)) "installer claim/rollback refuses alias before move: $alias"
+    }
+  }
+  & $claim $lockPath $claimPath
   $removed=& $module {param($l,$c,$raw) Remove-ClaimedOwnerLock $l $c $raw} $lockPath $claimPath $json
   Check ($removed -and -not [IO.Directory]::Exists($lockPath)) 'complete claimed-owner body reads and removes only synthetic lock'
+
+  $inventoryRoot=Join-Path $root 'move-inventory'
+  [void][IO.Directory]::CreateDirectory((Join-Path $inventoryRoot '.orchestrator'))
+  $tracked='.orchestrator/controller-install-lock.psm1'
+  Copy-Item -LiteralPath (Join-Path $root 'dispatch-ledger-reader.psm1') -Destination (Join-Path $inventoryRoot '.orchestrator')
+  $realImport=$import.Replace(' -Force',' -Global -Force')
+  $fixtures=@($moves[0].Extent.Text,$moves[1].Extent.Text,
+    $moves[0].Extent.Text.Replace((& $guard '$ClaimPath'),'$ClaimPath'),
+    $moves[1].Extent.Text.Replace((& $guard '$claimPath'),'$claimPath'))
+  [IO.File]::WriteAllText((Join-Path $inventoryRoot $tracked),(@($realImport)+$fixtures -join [Environment]::NewLine))
+  & git -C $inventoryRoot init -q
+  if($LASTEXITCODE){throw 'installer move fixture init failed'}
+  & git -C $inventoryRoot add -- .orchestrator
+  if($LASTEXITCODE){throw 'installer move fixture track failed'}
+  & git -C $inventoryRoot -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -qm 'Track installer move operands'
+  if($LASTEXITCODE){throw 'installer move fixture commit failed'}
+  Import-Module (Join-Path $PSScriptRoot 'ledger-reader-census.psm1') -Force
+  $moveCensus=Get-LedgerReaderCensus -Root $inventoryRoot
+  $moveRows=@($moveCensus.rows | Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.Move' -and $_.role -ceq 'writer'})
+  Check ($moveRows.Count -eq 4 -and @($moveRows | Where-Object {$_.handled -and -not $_.owner -and $_.authority -ceq 'non-ledger'}).Count -eq 2 -and
+    $moveRows[0].handled -and $moveRows[1].handled -and -not $moveRows[2].handled -and -not $moveRows[3].handled) 'two native no-overwrite moves qualify only with both guards'
+
   foreach($alias in $aliases){
     $failure=''
     try {Get-NormalizedSkillHash (Join-Path $root $alias) $false|Out-Null}catch{$failure=$_.Exception.Message}
@@ -148,7 +208,7 @@ try {
   $inventory=@(Get-PreviousReleaseInventory)
   Check ($inventory.Count -eq @(Get-ControllerSkillInstallInventory).Count) 'complete previous-release inventory body imports owner dependency'
   Check ((Get-NormalizedSkillHash $positive $false) -ceq $hash) 'owner import remains callable after scratch module removal'
-  Write-Output "PASS ledger-reader-install-paths checks=$script:checks reads=$readCount"
+  Write-Output "PASS ledger-reader-install-paths checks=$script:checks reads=$readCount guardedMoves=2"
 } finally {
   $resolved=[IO.Path]::GetFullPath($root)
   if((Split-Path -Parent $resolved).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or

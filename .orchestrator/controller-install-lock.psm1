@@ -293,7 +293,7 @@ function Remove-ClaimedOwnerLock([string]$LockPath, [string]$ClaimPath, [string]
       try {
         $entries = @(Get-ChildItem -LiteralPath $LockPath -Force -ErrorAction Stop)
         if ($entries.Count -eq 1 -and (Test-ControllerInstallSamePath $entries[0].FullName $ClaimPath)) {
-          [IO.File]::Move($ClaimPath, $ownerPath)
+          [IO.File]::Move((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $ClaimPath), (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $ownerPath))
         }
       } catch {}
     }
@@ -309,7 +309,7 @@ function Invoke-ReclaimableControllerVerifyOwner {
   $unchanged = Get-ControllerInstallOwnerSnapshot $lockPath
   if ($null -eq $unchanged -or $unchanged.Raw -cne $snapshot.Raw) { return $false }
   $claimPath = Join-Path $lockPath ('owner.reclaim.' + [guid]::NewGuid().ToString('N') + '.json')
-  try { [IO.File]::Move((Join-Path $lockPath 'owner.json'), $claimPath) } catch { return $false }
+  try { [IO.File]::Move((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path (Join-Path $lockPath 'owner.json')), (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $claimPath)) } catch { return $false }
   return Remove-ClaimedOwnerLock $lockPath $claimPath $snapshot.Raw -RequireDead
 }
 
