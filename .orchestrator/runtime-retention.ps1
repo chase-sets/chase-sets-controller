@@ -351,7 +351,7 @@ function Remove-RetentionItem($Item,[string]$Runtime) {
         }
         foreach($p in @($parents | Sort-Object Length)){$guards.Add([RuntimeRetention.Handle]::DirectoryGuard($p))}
         foreach($f in $Item.snapshot.files) {
-            $handles.Add([RuntimeRetention.Handle]::Verified((Join-Path $Runtime $f.source),$f.length,([datetime]::Parse($f.lastWriteUtc).ToUniversalTime().Ticks),$f.sha256,$f.link))
+            $handles.Add([RuntimeRetention.Handle]::Verified((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path (Join-Path $Runtime $f.source)),$f.length,([datetime]::Parse($f.lastWriteUtc).ToUniversalTime().Ticks),$f.sha256,$f.link))
         }
         $after=Get-RetentionSnapshot $Runtime $Item.path -MetadataOnly
         if(-not (Test-RetentionUnchanged $Item.snapshot $after)){throw 'changed-during-apply'}

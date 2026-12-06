@@ -19,11 +19,13 @@ try {
     ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
       (($node.Expression.Extent.Text -ceq '[IO.File]' -and $node.Member.Value -in @('ReadAllText','ReadLines','OpenRead')) -or
        ($node.Expression.Extent.Text -ceq '[IO.Compression.ZipFile]' -and $node.Member.Value -ceq 'OpenRead') -or
+       ($node.Expression.Extent.Text -ceq '[RuntimeRetention.Handle]' -and $node.Member.Value -ceq 'Verified') -or
        ($node.Expression.Extent.Text -ceq '[IO.File]' -and $node.Member.Value -ceq 'Open' -and $node.Extent.Text.EndsWith(",'Open','Read','Read')"))))
   },$true))
-  $paths=@('(Join-Path $Root $p)','$file.FullName','$path','$entry.FullName','$f.fullPath','$Path','$p.FullName','$p')
-  Check ($reads.Count -eq $paths.Count) 'eight path-based content reads; write-only opens excluded'
+  $paths=@('(Join-Path $Root $p)','$file.FullName','$path','$entry.FullName','$f.fullPath','$Path','$p.FullName','(Join-Path $Runtime $f.source)','$p')
+  Check ($reads.Count -eq $paths.Count) 'nine path-based content reads; write-only opens excluded'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination $root
+  . $entry -Library -Root $root
   $positive=Join-Path $root 'reference.txt';[IO.File]::WriteAllText($positive,"synthetic`nreference")
   $zipPath=Join-Path $root 'archive.zip'
   $zip=[IO.Compression.ZipFile]::Open($zipPath,'Create')
@@ -40,10 +42,11 @@ try {
     $probe=Join-Path $root 'probe.ps1'
     $bindings='$Root=Split-Path $ProbePath -Parent; $p=Split-Path $ProbePath -Leaf; $path=$ProbePath; $file=$entry=[pscustomobject]@{FullName=$ProbePath}; $f=[pscustomobject]@{fullPath=$ProbePath}'
     if($index -eq 6){$bindings+='; $p=[pscustomobject]@{FullName=$ProbePath}'}
-    if($index -eq 7){$bindings+='; $p=$ProbePath'}
-    [IO.File]::WriteAllText($probe,('param([string]$ProbePath)'+"`n"+$import+"`n"+$bindings+"`n"+$read.Extent.Text))
+    if($index -eq 7){$bindings+='; $Runtime=$Root; $ref=[IO.FileInfo]$ReferencePath; $f=[pscustomobject]@{source=$p;length=$ref.Length;lastWriteUtc=$ref.LastWriteTimeUtc.ToString("o");sha256=(Get-FileHash -LiteralPath $ReferencePath).Hash;link=$false}; Initialize-RetentionNative'}
+    if($index -eq 8){$bindings+='; $p=$ProbePath'}
+    [IO.File]::WriteAllText($probe,('param([string]$ProbePath,[string]$ReferencePath)'+"`n"+$import+"`n"+$bindings+"`n"+$read.Extent.Text))
     $inputPath=if($index -eq 5){$zipPath}else{$positive}
-    $result=& $probe $inputPath
+    $result=& $probe $inputPath $positive
     try {
       switch($index) {
         2 {Check (($result -join "`n") -ceq "synthetic`nreference") 'native cost-ledger lines'}
@@ -51,6 +54,12 @@ try {
         4 {Check ($result.CanRead -and -not $result.CanWrite -and $result.Length -eq ([IO.FileInfo]$positive).Length) 'native archive source stream'}
         5 {Check ($result.Entries.Count -eq 1 -and $result.Entries[0].FullName -ceq 'synthetic.txt') 'native archive verification ZIP'}
         7 {
+          Check ($result -is [RuntimeRetention.Handle]) 'native verified file returns the original handle'
+          $blocked=$false
+          try {$other=[IO.File]::OpenRead($positive);$other.Dispose()}catch{$blocked=$true}
+          Check $blocked 'verified native handle still denies a parallel open'
+        }
+        8 {
           Check ($result.CanRead -and -not $result.CanWrite) 'published archive/manifest lock read-only'
           $blocked=$false
           try {$other=[IO.File]::Open($positive,'Open','Write','ReadWrite');$other.Dispose()}catch{$blocked=$true}
@@ -67,14 +76,13 @@ try {
       $held=[IO.File]::Open($target,'Open','ReadWrite','None')
       try {
         $failure=''
-        try {& $probe $target|Out-Null}catch{$failure=$_.Exception.Message}
+        try {& $probe $target $positive|Out-Null}catch{$failure=$_.Exception.Message}
         Check ($failure -match 'DISPATCH_LEDGER_OWNER_REQUIRED') "owner refusal before I/O $index/$alias : $failure"
       } finally {$held.Dispose()}
       Check ([Convert]::ToHexString([IO.File]::ReadAllBytes($target)) -ceq [Convert]::ToHexString([IO.File]::ReadAllBytes($inputPath))) "alias untouched $index/$alias"
     }
   }
 
-  . $entry -Library -Root $root
   $runtime=Join-Path $root '.orchestrator';[void][IO.Directory]::CreateDirectory($runtime)
   $cost=Join-Path $runtime 'cost-ledger.jsonl'
   [IO.File]::WriteAllText($cost,"{`"transcript`":`"old.jsonl`",`"bytes`":3}`n{`"transcript`":`"old.jsonl`",`"bytes`":4}`n")
@@ -100,6 +108,41 @@ try {
     function Get-CimInstance {param($ClassName,$ErrorAction) @()}
     $context=Get-RetentionContext $root
     Check ($context.complete -and $context.references.Contains('synthetic tracked reference') -and $context.references.Contains('synthetic installed reference')) 'actual context body reads tracked and installed reference text'
+  }
+  Import-Module (Join-Path $PSScriptRoot 'ledger-reader-census.psm1') -Force
+  $censusRoot=Join-Path $root 'census';$tracked=Join-Path $censusRoot '.orchestrator'
+  [void][IO.Directory]::CreateDirectory($tracked)
+  $relative='.orchestrator/runtime-retention.ps1';$peer='.orchestrator/peer.ps1'
+  $sourceText=[IO.File]::ReadAllText($entry)
+  [IO.File]::WriteAllText((Join-Path $censusRoot $relative),$sourceText)
+  [IO.File]::WriteAllText((Join-Path $censusRoot $peer),'# sibling source')
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination $tracked
+  & git -C $censusRoot init -q
+  if($LASTEXITCODE){throw 'retention proof fixture init failed'}
+  & git -C $censusRoot add -- .orchestrator
+  if($LASTEXITCODE){throw 'retention proof fixture track failed'}
+  & git -C $censusRoot -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -qm retention-proof
+  if($LASTEXITCODE){throw 'retention proof fixture commit failed'}
+  $variants=[ordered]@{
+    guarded=@{}
+    missingInlineGuard=@{$relative=$sourceText.Replace('(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path (Join-Path $Runtime $f.source))','(Join-Path $Runtime $f.source)')}
+    missingOwnerImport=@{$relative=$sourceText.Replace($import,'# owner import not bound')}
+    secondLiteralCaller=@{$peer='[RuntimeRetention.Handle]::Verified($Path,1,0,"unused",$false)'}
+    secondComputedCaller=@{$peer='[RuntimeRetention.Handle]::$Member($Path,1,0,"unused",$false)'}
+    differentNativeOperand=@{$relative=$sourceText.Replace('new Handle(p,false,link,true)','new Handle(p+".changed",false,link,true)')}
+  }
+  foreach($name in $variants.Keys){
+    $overrides=$variants[$name]
+    if($overrides.ContainsKey($relative)){Check ($overrides[$relative] -cne $sourceText) "source control actually changed: $name"}
+    $result=Get-LedgerReaderCensus -Root $censusRoot -SourceOverride $overrides
+    $readers=@($result.rows|Where-Object {$_.path -ceq $relative -and $_.family -ceq 'embedded-C#.FileStream' -and $_.role -ceq 'reader'})
+    Check ($readers.Count -eq 1) "exactly one embedded retention reader: $name"
+    if($name -ceq 'guarded') {
+      Check ($readers[0].handled -and $readers[0].authority -ceq 'non-ledger' -and -not $readers[0].owner) 'guarded retention reader is bound and non-owner'
+    } else {
+      Check (-not $readers[0].handled) "retention proof refuses without exact caller/implementation: $name"
+    }
+    Write-Output "RETENTION-CENSUS case=$name handled=$($readers[0].handled)"
   }
   Write-Output "PASS ledger-reader-retention-paths checks=$script:checks reads=$($reads.Count)"
 } finally {
