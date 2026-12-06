@@ -142,7 +142,78 @@ foreach($iteration in 1..2) {
 '@)
   $nestedOutput=@(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $nestedProbe $PSScriptRoot $root 2>&1)
   Check ($LASTEXITCODE -eq 0 -and 'PASS native nested owner imports=16 aliases=7' -cin $nestedOutput) "fresh native nested imports: $($nestedOutput -join ' ')"
-  Write-Output "PASS ledger-reader-integration-contract-paths checks=$script:checks native=11 unguarded=0 nestedImports=16"
+
+  # Exercise the actual native receipt operands independently of live dispatch.
+  $writerPaths=[ordered]@{
+    'landed-integration-consume.ps1'=@('$acceptPath','$ackPath')
+    'landed-integration-dispatch.ps1'=@('$owed')
+    'landed-integration-evidence.psm1'=@('$Path')
+  }
+  $inventoryRoot=Join-Path $root 'receipt-census'
+  [void][IO.Directory]::CreateDirectory((Join-Path $inventoryRoot '.orchestrator'))
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -Destination (Join-Path $inventoryRoot '.orchestrator')
+  $unguarded=@{}
+  $writerCount=0
+  foreach($entry in $writerPaths.Keys) {
+    $source=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $entry),[ref]$tokens,[ref]$errors)
+    Check ($errors.Count -eq 0) "receipt source parses: $entry"
+    $writers=@($source.FindAll({param($node)
+      $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Expression.Extent.Text -ceq '[IO.File]' -and
+      $node.Member.Value -ceq 'Open' -and $node.Arguments.Count -eq 4 -and $node.Arguments[1].Extent.Text -ceq '[IO.FileMode]::CreateNew'
+    },$true))
+    $ownerImport=@($source.EndBlock.Statements|Where-Object { $_.Extent.Text.StartsWith($import.Replace(' -DisableNameChecking',''),[StringComparison]::Ordinal) })
+    Check ($writers.Count -eq $writerPaths[$entry].Count -and $ownerImport.Count -eq 1) "complete receipt opens and actual owner import: $entry"
+    $positiveText=$ownerImport[0].Extent.Text+"`n"
+    $negativeText=$positiveText
+    for($index=0;$index -lt $writers.Count;$index++){
+      $argument=$writerPaths[$entry][$index]
+      $writer=$writers[$index]
+      $guard="(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $argument)"
+      Check ($writer.Extent.Text -ceq "[IO.File]::Open($guard,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)") "exact guarded native receipt operand: $entry/$argument"
+      Check ($ownerImport[0].Extent.EndOffset -lt $writer.Extent.StartOffset) "owner import precedes receipt open: $entry/$argument"
+      $positiveText+=$writer.Extent.Text+"`n"
+      $negativeText+=$writer.Extent.Text.Replace($guard,$argument)+"`n"
+      $writerCount++
+      $receiptProbe=[scriptblock]::Create(('param([string]$ProbePath)'+"`n"+$argument+'=$ProbePath'+"`n"+$writer.Extent.Text))
+      $fresh=Join-Path $root "fresh-receipt-$writerCount.json"
+      $stream=& $receiptProbe $fresh
+      try {
+        Check ($stream.CanWrite -and -not $stream.CanRead) 'receipt uses a write-only native stream'
+        $stream.Write($bytes,0,$bytes.Length)
+        $stream.Flush($true)
+      } finally { $stream.Dispose() }
+      Check ([IO.File]::ReadAllText($fresh) -ceq $payload) 'new receipt bytes are durable and exact'
+      $collision=$null
+      try { $duplicate=& $receiptProbe $fresh; $duplicate.Dispose() } catch { $collision=$_.Exception }
+      Check ($null -ne $collision -and [IO.File]::ReadAllText($fresh) -ceq $payload) 'existing receipt is not replaced'
+      foreach($alias in $aliases) {
+        $target=Join-Path $root $alias
+        $failure=''
+        try { $unexpected=& $receiptProbe $target; $unexpected.Dispose() } catch { $failure=$_.Exception.Message }
+        Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and [IO.File]::ReadAllText($target) -ceq $payload) "ledger alias refused before CreateNew: $entry/$alias"
+      }
+      $absentAlias=Join-Path $inventoryRoot 'dispatch-log.jsonl'
+      $failure=''
+      try { $unexpected=& $receiptProbe $absentAlias; $unexpected.Dispose() } catch { $failure=$_.Exception.Message }
+      Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and -not [IO.File]::Exists($absentAlias)) 'no absent dispatch ledger created'
+    }
+    $tracked=".orchestrator/$entry"
+    [IO.File]::WriteAllText((Join-Path $inventoryRoot $tracked),$positiveText)
+    $unguarded[$tracked]=$negativeText
+  }
+  & git -C $inventoryRoot init -q
+  if($LASTEXITCODE){throw 'receipt census fixture init failed'}
+  & git -C $inventoryRoot add -- .orchestrator
+  if($LASTEXITCODE){throw 'receipt census fixture track failed'}
+  & git -C $inventoryRoot -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -qm 'Track receipt operands'
+  if($LASTEXITCODE){throw 'receipt census fixture commit failed'}
+  Import-Module (Join-Path $PSScriptRoot 'ledger-reader-census.psm1') -Force
+  $guardedCensus=Get-LedgerReaderCensus -Root $inventoryRoot
+  $unguardedCensus=Get-LedgerReaderCensus -Root $inventoryRoot -SourceOverride $unguarded
+  $receiptRows={ $_.path -cin $unguarded.Keys -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer' -and -not $_.owner }
+  Check ($writerCount -eq 4 -and @($guardedCensus.rows|Where-Object $receiptRows|Where-Object {$_.handled -and $_.authority -ceq 'non-ledger'}).Count -eq 4) 'four receipt opens are positively bound, not ledger-owner exemptions'
+  Check (@($unguardedCensus.violations|Where-Object $receiptRows).Count -eq 4) 'all four unbound native writes remain unresolved'
+  Write-Output "PASS ledger-reader-integration-contract-paths checks=$script:checks native=11 unguarded=0 nestedImports=16 receiptWrites=$writerCount"
 } finally {
   if($module){Remove-Module $module -Force}
   $full=[IO.Path]::GetFullPath($root)

@@ -779,7 +779,7 @@ foreach($item in $plan){
     $owed=$item.owed;$obligation=$item.obligation;$obligationLine=$item.obligationLine;$identity=$item.identity
     $acknowledgementPath=$item.acknowledgementPath;$originalOwners=$item.originalOwners;$alreadySuccessful=$item.alreadySuccessful;$owedBytesBefore=$item.owedBytesBefore
     if($item.publish){
-      $bytes=[Text.UTF8Encoding]::new($false).GetBytes($obligationLine);$stream=[IO.File]::Open($owed,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+      $bytes=[Text.UTF8Encoding]::new($false).GetBytes($obligationLine);$stream=[IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $owed),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
       try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
       $owedBytesBefore=$bytes
     }elseif($null-ne$owedBytesBefore-and(Get-RebaseHash ([IO.File]::ReadAllBytes((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $owed))))-cne(Get-RebaseHash $owedBytesBefore)){throw 'CENSUS_UNKNOWN_OWED_IDENTITY: changed after planning'}

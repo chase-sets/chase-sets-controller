@@ -1117,8 +1117,11 @@ function ConvertFrom-LedgerMemoryText {
       if ($mask -eq 0 -and $role -eq 'path-forwarder' -and $family -ne 'owner-api') { continue }
       # A branch flag (or a mention in its body) does not constrain the path.
       # Mixed helpers stay candidates until an actual path exclusion is proved.
-      $needsNativePathProof=$role -eq 'reader' -or ($role -eq 'writer' -and $family -in @('IO.File.Open','FileStream'))
-      $authority=if ($owner) {'dispatch'} elseif ($role -eq 'reader' -and ((HasPathGuard $node $pathArgument $unit) -or
+      $isStreamWriter=$role -eq 'writer' -and $family -in @('IO.File.Open','FileStream')
+      $needsNativePathProof=$role -eq 'reader' -or $isStreamWriter
+      $authority=if ($owner) {'dispatch'} elseif ($isStreamWriter -and (NonDispatchValuePath $pathArgument $unit)) {
+        'non-ledger'
+      } elseif ($role -eq 'reader' -and ((HasPathGuard $node $pathArgument $unit) -or
           ($family -eq 'StreamReader' -and (InlineNonDispatchStreamReader $node $unit)))) {
         if ($mask -eq 2) { 'cost' } else { 'non-ledger' }
       } elseif ($mask -eq 2) {

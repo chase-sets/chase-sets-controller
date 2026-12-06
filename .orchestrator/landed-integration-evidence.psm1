@@ -181,7 +181,7 @@ function Write-RebaseBytes([string]$Path, [byte[]]$Bytes) {
     if ((Get-RebaseHash ([IO.File]::ReadAllBytes((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $Path)))) -cne (Get-RebaseHash $Bytes)) { throw 'OWED_REBASE_PROOF_AMBIGUOUS: immutable record' }
     return
   }
-  $stream = [IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+  $stream = [IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $Path),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
   try { $stream.Write($Bytes,0,$Bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
 }
 function Write-RebaseRecord([string]$Path, $Value) { Write-RebaseBytes $Path ([Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Compress -Depth 30))) }

@@ -77,7 +77,7 @@ function Publish-OwnerAcceptance($Obligation,[string]$Identity){
       [int64]$existing.ownerPid-ne[int64]$owner.launcherPid-or[string]$existing.ownerStartIdentity-cne[string]$owner.launcherStartIdentity-or-not(Test-DispatchUtcIdentity ([string]$existing.acceptedAt))){throw 'OWED_INTEGRATION_ACCEPT_UNKNOWN'}
     return
   }
-  $bytes=[Text.UTF8Encoding]::new($false).GetBytes($line);$stream=[IO.File]::Open($acceptPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+  $bytes=[Text.UTF8Encoding]::new($false).GetBytes($line);$stream=[IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $acceptPath),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
   try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
 }
 
@@ -159,7 +159,7 @@ foreach($path in $obligationPaths){
   foreach($line in @($raw|Select-Object -Last 1)){try{$result=$line|ConvertFrom-Json -DateKind String -ErrorAction Stop}catch{}}
   if($code-ne0-or$null-eq$result-or$result.status-cnotin@('CONTINUATION_LOGGED','REVIEW_REQUIRED','ALREADY_INTEGRATED')){throw "OWED_INTEGRATION_EXECUTION_FAILED_$code"}
   $acknowledgement=[ordered]@{schemaVersion='landed-integration-owed-ack/v2';obligationIdentity=$identity;landedPr=[long]$obligation.landedPr;landedHead=[string]$obligation.landedHead;pr=[long]$obligation.pr;targetHead=[string]$obligation.targetHead;newBase=[string]$obligation.newBase;branch=[string]$obligation.branch;worktree=[string]$obligation.worktree;integrationLane=[string]$obligation.integrationLane;predecessorHead=$predecessor;resultHead=[string]$result.newHead;resultStatus=[string]$result.status;acknowledgedAt=[datetimeoffset]::UtcNow.ToString('o')}
-  $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($acknowledgement|ConvertTo-Json -Compress));$stream=[IO.File]::Open($ackPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+  $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($acknowledgement|ConvertTo-Json -Compress));$stream=[IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $ackPath),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
   try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
   $results.Add([ordered]@{pr=[long]$obligation.pr;status=[string]$result.status;head=[string]$result.newHead})
 }
