@@ -8,6 +8,7 @@ $otherSid = '10000000-0000-7000-8000-000000000002'
 $id = '20000000-0000-4000-8000-000000000001'
 $script:requests = [Collections.Generic.List[object]]::new()
 $script:fail = [Collections.Generic.Queue[bool]]::new()
+$script:replies = [Collections.Generic.Queue[object]]::new()
 $script:assertions = 0
 $script:lifecycleProcess = $null
 $script:endFailures = 0
@@ -20,7 +21,7 @@ function Assert-LaneWork([bool]$Condition, [string]$Message) {
 # Intercept only the HTTP seam. No model, native provider or live POST.
 function Invoke-WebRequest {
   [CmdletBinding()]
-  param($Uri,$Method,[switch]$NoProxy,$Headers,$ContentType,$Body,$MaximumRedirection,
+  param($Uri,$Method,[switch]$NoProxy,[switch]$SkipHttpErrorCheck,$Headers,$ContentType,$Body,$MaximumRedirection,
     $ConnectionTimeoutSeconds,$OperationTimeoutSeconds)
   Assert-LaneWork ($Uri -ceq 'http://127.0.0.1:8318/api/work' -and $Method -ceq 'Post' -and $NoProxy) 'fixed local POST transport'
   Assert-LaneWork ($ContentType -ceq 'application/json' -and $Headers.Origin -ceq 'http://127.0.0.1:8318') 'same-origin JSON'
@@ -36,6 +37,7 @@ function Invoke-WebRequest {
   $script:requests.Add($request)
   if ($request.ended -and $script:endFailures -gt 0) { $script:endFailures--; throw 'mock terminal transport failed' }
   if ($script:fail.Count -gt 0 -and $script:fail.Dequeue()) { throw 'mock transport stopped receiving' }
+  if ($script:replies.Count -gt 0) { return $script:replies.Dequeue() }
   [pscustomobject]@{StatusCode=200}
 }
 
@@ -74,9 +76,10 @@ try {
   # A root arrives after acknowledged start. Test the same stable launch ID
   # through root attachment, adopt/replay and a dropped terminal response.
   Set-RootRecord $codex
-  $work = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path
+  $work = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row 11 -Label 'product-review'
   Assert-LaneWork ($work.accepted -and -not $work.rootSid -and -not $script:requests[0].Contains('rootSid')) 'declare before a complete root is visible'
-  Assert-LaneWork ($script:requests[0].project -ceq 'chase-sets' -and $script:requests[0].kind -ceq 'product-lane') 'product declaration identity'
+  Assert-LaneWork ($script:requests[0].project -ceq 'chase-sets' -and $script:requests[0].kind -ceq 'product-lane' -and
+    $script:requests[0].row -is [string] -and $script:requests[0].row -ceq '11' -and $script:requests[0].label -ceq 'product-review') 'product declaration includes the actual row as a string and lane label'
   $child = [pscustomobject]@{path=$path;record=$codex+"`n";polls=0}
   $child | Add-Member ScriptMethod WaitForExit {
     param([int]$Milliseconds)
@@ -86,7 +89,7 @@ try {
   }
   Wait-AgentPoolsLaneRoot $work $child
   Assert-LaneWork ($child.polls -eq 1 -and $work.rootAccepted -and $script:requests[1].rootSid -ceq $sid -and
-    $script:requests[1].id -ceq $id) 'root update uses existing declaration ID'
+    $script:requests[1].id -ceq $id -and $script:requests[1].row -ceq '11' -and $script:requests[1].label -ceq 'product-review') 'root update uses existing declaration ID and routing metadata'
   Wait-AgentPoolsLaneRoot $work $child
   Assert-LaneWork ($script:requests.Count -eq 2 -and $child.polls -eq 1) 'already observed root is not polled or repeated'
   $adopted = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path
@@ -95,6 +98,24 @@ try {
   Complete-AgentPoolsLaneWork $work 3>$null
   Assert-LaneWork ($script:requests.Count -eq 5 -and $script:requests[3].ended -and $script:requests[4].ended -and
     $script:requests[3].id -ceq $script:requests[4].id) 'terminal retry is the same idempotent event'
+  $script:requests.Clear()
+
+  foreach ($unsupported in @('row','label')) {
+    $script:replies.Enqueue([pscustomobject]@{StatusCode=400;Content=('{"error":"unknown field '+$unsupported+'"}')})
+    $legacy=Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row 11 -Label 'product-review'
+    Assert-LaneWork ($legacy.accepted -and $script:requests.Count -eq 2 -and $script:requests[0].row -ceq '11' -and
+      $script:requests[1].id -ceq $id -and $script:requests[1].rootSid -ceq $sid -and
+      -not $script:requests[1].Contains('row') -and -not $script:requests[1].Contains('label')) 'legacy refusal retries the same declaration once without optional metadata'
+    $script:requests.Clear()
+  }
+  foreach ($response in @(@{StatusCode=400;Content='{"error":"id is required"}'},@{StatusCode=503;Content='{"error":"unknown field row"}'})) {
+    $script:replies.Enqueue([pscustomobject]$response)
+    $refused=Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row 11 -Label 'product-review' 3>$null
+    Assert-LaneWork (-not $refused.accepted -and $script:requests.Count -eq 1) 'unrelated refusal cannot trigger the legacy metadata retry'
+    $script:requests.Clear()
+  }
+  $null=Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row 0 -Label ('a'*101)
+  Assert-LaneWork (-not $script:requests[0].Contains('row') -and -not $script:requests[0].Contains('label')) 'no selected routing row and an overlength label leave baseline declaration intact'
   $script:requests.Clear()
 
   # The same running child can recover a rejected start even if its root was
@@ -123,11 +144,12 @@ try {
   # Transport unavailable throughout. Callers still receive scoped local state
   # and terminal retry stays bounded with enough identity for a fresh upsert.
   foreach ($n in 1..3) { $script:fail.Enqueue($true) }
-  $unavailable = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path 3>$null
+  $unavailable = Start-AgentPoolsLaneWork $id $false 'codex' 'gpt-6.2-sol' 'high' $path -Row 11 -Label 'product-review' 3>$null
   Complete-AgentPoolsLaneWork $unavailable 3>$null
   Assert-LaneWork (-not $unavailable.accepted -and $script:requests.Count -eq 3 -and
     $script:requests[2].ended -and $script:requests[2].project -ceq 'chase-sets' -and
-    $script:requests[2].rootSid -ceq $sid -and $script:requests[2].id -ceq $id) 'no transport failure escapes, terminal remains self-contained'
+    $script:requests[2].rootSid -ceq $sid -and $script:requests[2].id -ceq $id -and $script:requests[2].row -ceq '11' -and
+    $script:requests[2].label -ceq 'product-review') 'no transport failure escapes, terminal remains self-contained'
 
   $parseErrors = $null
   $launcher = Join-Path $PSScriptRoot 'dispatch-lane.ps1'
@@ -162,7 +184,7 @@ try {
     $ExecutablePath = if ($Variant.fake) { 'fake.exe' }
     $LongProductGate = $Variant.verifier
     $launchId=$id; $ReviewTarget=if ($Variant.product) { 'product' } else { 'controller' }; $LaneRole='review'
-    $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $stdoutPath=$path; $runtimeRoot=$root
+    $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $Row=11; $Label=$ownershipRecord.label; $stdoutPath=$path; $runtimeRoot=$root
     $agentPoolsWork=$null; $startedRecord=$ownershipRecord
     $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
     $process | Add-Member ScriptMethod WaitForExit {
@@ -193,6 +215,7 @@ try {
     Assert-LaneWork ($script:requests.Count -eq $count -and $script:requests[$count-2].rootSid -ceq $sid -and
       -not $script:requests[$count-2].ended -and $script:requests[$count-1].ended -and
       @($script:requests | Where-Object { $_.id -cne $id }).Count -eq 0) "canonical verified launch sends same-ID start, reconciles while running when needed, then ends (expected $count calls, got $($script:requests.Count))"
+    Assert-LaneWork (@($script:requests | Where-Object { -not $_.ended -and ($_.row -isnot [string] -or $_.row -cne '11' -or $_.label -cne 'test-lane') }).Count -eq 0) 'launcher start and reconciliation send the selected row and exact label'
   }
   foreach ($variant in @(
     @{state='launching';fake=$false;verifier=$false},
