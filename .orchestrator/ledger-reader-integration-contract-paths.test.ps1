@@ -249,7 +249,53 @@ foreach($iteration in 1..2) {
   $promptRows=@($promptCensus.rows|Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.WriteAllText' -and $_.role -ceq 'writer' -and -not $_.owner})
   Check ($promptRows.Count -eq 3 -and $promptRows[0].handled -and $promptRows[0].authority -ceq 'non-ledger' -and -not $promptRows[1].handled -and -not $promptRows[2].handled) "only foreground, inline guarded prompt write is proved non-ledger: $($promptRows|ConvertTo-Json -Compress)"
   Check (@($promptCensus.violations|Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.Move'}).Count -eq 1) 'a guarded source cannot qualify a move with an unknown destination'
-  Write-Output "PASS ledger-reader-integration-contract-paths checks=$script:checks native=11 unguarded=0 nestedImports=16 receiptWrites=$writerCount promptWrites=1"
+
+  $stopSource=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'landed-integration-evidence.psm1'),[ref]$tokens,[ref]$errors)
+  Check ($errors.Count -eq 0) 'integration stop receipt source parses'
+  $stopFunction=@($stopSource.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Save-InterruptedIntegrationStop'
+  },$true))
+  Check ($stopFunction.Count -eq 1) 'one actual stop receipt saver'
+  $nativeWrites=@($stopFunction[0].Body.FindAll({param($node)
+    $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Expression.Extent.Text -ceq '[IO.File]' -and
+    $node.Member.Value -cin @('WriteAllText','Move')
+  },$true))
+  $sourceGuard='(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $temporary)'
+  $destGuard='(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $path)'
+  Check ($nativeWrites.Count -eq 2 -and $nativeWrites[0].Arguments[0].Extent.Text -ceq $sourceGuard) 'actual stop receipt writes only its guarded scratch path'
+  Check ($nativeWrites[1].Extent.Text -ceq ('[IO.File]::Move('+$sourceGuard+','+$destGuard+',$true)')) 'actual stop receipt move guards source and destination and preserves overwrite'
+  $move=$nativeWrites[1].Extent.Text
+  $moveProbe=[scriptblock]::Create('param([string]$temporary,[string]$path)'+[Environment]::NewLine+$move)
+  $temporary=Join-Path $root 'stop.stage.json'
+  $destination=Join-Path $root 'stop.published.json'
+  [IO.File]::WriteAllText($temporary,$payload)
+  [IO.File]::WriteAllText($destination,'previous')
+  & $moveProbe $temporary $destination
+  Check (-not [IO.File]::Exists($temporary) -and [IO.File]::ReadAllText($destination) -ceq $payload) 'native move still replaces the existing receipt'
+  [IO.File]::WriteAllText($temporary,'source')
+  foreach($alias in $aliases) {
+    $target=Join-Path $root $alias
+    foreach($pair in @(@($target,$destination),@($temporary,$target))) {
+      $failure=''
+      try { & $moveProbe $pair[0] $pair[1] } catch { $failure=$_.Exception.Message }
+      Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and [IO.File]::ReadAllText($target) -ceq $payload -and
+        [IO.File]::ReadAllText($destination) -ceq $payload -and [IO.File]::ReadAllText($temporary) -ceq 'source') "ledger move refused before either path changes: $alias"
+    }
+  }
+  $failure=''
+  try { & $moveProbe $temporary $absentAlias } catch { $failure=$_.Exception.Message }
+  Check ($failure -like '*DISPATCH_LEDGER_OWNER_REQUIRED*' -and -not [IO.File]::Exists($absentAlias) -and [IO.File]::ReadAllText($temporary) -ceq 'source') 'move cannot create an absent ledger'
+  $tracked='.orchestrator/landed-integration-evidence.psm1'
+  $inventoryText=$import+"`n"+'$temporary="$root.stage.json"; $path="$root.published.json"'+"`n"+
+    (@($move,$move.Replace($sourceGuard,'$temporary'),$move.Replace($destGuard,'$path'),
+      $move.Replace($sourceGuard,"'receipt.tmp'").Replace($destGuard,'$path'),
+      $move.Replace('$true','$dynamic'),$move.Replace('::Move','::Copy')) -join "`n")
+  $moveCensus=Get-LedgerReaderCensus -Root $inventoryRoot -SourceOverride @{$tracked=$inventoryText}
+  $moveRows=@($moveCensus.rows|Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.Move' -and $_.role -ceq 'writer'})
+  Check ($moveRows.Count -eq 5 -and $moveRows[0].handled -and $moveRows[0].authority -ceq 'non-ledger' -and
+    -not $moveRows[0].owner -and @($moveRows|Where-Object handled).Count -eq 1) 'only the exact two-guard move qualifies, including when one original operand is a clean literal'
+  Check (@($moveCensus.violations|Where-Object {$_.path -ceq $tracked -and $_.family -ceq 'IO.File.Copy'}).Count -eq 1) 'the move proof is not a copy exemption'
+  Write-Output "PASS ledger-reader-integration-contract-paths checks=$script:checks native=11 unguarded=0 nestedImports=16 receiptWrites=$writerCount promptWrites=1 atomicMoves=1"
 } finally {
   if($module){Remove-Module $module -Force}
   $full=[IO.Path]::GetFullPath($root)

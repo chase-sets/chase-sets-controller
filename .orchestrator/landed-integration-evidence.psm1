@@ -976,9 +976,9 @@ function Save-InterruptedIntegrationStop([string]$Runtime,[string]$RecordPath,$L
   $path = Join-Path $Runtime "integration-resume-stop-$($child.record.launchId).json"
   $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
   try {
-    [IO.File]::WriteAllText($temporary,($value | ConvertTo-Json -Depth 12 -Compress),[Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $temporary),($value | ConvertTo-Json -Depth 12 -Compress),[Text.UTF8Encoding]::new($false))
     [void](Get-InterruptedIntegrationChild $Runtime $RecordPath $LiveRequest)
-    [IO.File]::Move($temporary,$path,$true)
+    [IO.File]::Move((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $temporary),(dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $path),$true)
   } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
 

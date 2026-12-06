@@ -1245,13 +1245,21 @@ function ConvertFrom-LedgerMemoryText {
       # A branch flag (or a mention in its body) does not constrain the path.
       # Mixed helpers stay candidates until an actual path exclusion is proved.
       $isStreamWriter=$role -eq 'writer' -and $family -in @('IO.File.Open','FileStream')
-      # These two native overloads contain only one path; never infer this for
-      # Move, Copy or Replace from a guard on the first operand.
+      # The text overloads contain one path. A move requires independent
+      # exclusion of both paths, never a first-operand or family exemption.
       $isTextWriter=$role -eq 'writer' -and -not $unknown -and $family -ceq 'IO.File.WriteAllText' -and
         $node.Expression.TypeName.FullName -cmatch '\A(?:System\.)?IO\.File\z' -and $node.Arguments.Count -in @(2,3)
+      $isMove=$role -eq 'writer' -and $family -ceq 'IO.File.Move'
+      $isGuardedMove=$isMove -and -not $unknown -and
+        $node.Expression.TypeName.FullName -cmatch '\A(?:System\.)?IO\.File\z' -and $node.Arguments.Count -eq 3 -and
+        $node.Arguments[2] -is [Management.Automation.Language.VariableExpressionAst] -and -not $node.Arguments[2].Splatted -and
+        $node.Arguments[2].VariablePath.UserPath -cin @('true','false') -and
+        (NonDispatchValuePath $pathArgument $unit) -and (NonDispatchValuePath $node.Arguments[1] $unit)
       $needsNativePathProof=$role -eq 'reader' -or $isStreamWriter
-      $authority=if ($owner) {'dispatch'} elseif (($isStreamWriter -or $isTextWriter) -and (NonDispatchValuePath $pathArgument $unit)) {
+      $authority=if ($owner) {'dispatch'} elseif ($isGuardedMove -or (($isStreamWriter -or $isTextWriter) -and (NonDispatchValuePath $pathArgument $unit))) {
         'non-ledger'
+      } elseif ($isMove) {
+        'indeterminate'
       } elseif ($role -eq 'reader' -and ((HasPathGuard $node $pathArgument $unit) -or
           ($family -eq 'StreamReader' -and (InlineNonDispatchStreamReader $node $unit)))) {
         if ($mask -eq 2) { 'cost' } else { 'non-ledger' }
