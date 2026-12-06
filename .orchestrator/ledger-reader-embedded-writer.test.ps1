@@ -66,6 +66,28 @@ try {
     if(($roles -join ',') -cne ($production[$file] -join ',')){$failures.Add($file)}
     Write-Output "EMBEDDED-WRITER production=$file roles=$($roles -join ',') expected=$($production[$file] -join ',')"
   }
+  $verifier=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'invoke-heavy-verifier.ps1'))
+  $pipeCases=[ordered]@{
+    canonical=@(1,$verifier)
+    commentTrivia=@(1,$verifier.Replace('result.Drain(outRead,outPath,limit)','result.Drain(/* anonymous stdout */ outRead,outPath,limit)'))
+    differentDrainInput=@(0,$verifier.Replace('result.Drain(outRead,outPath,limit)','result.Drain(inRead,outPath,limit)'))
+    differentPipeProducer=@(0,$verifier.Replace('[DllImport("kernel32.dll",SetLastError=true)] static extern bool CreatePipe','[DllImport("kernel32.dll",EntryPoint="OtherPipe",SetLastError=true)] static extern bool CreatePipe'))
+    extraDrainCall=@(0,$verifier.Replace('result.stderr=result.Drain(errRead,errPath,limit);','result.stderr=result.Drain(errRead,errPath,limit); result.Drain(inRead,outPath,limit);'))
+    extraFileReader=@(0,$verifier.Replace('Task Drain(IntPtr handle,string path,int limit) {','Task Drain(IntPtr handle,string path,int limit) { var other = new FileStream(path,FileMode.Open,FileAccess.Read);'))
+  }
+  foreach($name in $pipeCases.Keys){
+    $expected,$fixture=$pipeCases[$name]
+    if($name -ne 'canonical' -and $fixture -ceq $verifier){throw "pipe fixture edit did not match: $name"}
+    [IO.File]::WriteAllText($source,$fixture)
+    $census=Get-LedgerReaderCensus -Root $root
+    $reads=@($census.rows|Where-Object {$_.family -ceq 'embedded-C#.FileStream' -and $_.role -ceq 'reader'})
+    $handled=@($reads|Where-Object {$_.handled -and $_.authority -ceq 'non-ledger'})
+    $unhandled=@($census.violations|Where-Object {$_.family -ceq 'embedded-C#.FileStream' -and $_.role -ceq 'reader'})
+    $readCount=if($name -ceq 'extraFileReader'){2}else{1}
+    if($reads.Count -ne $readCount -or $handled.Count -ne $expected -or $unhandled.Count -ne ($readCount-$expected)){$failures.Add($name)}
+    $observed.Add([pscustomobject]@{case=$name;expectedPipeReaders=$expected;rows=$reads})
+    Write-Output "EMBEDDED-PIPE case=$name handled=$($handled.Count) expected=$expected unhandled=$($unhandled.Count)"
+  }
   [IO.File]::WriteAllText($source,('Add-Type '''+$cases.readerTrivia[1]+''''))
   $unavailable=& (Get-Module ledger-reader-census) {
     param($Root)
@@ -80,7 +102,7 @@ try {
   Write-Output "EMBEDDED-WRITER syntaxUnavailable violations=$($unavailable.violations.Count) expected=1"
   if($EvidencePath){$observed.ToArray()|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $EvidencePath -Encoding utf8}
   if($failures.Count){throw "SURVIVED embedded writer controls: $($failures -join ',')"}
-  Write-Output "PASS embedded writer controls=$($cases.Count) production=$($production.Count) realTrackedInventory=true"
+  Write-Output "PASS embedded writer controls=$($cases.Count) production=$($production.Count) pipeControls=$($pipeCases.Count) realTrackedInventory=true"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or (Split-Path -Leaf $full) -cnotlike 'ledger-embedded-writer-*'){throw 'unsafe embedded writer fixture cleanup'}

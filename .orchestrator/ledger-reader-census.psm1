@@ -38,7 +38,7 @@ function Get-LedgerEmbeddedFileStreams([string]$Text) {
     foreach ($node in $tree.GetRoot().DescendantNodes()) {
       if ($node -is [Microsoft.CodeAnalysis.CSharp.Syntax.ObjectCreationExpressionSyntax] -and
           $node.Type.ToString() -match '^(?:global::)?(?:System\s*\.\s*IO\s*\.\s*)?FileStream$') {
-        $sites.Add([pscustomobject]@{index=$node.SpanStart;writer=$false;node=$node})
+        $sites.Add([pscustomobject]@{index=$node.SpanStart;writer=$false;pipeReader=$false;node=$node})
       }
     }
     if (-not $sites.Count) { return [pscustomobject]@{parsed=$true;sites=@()} }
@@ -50,6 +50,16 @@ function Get-LedgerEmbeddedFileStreams([string]$Text) {
     $compilation=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('LedgerCensusBinding',[Microsoft.CodeAnalysis.SyntaxTree[]]@($tree),$references,$options)
     if (@($compilation.GetDiagnostics() | Where-Object Severity -EQ 'Error').Count) { return [pscustomobject]@{parsed=$true;sites=$sites.ToArray()} }
     $model=$compilation.GetSemanticModel($tree)
+    $closedReplayPipes=$false
+    if ($sites.Count -eq 2 -and $Text.Contains('public sealed class ManifestReplayJob')) {
+      # Pin the entire compiled payload, not the filename, method name, or
+      # read-site spelling. Both Drain calls get the read end of a successful
+      # kernel32 CreatePipe; the private Drain has no other callers. Include
+      # declarations/imports so rebinding cannot inherit that provenance.
+      $tokenText=[string]::Join([char]0,[string[]]@($tree.GetRoot().DescendantTokens() | ForEach-Object Text))
+      $tokenHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($tokenText)))
+      $closedReplayPipes=$tokenHash -ceq 'FA7C899755307865750FE5D5013B4750051A7769ABA6B03E755D4023633FF391'
+    }
     foreach ($site in $sites) {
       $operation=$model.GetOperation($site.node)
       $constructor=$operation.Constructor
@@ -63,12 +73,13 @@ function Get-LedgerEmbeddedFileStreams([string]$Text) {
             $parameter.Type.ContainingAssembly.Identity.Name -cne [IO.FileAccess].Assembly.GetName().Name) { continue }
         $constant=$model.GetConstantValue($argument.Value.Syntax)
         if ($constant.HasValue -and $constant.Value -eq [int][IO.FileAccess]::Write) { $site.writer=$true }
+        if ($closedReplayPipes -and $constant.HasValue -and $constant.Value -eq [int][IO.FileAccess]::Read) { $site.pipeReader=$true }
       }
     }
   } catch {
     # Partial binding must not leak a positive decision from an earlier site.
     $parsed=$false
-    foreach ($site in $sites) { $site.writer=$false }
+    foreach ($site in $sites) { $site.writer=$false; $site.pipeReader=$false }
   }
   return [pscustomobject]@{parsed=$parsed;sites=$sites.ToArray()}
 }
@@ -969,10 +980,11 @@ function ConvertFrom-LedgerMemoryText {
               elseif ($method -match '^(Exists|Delete|Move|Copy|Replace|Write.*|Append.*|Create.*|OpenWrite|Get.*|Set.*)$') { 'writer' }
               elseif ($match.Groups['type'].Success -or $method -match '^(Open|OpenRead|OpenText|ReadLines|ReadAllLines|ReadAllText|ReadAllBytes)$') { 'reader' }
               else { 'unclassified' }
+            $isPipe=-not $dispatchContext -and $streamSite.Count -eq 1 -and $streamSite[0].pipeReader
             $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber+($text.Substring(0,$match.Index).Split("`n").Count-1)
               family=('embedded-C#.'+$(if ($match.Groups['method'].Success) {'File.'+$match.Groups['method'].Value} else {$match.Groups['type'].Value}))
-              role=$embeddedRole;authority=$(if ($dispatchContext) {'dispatch'} elseif ($embeddedRole -eq 'writer') {'non-ledger'} else {'indeterminate'})
-              owner=$false;test=$unit.test;handled=($embeddedRole -eq 'writer')})
+              role=$embeddedRole;authority=$(if ($dispatchContext) {'dispatch'} elseif ($isPipe -or $embeddedRole -eq 'writer') {'non-ledger'} else {'indeterminate'})
+              owner=$false;test=$unit.test;handled=($isPipe -or $embeddedRole -eq 'writer')})
           }
         }
         # Syntax also inventories valid constructors with trivia that a lexical
@@ -980,9 +992,10 @@ function ConvertFrom-LedgerMemoryText {
         foreach ($site in $streamSites) {
           if (@($nativeMatches | Where-Object Index -EQ $site.index).Count) { continue }
           $embeddedRole=if ($site.writer) { 'writer' } else { 'reader' }
+          $isPipe=-not $dispatchContext -and $site.pipeReader
           $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber+($text.Substring(0,$site.index).Split("`n").Count-1)
-            family='embedded-C#.FileStream';role=$embeddedRole;authority=$(if ($dispatchContext) {'dispatch'} elseif ($site.writer) {'non-ledger'} else {'indeterminate'})
-            owner=$false;test=$unit.test;handled=$site.writer})
+            family='embedded-C#.FileStream';role=$embeddedRole;authority=$(if ($dispatchContext) {'dispatch'} elseif ($isPipe -or $site.writer) {'non-ledger'} else {'indeterminate'})
+            owner=$false;test=$unit.test;handled=($isPipe -or $site.writer)})
         }
         # Unknown embedded readers remain candidates even when their receiver
         # is an alias, using-static import, or an unclassified native family.
