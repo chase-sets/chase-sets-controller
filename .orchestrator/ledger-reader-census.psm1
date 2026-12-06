@@ -598,6 +598,55 @@ function Open-DispatchLedgerLockedStream([string]$Path,[switch]$Writable) {
       $lockedFactoryOpens=@(Find-LedgerCensusAst $target.node.Body ([Management.Automation.Language.InvokeMemberExpressionAst]))
     }
   }
+  # The append owner is a distinct writer, not another approved reader.
+  # Bind only its native open; callers and sibling operations remain in the census.
+  $appendFactoryOpen=$null
+  $appendFactories=@(foreach ($name in $functions.Keys) {
+    if (($name -split ':')[-1] -ieq 'Open-OrchestrationLogAppendStream') { $functions[$name] }
+  })
+  if ($appendFactories.Count -eq 1) {
+    $target=$appendFactories[0]
+    $expected=@'
+function Open-OrchestrationLogAppendStream {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)][string]$Path)
+  $budgetMilliseconds = 30000
+  $delayMilliseconds = 100
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $lastSharingViolation = $null
+  while ($true) {
+    if ($lastSharingViolation -and $timer.ElapsedMilliseconds -ge $budgetMilliseconds) {
+      $errorRecord = [Management.Automation.ErrorRecord]::new(
+        [TimeoutException]::new('ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED: ledger sharing violation persisted for 30 seconds', $lastSharingViolation),
+        'ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED', [Management.Automation.ErrorCategory]::ResourceBusy, $Path)
+      $PSCmdlet.ThrowTerminatingError($errorRecord)
+    }
+    try {
+      return [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    } catch {
+      $exception = $_.Exception
+      while ($exception.InnerException) { $exception = $exception.InnerException }
+      $sharingViolation = $exception -is [IO.IOException] -and $exception.HResult -eq -2147024864
+      if (-not $sharingViolation) { throw }
+      $lastSharingViolation = $exception
+      $remaining = $budgetMilliseconds - $timer.ElapsedMilliseconds
+      if ($remaining -gt 0) {
+        [Threading.Thread]::Sleep([int][math]::Min($delayMilliseconds, $remaining))
+        $delayMilliseconds = [math]::Min(1000, $delayMilliseconds * 2)
+      }
+    }
+  }
+}
+'@
+    $expectedAst=[Management.Automation.Language.Parser]::ParseInput($expected,[ref]$tokens,[ref]$errors)
+    if ($target.unit.path -ceq '.orchestrator/orchestration-log-lock.psm1' -and
+        $target.node.Parent -eq $target.unit.ast.EndBlock -and -not $target.unit.traps.Count -and
+        (TokenShape $target.node) -ceq (TokenShape $expectedAst.EndBlock.Statements[0])) {
+      $appendFactoryOpen=Find-LedgerCensusAst $target.node.Body ([Management.Automation.Language.InvokeMemberExpressionAst]) |
+        Where-Object { $_.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
+          $_.Expression.TypeName.FullName -ceq 'IO.File' -and $_.Member.Value -ceq 'Open' }
+    }
+  }
   # A guard name alone earns no census credit. Bind the actual owner's
   # fail-closed body and an unconditional import of that tracked module.
   $nonDispatchGuardValid=$false
@@ -990,7 +1039,8 @@ function ConvertFrom-LedgerMemoryText {
             if ($writeMode -or $writeAccess) { $role='writer' }
           }
         } else { $role='unclassified';$unknown=$true }
-        $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens
+        $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens -or
+          ($role -ceq 'writer' -and $null -ne $appendFactoryOpen -and $node -eq $appendFactoryOpen)
       } elseif ($node -is [Management.Automation.Language.CommandAst]) {
         $name=CommandName $node $unit
         if ($name -in $contentNames) { $family='Get-Content';$role='reader' }
@@ -1067,13 +1117,14 @@ function ConvertFrom-LedgerMemoryText {
       if ($mask -eq 0 -and $role -eq 'path-forwarder' -and $family -ne 'owner-api') { continue }
       # A branch flag (or a mention in its body) does not constrain the path.
       # Mixed helpers stay candidates until an actual path exclusion is proved.
+      $needsNativePathProof=$role -eq 'reader' -or ($role -eq 'writer' -and $family -in @('IO.File.Open','FileStream'))
       $authority=if ($owner) {'dispatch'} elseif ($role -eq 'reader' -and ((HasPathGuard $node $pathArgument $unit) -or
           ($family -eq 'StreamReader' -and (InlineNonDispatchStreamReader $node $unit)))) {
         if ($mask -eq 2) { 'cost' } else { 'non-ledger' }
       } elseif ($mask -eq 2) {
-        if ($role -eq 'reader' -and -not (NonLedgerPath $pathArgument $unit)) { 'indeterminate' } else { 'cost' }
+        if ($needsNativePathProof -and -not (NonLedgerPath $pathArgument $unit)) { 'indeterminate' } else { 'cost' }
       } elseif ($mask -eq 0) {
-        if ($role -eq 'reader' -and -not (NonLedgerPath $pathArgument $unit)) { 'indeterminate' } else { 'non-ledger' }
+        if ($needsNativePathProof -and -not (NonLedgerPath $pathArgument $unit)) { 'indeterminate' } else { 'non-ledger' }
       } elseif ($mask -band 4) {'indeterminate'}
       elseif ($mask -band 1) {'dispatch'} else {'indeterminate'}
       if ($role -eq 'path-forwarder' -and $family -eq 'new-object' -and ($mask -band 1)) { $role='unclassified';$unknown=$true }

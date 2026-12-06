@@ -60,6 +60,45 @@ try {
   Check (@($c.rows|Where-Object owner).Count -eq 1 -and @($c.violations|Where-Object family -CEQ 'IO.File.ReadAllText').Count -eq 1) 'native type-alias sibling remains independently unowned'
   $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$path='# moved';'other.psm1'=$source}
   Check (@($c.rows|Where-Object owner).Count -eq 0 -and @($c.violations|Where-Object family -CEQ 'IO.File.Open').Count -eq 1) 'same factory text outside actual module has no authority'
+  $appendPath='.orchestrator/orchestration-log-lock.psm1'
+  $appendActual=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'orchestration-log-lock.psm1'),[ref]$null,[ref]$null)
+  $append=@($appendActual.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-OrchestrationLogAppendStream'},$true))
+  Check ($append.Count -eq 1) 'one actual native append factory'
+  $appendSource=$append[0].Extent.Text
+  [IO.File]::WriteAllText((Join-Path $root $appendPath),$appendSource)
+  & git -C $root add -- $appendPath
+  if($LASTEXITCODE){throw 'append fixture track failed'}
+  $appendCases=[ordered]@{
+    canonical=$appendSource
+    trivia=$appendSource.Replace('return [IO.File]',"return <# same append operation #> [IO.File]")
+    broadened=$appendSource.Replace('[IO.FileAccess]::Write,','[IO.FileAccess]::ReadWrite,')
+    changedShare=$appendSource.Replace('[IO.FileShare]::Read)','[IO.FileShare]::ReadWrite)')
+    changedMode=$appendSource.Replace('[IO.FileMode]::Append','[IO.FileMode]::OpenOrCreate')
+    changedPath=$appendSource.Replace('::Open($Path,','::Open($Other,')
+    rebound=$appendSource.Replace('return [IO.File]::Open','$Path = $Other; return [IO.File]::Open')
+    scopedDuplicate=$appendSource+"`n"+'function script:Open-OrchestrationLogAppendStream { return $null }'
+    extraRead=$appendSource.Replace('return [IO.File]::Open','[IO.File]::ReadAllText($Path); return [IO.File]::Open')
+    changedRetry=$appendSource.Replace('-2147024864','-2147024891')
+  }
+  foreach($name in $appendCases.Keys){
+    $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$appendPath=$appendCases[$name]}
+    $sites=@($c.rows|Where-Object {$_.path -ceq $appendPath -and $_.family -ceq 'IO.File.Open'})
+    Check ($sites.Count -eq 1) "append site is inventoried: $name"
+    if($name -cin @('canonical','trivia')){
+      Check ($sites[0].role -ceq 'writer' -and $sites[0].authority -ceq 'dispatch' -and $sites[0].owner -and $sites[0].handled) "exact append site belongs to the writer: $name"
+    }else{
+      Check ($appendCases[$name] -cne $appendSource -and -not $sites[0].owner -and -not $sites[0].handled) "changed append site remains unresolved: $name"
+    }
+  }
+  $sibling='function Write-Sibling([string]$Path) { [IO.File]::Open($Path,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::Read) }'
+  $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$appendPath=($appendSource+"`n"+$sibling)}
+  Check (@($c.rows|Where-Object {$_.path -ceq $appendPath -and $_.family -ceq 'IO.File.Open' -and $_.owner}).Count -eq 1 -and
+    @($c.violations|Where-Object {$_.path -ceq $appendPath -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer'}).Count -eq 1) 'identical sibling open remains an unresolved writer'
+  $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$appendPath='# moved';'other.psm1'=$appendSource}
+  Check (@($c.violations|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer'}).Count -eq 1) 'same append code outside owner module remains unresolved'
+  $nonLedger=$sibling.Replace('::Open($Path,',"::Open('fixture-only.tmp',")
+  $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{'other.psm1'=$nonLedger}
+  Check (@($c.rows|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'IO.File.Open' -and $_.role -ceq 'writer' -and $_.handled -and -not $_.owner -and $_.authority -ceq 'non-ledger'}).Count -eq 1) 'exact non-ledger open remains a handled but non-owner writer'
   # Execute only the extracted real factory against a private synthetic ledger.
   $ledger=Join-Path $root 'dispatch-log.jsonl'
   [IO.File]::WriteAllText($ledger,"one`n")
@@ -73,12 +112,23 @@ try {
       else{Check ($failure -match 'MethodNotFound' -and $null -eq $result) "invocation lookalike has no native stream: $name"}
     } finally {if($result -is [IDisposable]){$result.Dispose()}}
   }
+  Import-Module (Join-Path $PSScriptRoot 'orchestration-log-lock.psm1') -Force
   $streams=& ([scriptblock]::Create($source+"`n"+'@(Open-DispatchLedgerReadStream -Path $args[0];Open-DispatchLedgerReadStream -Path $args[0])')) $ledger
   try {
     Check ($streams.Count -eq 2 -and @($streams|Where-Object {$_.CanRead -and -not $_.CanWrite}).Count -eq 2) 'two actual read-only native owners retained'
     [IO.File]::AppendAllText($ledger,"two`n")
     [IO.File]::AppendAllText($ledger,"three`n")
     Check ([IO.File]::ReadAllText($ledger) -ceq "one`ntwo`nthree`n") 'two appends succeed while actual owner streams held'
+    Invoke-WithOrchestrationLogLock -Root $root -Body {
+      $appendStream=Open-OrchestrationLogAppendStream -Path $ledger
+      try {
+        Check ($appendStream.CanWrite -and -not $appendStream.CanRead) 'actual canonical append stream is write-only'
+        $next=[Text.Encoding]::UTF8.GetBytes("four`n")
+        $appendStream.Write($next,0,$next.Length)
+        $appendStream.Flush($true)
+      } finally { $appendStream.Dispose() }
+    }
+    Check ([IO.File]::ReadAllText($ledger) -ceq "one`ntwo`nthree`nfour`n") 'canonical lock and append succeed with both shared readers held'
   } finally {foreach($stream in $streams){$stream.Dispose()}}
   $locked=@($actual.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Open-DispatchLedgerLockedStream'},$true))
   Check ($locked.Count -eq 1) 'one transaction-only native factory'
@@ -92,14 +142,13 @@ try {
   }
   foreach($name in $lockedCases.Keys){
     $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{$path=$lockedCases[$name]}
-    $sites=@($c.rows|Where-Object family -CEQ 'IO.File.Open')
+    $sites=@($c.rows|Where-Object {$_.path -ceq $path -and $_.family -ceq 'IO.File.Open'})
     if($name -ceq 'canonical'){
       Check ($sites.Count -eq 2 -and @($sites|Where-Object {$_.owner -and $_.handled -and $_.authority -ceq 'dispatch'}).Count -eq 2) 'exact transaction opens bound to owner'
     }else{
       Check ($lockedCases[$name] -cne $lockedSource -and $sites.Count -eq 2 -and @($sites|Where-Object {$_.owner -or $_.handled}).Count -eq 0) "transaction factory control refused: $name"
     }
   }
-  Import-Module (Join-Path $PSScriptRoot 'orchestration-log-lock.psm1') -Force
   Invoke-WithOrchestrationLogLock -Root $root -Body {
     $utf8=[Text.UTF8Encoding]::new($false)
     $raw='{"kind":"synthetic"}'
@@ -127,7 +176,7 @@ try {
     [IO.File]::WriteAllText($ledger,$raw,$utf8)
     Check (-not (Add-DispatchLedgerLockedReceipt -Path $ledger -Bytes $bytes) -and [IO.File]::ReadAllText($ledger) -ceq $raw) 'unterminated legacy tail cannot be joined'
   }
-  "PASS owner factory checks=$checks mutants=$($cases.Count) lockedCases=$($lockedCases.Count); not global census qualification"
+  "PASS owner factory checks=$checks mutants=$($cases.Count) appendCases=$($appendCases.Count) lockedCases=$($lockedCases.Count); not global census qualification"
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if((Split-Path -Parent $full).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or (Split-Path -Leaf $full) -cnotlike 'ledger-owner-factory-*'){throw 'unsafe fixture cleanup'}
