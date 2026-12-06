@@ -107,10 +107,22 @@ try {
   $snapshot=Get-OwnerSnapshot
   Check ($snapshot.Raw -ceq [Text.Encoding]::UTF8.GetString($expected) -and $snapshot.Record.synthetic) 'actual owner snapshot body and BOM-aware decoder'
   $snapshotFunction=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-OwnerSnapshot'},$true))[0]
-  $inline='$reader = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), [Text.Encoding]::UTF8, $true)'
-  Check ($snapshotFunction.Extent.Text.Contains($inline,[StringComparison]::Ordinal)) 'actual owner snapshot directly constructs data-only decoder'
-  $legacy=$snapshotFunction.Extent.Text.Replace('function Get-OwnerSnapshot(', 'function Get-LegacyOwnerSnapshot(').Replace($inline,
-    '$buffer = [IO.MemoryStream]::new($bytes, $false); $reader = [IO.StreamReader]::new($buffer, [Text.Encoding]::UTF8, $true)')
+  $decode=@($snapshotFunction.FindAll({param($n)
+    $n -is [Management.Automation.Language.CommandAst] -and
+      [string]::Equals($n.GetCommandName(),'dispatch-ledger-reader\ConvertFrom-LedgerMemoryText',[StringComparison]::Ordinal)
+  },$true))
+  $bound='$raw = dispatch-ledger-reader\ConvertFrom-LedgerMemoryText -Bytes $bytes'
+  Check ($decode.Count -eq 1 -and $decode[0].InvocationOperator -eq [Management.Automation.Language.TokenKind]::Unknown -and
+    $decode[0].Parent -is [Management.Automation.Language.PipelineAst] -and -not $decode[0].Parent.Background -and
+    $decode[0].Parent.PipelineElements.Count -eq 1 -and
+    $decode[0].Parent.Parent -is [Management.Automation.Language.AssignmentStatementAst] -and
+    [string]::Equals($decode[0].Parent.Parent.Extent.Text,$bound,[StringComparison]::Ordinal)) 'snapshot decodes the captured byte array through the owner module'
+  $inline=@'
+$reader = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), [Text.Encoding]::UTF8, $true)
+    try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
+'@
+  $legacy=$snapshotFunction.Extent.Text.Replace('function Get-OwnerSnapshot(', 'function Get-LegacyOwnerSnapshot(').Replace($bound,$inline)
+  Check ($legacy.Contains($inline,[StringComparison]::Ordinal) -and -not $legacy.Contains($bound,[StringComparison]::Ordinal)) 'legacy oracle restores the original inline decoder'
   . ([scriptblock]::Create($legacy))
   $text="{`r`n  `"schemaVersion`":4,`"synthetic`":true,`"text`":`"caf$([char]0xe9)`"`r`n}"
   $encodings=@([Text.UTF8Encoding]::new($false),[Text.UTF8Encoding]::new($true),
