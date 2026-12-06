@@ -61,7 +61,10 @@ Assert-Reader (@($calls[0].CommandElements | Where-Object { $_ -is [Management.A
 $owner=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1'))
 Assert-Reader ($owner -notmatch 'Import-Module|review-head-contract|query-ledgers\.ps1') 'owner/parser import recursion'
 Assert-Reader ($owner -match '\[IO.File\]::Open\(\$Path,\[IO.FileMode\]::Open,\[IO.FileAccess\]::Read,\[IO.FileShare\]::ReadWrite\)') 'canonical read-only shared owner open changed'
-Assert-Reader (@($census.rows | Where-Object { $_.role -eq 'reader' -and -not $_.test -and $_.family -ne 'owner-api' -and $_.authority -eq 'dispatch' }).Count -eq 1) 'sole native owner violated'
+$nativeDispatchReaders=@($census.rows | Where-Object { $_.role -eq 'reader' -and -not $_.test -and $_.family -ne 'owner-api' -and $_.authority -eq 'dispatch' })
+Assert-Reader ($nativeDispatchReaders.Count -eq 3 -and -not @($nativeDispatchReaders | Where-Object {
+    $_.path -cne '.orchestrator/dispatch-ledger-reader.psm1' -or $_.family -cne 'IO.File.Open' -or -not $_.owner -or -not $_.handled
+  }).Count) 'sole native owner violated: one snapshot open and two exact transaction opens required in the owner module'
 $review=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'review-head-contract.psm1'))
 $reviewAst=[Management.Automation.Language.Parser]::ParseInput($review,[ref]$tokens,[ref]$errors)
 $adapter=$reviewAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-ExactHeadReviewHistory'},$true)
