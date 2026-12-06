@@ -1152,17 +1152,30 @@ function ConvertFrom-LedgerMemoryText {
         $method=$node.Member.Value
         $argument=if ($node.Arguments.Count) { $node.Arguments[0] } else { $node }
         $family=if ($type -match '(FileStream|StreamReader)$') { $Matches[1] } else { "IO.File.$method" }
-        if ($family -match '^IO\.File\.(Exists|Delete|Move|Copy|Replace|Write.*|Append.*|Create.*|OpenWrite|Get.*|Set.*)$') { $role='writer' }
+        if ($family -ieq 'IO.File.Create') { $role='reader' }
+        elseif ($family -match '^IO\.File\.(Exists|Delete|Move|Copy|Replace|Write.*|Append.*|Create.*|OpenWrite|Get.*|Set.*)$') { $role='writer' }
         elseif ($family -match '^IO\.File\.(Open|OpenRead|OpenText|ReadLines|ReadAllLines|ReadAllText|ReadAllBytes)$|^(StreamReader|FileStream)$') {
           $role='reader'
           if ($family -in @('IO.File.Open','FileStream')) {
             $mode=if ($node.Arguments.Count -gt 1) { $node.Arguments[1] }
             $access=if ($node.Arguments.Count -gt 2) { $node.Arguments[2] }
-            $writeMode=$mode -is [Management.Automation.Language.MemberExpressionAst] -and $mode.Static -and
-              $mode.Expression -is [Management.Automation.Language.TypeExpressionAst] -and $mode.Expression.TypeName.FullName -match '^(System\.)?IO\.FileMode$' -and $mode.Member.Value -in @('Create','CreateNew','Append')
-            $writeAccess=$access -is [Management.Automation.Language.MemberExpressionAst] -and $access.Static -and
-              $access.Expression -is [Management.Automation.Language.TypeExpressionAst] -and $access.Expression.TypeName.FullName -match '^(System\.)?IO\.FileAccess$' -and $access.Member.Value -eq 'Write'
-            if ($writeMode -or $writeAccess) { $role='writer' }
+            # Create/CreateNew select file creation, not write-only access.
+            # The mode-only overload defaults to read/write except for Append.
+            $knownOpen=-not $unknown -and (
+              ($type -cmatch '\A(?:System\.)?IO\.File\z' -and $method -ceq 'Open' -and $node.Arguments.Count -in @(2,3,4)) -or
+              ($type -cmatch '\A(?:System\.)?IO\.FileStream\z' -and $method -ceq 'new' -and $node.Arguments.Count -in @(2,3,4,5,6)))
+            $knownMode=$mode -is [Management.Automation.Language.MemberExpressionAst] -and
+              $mode -isnot [Management.Automation.Language.InvokeMemberExpressionAst] -and $mode.Static -and -not $mode.NullConditional -and
+              $mode.Expression -is [Management.Automation.Language.TypeExpressionAst] -and $mode.Expression.TypeName.FullName -cmatch '\A(?:System\.)?IO\.FileMode\z' -and
+              $mode.Member -is [Management.Automation.Language.StringConstantExpressionAst] -and
+              $mode.Member.Value -cin @('Create','CreateNew','Open','OpenOrCreate','Truncate','Append')
+            $writeAccess=$access -is [Management.Automation.Language.MemberExpressionAst] -and
+              $access -isnot [Management.Automation.Language.InvokeMemberExpressionAst] -and $access.Static -and -not $access.NullConditional -and
+              $access.Expression -is [Management.Automation.Language.TypeExpressionAst] -and $access.Expression.TypeName.FullName -cmatch '\A(?:System\.)?IO\.FileAccess\z' -and
+              $access.Member -is [Management.Automation.Language.StringConstantExpressionAst] -and $access.Member.Value -ceq 'Write'
+            if ($knownOpen -and $knownMode -and ($writeAccess -or ($node.Arguments.Count -eq 2 -and $mode.Member.Value -ceq 'Append'))) {
+              $role='writer'
+            }
           }
         } else { $role='unclassified';$unknown=$true }
         $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens -or
@@ -1203,7 +1216,8 @@ function ConvertFrom-LedgerMemoryText {
           foreach ($match in $nativeMatches) {
             $method=$match.Groups['method'].Value
             $streamSite=@($streamSites | Where-Object index -EQ $match.Index)
-            $embeddedRole=if ($match.Groups['type'].Value -ceq 'FileStream' -and $streamSite.Count -eq 1 -and $streamSite[0].writer) { 'writer' }
+            $embeddedRole=if ($method -ceq 'Create') { 'reader' }
+              elseif ($match.Groups['type'].Value -ceq 'FileStream' -and $streamSite.Count -eq 1 -and $streamSite[0].writer) { 'writer' }
               elseif ($method -match '^(Exists|Delete|Move|Copy|Replace|Write.*|Append.*|Create.*|OpenWrite|Get.*|Set.*)$') { 'writer' }
               elseif ($match.Groups['type'].Success -or $method -match '^(Open|OpenRead|OpenText|ReadLines|ReadAllLines|ReadAllText|ReadAllBytes)$') { 'reader' }
               else { 'unclassified' }
