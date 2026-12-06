@@ -21,7 +21,19 @@ $prelude = $prelude.Replace("`r`n", "`n")
 $expected = Replace-One $baseline "'isolation','controller')][string]`$Part" "'isolation','controller','hosted-controller','hosted-main')][string]`$Part"
 $expected = Replace-One $expected "`$ErrorActionPreference = 'Stop'" ("`$ErrorActionPreference = 'Stop'`n" + $prelude)
 $expected = Replace-One $expected "  if(`$Part-eq'all') {`n  Test-ControllerOrder" "  if(`$Part-eq'all') {`n  if (-not `$skipControllerOrder) { Test-ControllerOrder }"
-Assert-True ($source -ceq $expected) 'full ordinary source, assertions, mutants and cleanup conserved with only hosted selector guards'
+$snapshot = '    $ownerHash=Hash-File $owner;$ownerEntries=(@(Get-ChildItem $lock -Force|ForEach-Object Name)-join '','')'
+$publicationWait = @'
+    if ($shape -ceq 'Gate') {
+      # The child can write its marker before the wrapper publishes the started owner.
+      $wrapperPid = [int][IO.File]::ReadAllText($barrier.Output + '.started')
+      Wait-For {
+        try { $published = Read-Json $owner } catch [IO.IOException] { return $false }
+        $published.pid -eq $wrapperPid -and $published.state -ceq 'started' -and $published.childPid -gt 0
+      } 'Gate barrier started owner publication'
+    }
+'@
+$expected = Replace-One $expected $snapshot ($publicationWait.Replace("`r`n", "`n") + "`n" + $snapshot)
+Assert-True ([string]::Equals($source, $expected, [StringComparison]::Ordinal)) 'full ordinary source, assertions, mutants and cleanup conserved with only hosted selector guards and the exact owner publication wait'
 
 # End before the clock, source loading, temporary files or process fixtures.
 $prefix = $source.Substring(0, $source.IndexOf('$suiteClock ='))
