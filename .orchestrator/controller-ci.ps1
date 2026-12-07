@@ -180,9 +180,8 @@ if ($Mode -ceq 'Plan') {
   $executionItems = New-CiAssignments $inventory $Items $manifest $profile $ControllerRoot -ShardCount $shardCount
   $planShards = @(0..($shardCount-1) | ForEach-Object { $n=$_; @{shard=$n;estimatedMs=[long](($executionItems | Where-Object shard -EQ $n | Measure-Object estimatedMs -Sum).Sum)} })
   $sourceHead = Get-CiSourceHead $ControllerRoot $checkoutHead
-  # The workflow's explicit role input decides the bound: a candidate plan is
-  # bounded on any checkout and runner; only role=baseline (a comparison run)
-  # records the bound without enforcing it.
+  # Plan records the workflow role and scheduling estimates. Merge enforces
+  # the actual shard wall-time bound for both roles.
   $bound = Get-CiPlanBound $Role $planShards $executionItems $checkoutHead ([string]$env:GITHUB_SHA) 300000
   $plan = [ordered]@{ schemaVersion='controller-ci-plan/v1'; controllerHead=$sourceHead
     checkoutHead=$checkoutHead; productSha=$ProductSha; runnerHead=$env:GITHUB_SHA; inventory=$inventory; selected=$selected

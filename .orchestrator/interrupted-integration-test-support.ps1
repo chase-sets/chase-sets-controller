@@ -1166,6 +1166,19 @@ function Protect-NativeFailureContext($Result) {
   $safe|ConvertTo-Json -Depth 3 -Compress
 }
 
+function Invoke-9334LiveRootWitnessControl {
+  # Paired negative: a registered launcher with the observer's exact live
+  # identity must still refuse and must not be labeled a descendant.
+  $observerStart=(Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')
+  $liveRootError=$null
+  try {
+    Assert-InterruptedIntegrationTreeDead @{launcherPid=$PID;childPid=[int]::MaxValue;launcherStartIdentity=$observerStart;childStartIdentity=$observerStart}
+  } catch { $liveRootError=$_.Exception }
+  Proof9334 ($null -ne $liveRootError -and $liveRootError.Message -ceq 'INTEGRATION_RESUME_PRIOR_OWNER: live root') 'exact registered live launcher refuses before successor admission'
+  $liveRootWitness=$liveRootError.Data['interrupted-integration-process/v1']
+  Proof9334 ($null -ne $liveRootWitness -and $liveRootWitness.kind -ceq 'live-root' -and $liveRootWitness.role -ceq 'launcher' -and $liveRootWitness.launcherPid -eq $PID -and $liveRootWitness.observedPid -eq $PID -and ([datetimeoffset]$liveRootWitness.launcherStartedAt) -eq ([datetimeoffset]$observerStart) -and [Math]::Abs(([datetimeoffset]$liveRootWitness.observedStartedAt).Ticks-([datetimeoffset]$observerStart).Ticks) -lt 10) 'failure witness preserves the exact registered live root identity'
+}
+
 function Test-9334OrdinaryCarrier([ValidateSet('ordinary-dispatch','ordinary-rebase','ordinary-watchdog','successor-rebase','successor-publication','successor-amend','successor-dispatch','successor-completion','successor-depth','successor-watchdog')][string]$Carrier,[ValidateSet('','ordinary-rebase-live','ordinary-rebase-retry','ordinary-admission','ordinary-state','ordinary-sources','ordinary-historical','ordinary-publication','ordinary-scope','ordinary-publication-refusals')][string]$Part='') {
   Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking
   . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
@@ -1966,16 +1979,7 @@ exit $LASTEXITCODE
       return
     }
     if ($Carrier -ceq 'successor-publication') {
-      # Paired negative: a registered launcher with the observer's exact live
-      # identity must still refuse and must not be labeled a descendant.
-      $observerStart=(Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')
-      $liveRootError=$null
-      try {
-        Assert-InterruptedIntegrationTreeDead @{launcherPid=$PID;childPid=[int]::MaxValue;launcherStartIdentity=$observerStart;childStartIdentity=$observerStart}
-      } catch { $liveRootError=$_.Exception }
-      Proof9334 ($null -ne $liveRootError -and $liveRootError.Message -ceq 'INTEGRATION_RESUME_PRIOR_OWNER: live root') 'exact registered live launcher refuses before successor admission'
-      $liveRootWitness=$liveRootError.Data['interrupted-integration-process/v1']
-      Proof9334 ($null -ne $liveRootWitness -and $liveRootWitness.kind -ceq 'live-root' -and $liveRootWitness.role -ceq 'launcher' -and $liveRootWitness.launcherPid -eq $PID -and $liveRootWitness.observedPid -eq $PID -and ([datetimeoffset]$liveRootWitness.launcherStartedAt) -eq ([datetimeoffset]$observerStart) -and [Math]::Abs(([datetimeoffset]$liveRootWitness.observedStartedAt).Ticks-([datetimeoffset]$observerStart).Ticks) -lt 10) 'failure witness preserves the exact registered live root identity'
+      Invoke-9334LiveRootWitnessControl
       # AC3 single publication across launches, independent of the admission census:
       # a prior-launch publication appearing after admission refuses before any push.
       # Two successors per fixture stay inside the retained depth bound.
