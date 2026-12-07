@@ -103,47 +103,17 @@ try{
   Assert-Ci ((Split-Path -Parent $resolved)-ceq[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/')) 'unsafe stale-part fixture cleanup'
   Remove-Item -LiteralPath $resolved -Recurse -Force
 }
-# Plan-mode bound ([#123 [controller] Run dispatch-lane.test.ps1 on hosted CI in parts within the shard bound](https://github.com/chase-sets/chase-sets-controller/issues/123)):
-# a candidate plan refuses a largest shard estimate over 300 s and any
-# fallback, equal-split or whole-item stale estimate; a split part's own stale
-# record stays accepted.
-$boundTasks=@(@{identity='test:a';timingSource='recorded'},@{identity='test:b#x';timingSource='recorded-part'},@{identity='test:c#y';timingSource='stale-recorded-part'},@{identity='test:e';timingSource='local-only'})
-$boundShards=@(@{shard=0;estimatedMs=300000},@{shard=1;estimatedMs=120000})
-Assert-Ci ((Assert-CiPlanBound $boundShards $boundTasks 300000)-eq300000) 'plan bound refused an observed plan at the bound'
-Refuses-Sharding {Assert-CiPlanBound @(@{shard=0;estimatedMs=300001}) $boundTasks 300000}
-Refuses-Sharding {Assert-CiPlanBound $boundShards (@($boundTasks)+@(@{identity='test:d';timingSource='stale-recorded'})) 300000}
-foreach($source in @('fallback','recorded-split-estimate','stale-recorded-split-estimate','fallback-split-estimate')){
-  Refuses-Sharding {Assert-CiPlanBound $boundShards (@($boundTasks)+@(@{identity="test:$source";timingSource=$source})) 300000}
-}
-$boundDefinition=(Get-Command Assert-CiPlanBound).Definition
-# Each mutant removes one check; the plan only that check refuses is then
-# accepted, so every refusal control above turns red against its mutant.
-foreach($boundMutant in @(
-  @{edit=@('-le $BoundMs','-le [long]::MaxValue');shards=@(@{shard=0;estimatedMs=300001});tasks=$boundTasks},
-  @{edit=@("-ceq 'fallback'","-ceq 'never'");shards=$boundShards;tasks=(@($boundTasks)+@(@{identity='test:f';timingSource='fallback'}))},
-  @{edit=@("-ceq 'stale-recorded'","-ceq 'never-stale'");shards=$boundShards;tasks=(@($boundTasks)+@(@{identity='test:d';timingSource='stale-recorded'}))},
-  @{edit=@("EndsWith('-split-estimate'","EndsWith('-never'");shards=$boundShards;tasks=(@($boundTasks)+@(@{identity='test:g#z';timingSource='recorded-split-estimate'}))}
-)){
-  Assert-Ci ($boundDefinition.Contains($boundMutant.edit[0],[StringComparison]::Ordinal)) "plan bound mutant anchor missing: $($boundMutant.edit[0])"
-  Refuses-Sharding {Assert-CiPlanBound $boundMutant.shards $boundMutant.tasks 300000}
-  & {
-    . ([scriptblock]::Create("function Assert-CiPlanBound {`n$($boundDefinition.Replace($boundMutant.edit[0],$boundMutant.edit[1]))`n}"))
-    $accepted=$true;try{[void](Assert-CiPlanBound $boundMutant.shards $boundMutant.tasks 300000)}catch{$accepted=$false}
-    Assert-Ci $accepted "plan bound mutant survived: $($boundMutant.edit[0]) is not load-bearing"
-  }
-}
-# Role, not commit identity, decides enforcement. A candidate on a foreign
-# checkout (runner head differs from the checkout, as with --ref main
-# -f controller_head=<candidate>) is still bounded; only role=baseline is not.
+# Estimates only schedule work, including on a foreign candidate checkout.
 $foreignCheckout='a'*40;$foreignRunner='b'*40
-$overBound=@(@{shard=0;estimatedMs=300001})
-$candidateBound=Get-CiPlanBound 'candidate' $boundShards $boundTasks $foreignCheckout $foreignRunner 300000
-Assert-Ci ($candidateBound.role-ceq'candidate'-and$candidateBound.enforced-eq$true-and$candidateBound.maxEstimatedMs-eq300000-and$candidateBound.checkoutHead-ceq$foreignCheckout-and$candidateBound.runnerHead-ceq$foreignRunner) 'candidate plan bound not recorded as enforced'
-Refuses-Sharding {Get-CiPlanBound 'candidate' $overBound $boundTasks $foreignCheckout $foreignRunner 300000}
-Refuses-Sharding {Get-CiPlanBound 'candidate' $boundShards (@($boundTasks)+@(@{identity='test:d';timingSource='stale-recorded'})) $foreignCheckout $foreignRunner 300000}
-$baselineBound=Get-CiPlanBound 'baseline' $overBound (@($boundTasks)+@(@{identity='test:f';timingSource='fallback'})) $foreignCheckout $foreignRunner 300000
-Assert-Ci ($baselineBound.role-ceq'baseline'-and$baselineBound.enforced-eq$false-and$baselineBound.maxEstimatedMs-eq300001) 'baseline plan bound not recorded as unenforced'
-foreach($badRole in @('','self','Candidate','BASELINE')){Refuses-Sharding {Get-CiPlanBound $badRole $boundShards $boundTasks $foreignCheckout $foreignRunner 300000}}
+$overBound=@(@{shard=0;estimatedMs=320251})
+$boundTasks=@('recorded','recorded-part','local-only','stale-recorded','stale-recorded-part','fallback','fallback-split-estimate'|ForEach-Object{@{timingSource=$_}})
+$candidateBound=Get-CiPlanBound 'candidate' $overBound $boundTasks $foreignCheckout $foreignRunner 300000
+Assert-Ci ($candidateBound.role-ceq'candidate'-and$candidateBound.enforced-eq$true-and$candidateBound.measurement-ceq'actual-shard-wall/v1'-and
+  $candidateBound.boundMs-eq300000-and$candidateBound.maxEstimatedMs-eq320251-and$candidateBound.nonCurrentEstimateCount-eq4-and
+  $candidateBound.checkoutHead-ceq$foreignCheckout-and$candidateBound.runnerHead-ceq$foreignRunner) 'candidate plan did not retain advisory estimates and exact role/bound'
+$baselineBound=Get-CiPlanBound 'baseline' $overBound $boundTasks $foreignCheckout $foreignRunner 300000
+Assert-Ci ($baselineBound.role-ceq'baseline'-and$baselineBound.enforced-eq$false-and$baselineBound.maxEstimatedMs-eq320251) 'baseline acquired candidate authority'
+foreach($badRole in @('','self','Candidate','BASELINE')){Refuses-Sharding {Get-CiPlanBound $badRole $overBound $boundTasks $foreignCheckout $foreignRunner 300000}}
 $roleDefinition=(Get-Command Get-CiPlanBound).Definition
 foreach($roleMutant in @(
   @('$enforced = $Role -cne ''baseline''','$enforced = $Role -cne ''baseline'' -and $RunnerHead -ceq $CheckoutHead'),
@@ -152,9 +122,69 @@ foreach($roleMutant in @(
   Assert-Ci ($roleDefinition.Contains($roleMutant[0],[StringComparison]::Ordinal)) 'plan role mutant anchor missing'
   & {
     . ([scriptblock]::Create("function Get-CiPlanBound {`n$($roleDefinition.Replace($roleMutant[0],$roleMutant[1]))`n}"))
-    $accepted=$true;try{[void](Get-CiPlanBound 'candidate' $overBound $boundTasks $foreignCheckout $foreignRunner 300000)}catch{$accepted=$false}
-    Assert-Ci $accepted "plan role mutant survived: $($roleMutant[1])"
+    $mutantBound=Get-CiPlanBound 'candidate' $overBound $boundTasks $foreignCheckout $foreignRunner 300000
+    Assert-Ci (-not $mutantBound.enforced) "plan role mutant did not strip candidate authority: $($roleMutant[1])"
   }
+}
+
+# Exercise the real aggregate entrypoint with exact synthetic plan and shard
+# receipts, including an empty shard. No Actions runner or suite is launched.
+$mergeRoot=Join-Path ([IO.Path]::GetTempPath()) ('ci-shard-wall-'+[guid]::NewGuid().ToString('N'))
+$mergePlanPath=Join-Path $mergeRoot 'plan.json'
+$mergeEntry=Join-Path $PSScriptRoot 'controller-ci.ps1'
+$mergeHost=(Get-Process -Id $PID).Path
+try {
+  foreach($control in @(
+    @{name='at-bound';elapsed=300000;item='PASS';coverage='full';timing='PASS';outcome='PASS';exit=0},
+    @{name='over';elapsed=300000.1;item='PASS';coverage='full';timing='FAIL';reason='over-budget';outcome='FAIL';exit=1},
+    @{name='missing';item='PASS';coverage='full';timing='FAIL';reason='missing-or-invalid';outcome='FAIL';exit=1},
+    @{name='null';elapsed=$null;item='PASS';coverage='full';timing='FAIL';reason='missing-or-invalid';outcome='FAIL';exit=1},
+    @{name='string';elapsed='1';item='PASS';coverage='full';timing='FAIL';reason='missing-or-invalid';outcome='FAIL';exit=1},
+    @{name='functional-in-bound';elapsed=100;item='FAIL';coverage='full';timing='PASS';outcome='FAIL';exit=1},
+    @{name='functional';elapsed=300001;item='FAIL';coverage='full';timing='FAIL';reason='over-budget';outcome='FAIL';exit=1},
+    @{name='incomplete';elapsed=300001;item='PASS';coverage='partial';timing='FAIL';reason='over-budget';outcome='INCOMPLETE_CI';exit=1}
+  )) {
+    $caseDir=Join-Path $mergeRoot $control.name
+    $selected=@(@{identity='test:pinned';shard=0})
+    $required=$selected
+    if($control.coverage-ceq'partial'){$required+=@(@{identity='test:not-run';shard=0})}
+    $mergePlan=@{schemaVersion='controller-ci-plan/v1';controllerHead=('a'*40);checkoutHead=$foreignCheckout;runnerHead=$foreignRunner
+      productSha=('c'*40);scope='full';inventory=$required;selected=$selected;startedUtc=[DateTime]::UtcNow.ToString('o')
+      planning=@{bound=(Get-CiPlanBound 'candidate' $overBound $boundTasks $foreignCheckout $foreignRunner 999999)}}
+    Write-CiJson $mergePlan $mergePlanPath
+    $planDigest=(Get-FileHash -LiteralPath $mergePlanPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    for($n=0;$n-lt10;$n++){
+      $receipt=@{schemaVersion='controller-ci-shard/v1';shard=$n;controllerHead=$mergePlan.controllerHead
+        checkoutHead=$mergePlan.checkoutHead;productSha=$mergePlan.productSha;planSha256=$planDigest;elapsedMs=0;results=@()}
+      if($n-eq0){
+        $receipt.results=@(@{identity='test:pinned';result=$control.item;exitCode=$(if($control.item-ceq'PASS'){0}else{7});elapsedMs=1})
+      }
+      if($n-eq9){
+        if($control.ContainsKey('elapsed')){$receipt.elapsedMs=$control.elapsed}else{$receipt.Remove('elapsedMs')}
+      }
+      Write-CiJson $receipt (Join-Path $caseDir "$n/shard.json")
+    }
+    $mergeOutput=@(& $mergeHost -NoProfile -NonInteractive -File $mergeEntry -Mode Merge -PlanPath $mergePlanPath -OutputDirectory $caseDir 2>&1)
+    Assert-Ci ($LASTEXITCODE-eq$control.exit) "aggregate exit for $($control.name): $mergeOutput"
+    $final=Get-Content -LiteralPath (Join-Path $caseDir 'final.json') -Raw | ConvertFrom-Json -Depth 40 -DateKind String
+    Assert-Ci ($final.execution.outcome-ceq$control.outcome-and$final.ci.timing.status-ceq$control.timing-and$final.ci.timing.boundMs-eq300000-and
+      $final.ci.timing.measurement-ceq'actual-shard-wall/v1'-and$final.ci.planSha256-ceq$planDigest-and$final.results[0].result-ceq$control.item) "aggregate evidence for $($control.name)"
+    if($control.reason){
+      Assert-Ci ($final.ci.timing.violations.Count-eq1-and$final.ci.timing.violations[0].shard-eq9-and
+        $final.ci.timing.violations[0].reason-ceq$control.reason) "aggregate timing witness for $($control.name)"
+    }
+    if($control.coverage-ceq'partial'){
+      Assert-Ci ($final.execution.notRun.Count-eq1-and$final.execution.notRun[0]-ceq'test:not-run') 'timing failure hid incomplete coverage'
+    }
+  }
+} finally {
+  $resolved=[IO.Path]::GetFullPath($mergeRoot)
+  Assert-Ci ((Split-Path -Parent $resolved)-ceq[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/')) 'unsafe merge fixture cleanup'
+  if(Test-Path -LiteralPath $resolved){Remove-Item -LiteralPath $resolved -Recurse -Force}
+}
+foreach($invalid in @([double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity,-1,$true,@(1,2))){
+  $timing=Get-CiShardTiming @(@{shard=1;elapsedMs=$invalid})
+  Assert-Ci ($timing.status-ceq'FAIL'-and$timing.violations[0].reason-ceq'missing-or-invalid') 'invalid scalar timing accepted'
 }
 $ciTokens=$null;$ciErrors=$null
 $ciAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'controller-ci.ps1'),[ref]$ciTokens,[ref]$ciErrors)
@@ -191,7 +221,7 @@ function Assert-PlanBoundWired($Ast,[string]$Workflow){
   Assert-Ci ($roleParameter.Count-eq1-and$roleParameter[0].Extent.Text-ceq"[ValidateSet('candidate','baseline')][string]`$Role = 'candidate'") 'Plan role parameter/default changed'
   $planBlock=@($Ast.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq "`$Mode -ceq 'Plan'"})
   Assert-Ci ($planBlock.Count-eq1) 'Plan mode block missing'
-  $calls=@($planBlock[0].FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -cin @('Get-CiPlanBound','Assert-CiPlanBound')},$true))
+  $calls=@($planBlock[0].FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq'Get-CiPlanBound'},$true))
   Assert-Ci ($calls.Count-eq1-and$calls[0].Extent.Text-ceq'Get-CiPlanBound $Role $planShards $executionItems $checkoutHead ([string]$env:GITHUB_SHA) 300000') 'Plan mode does not bound the plan by its role'
   $guard=$calls[0].Parent;while($guard-and$guard-isnot[Management.Automation.Language.IfStatementAst]-and$guard-ne$planBlock[0]){$guard=$guard.Parent}
   Assert-Ci ($guard-eq$planBlock[0]) 'Plan bound is conditional inside Plan mode'
@@ -255,7 +285,7 @@ foreach($wiringMutant in @(
     if($wiringMutant[1].Contains('event_name')-or$wiringMutant[1].Contains("|| 'candidate' }}")){Refuses-Sharding {Assert-CiWorkflowRoles $workflowText.Replace($wiringMutant[1],$wiringMutant[2])}}
   }
 }
-Write-Output 'PASS plan bound: over-300 s, fallback, split-estimate and whole-item stale plans refused (stale part accepted); candidate on a foreign checkout enforced, baseline recorded unenforced; push runs plan as baseline; check/role/wiring mutants red'
+Write-Output 'PASS advisory estimates and actual shard wall bound: 300000 ms accepted, fractionally over/missing/invalid refused; functional failure and incomplete coverage retained; baseline stays comparison-only'
 . (Join-Path $PSScriptRoot 'suite-parts.ps1')
 Refuses-Sharding {Assert-SuiteSelection 'unknown' @('left','right') @{Part='unknown'} @('Case')}
 Refuses-Sharding {Assert-SuiteSelection 'left' @('left','right') @{Part='left';Case='all'} @('Case')}
@@ -265,4 +295,4 @@ foreach($entry in (Get-HeavySuitePartMap).GetEnumerator()){
 }
 Refuses-Sharding {Get-HeavySuitePartSelector 'legacy' @{Part='legacy';PrecursorOnly=$true}}
 if($EvidenceDirectory){Write-CiJson $receipts (Join-Path $EvidenceDirectory 'sharding-controls.json')}
-Write-Output 'PASS plan-bound 16..48, 15/49 refused with range mutants red, role-keyed plan-mode 300 s bound, legacy-ten, stale part observations over equal-weight split (mutant red), exact/empty receipt replay, deterministic ties/fallback and count/mapping/selector/exclusion bypass controls'
+Write-Output 'PASS plan-bound 16..48, 15/49 refused with range mutants red, role/wiring mutants red, legacy-ten, stale part observations over equal-weight split (mutant red), exact/empty receipt replay, deterministic ties/fallback and count/mapping/selector/exclusion bypass controls'
