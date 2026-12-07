@@ -44,7 +44,8 @@ existing gates, and idle admits no fresh work. Pace needs positive
 `conservativeSpareUnitsPerHour` and measured exact-cohort
 `fitsInConservativeSpare` of at least one. The pool already estimates pending
 cost, so unpriced pending work alone does not block a fit. Null conservative
-spare, unknown advice or unknown census means zero. No local burn or headroom math.
+spare means pace capacity is unknown.
+Unknown advice or census means zero. No local burn or headroom math.
 Provider `newLaneAllowance` is for this candidate only. Require the pacing
 result's candidate provider/model/effort and
 `registryAuthorityDigest` to match `-PrepareRoute` (the digest is under
