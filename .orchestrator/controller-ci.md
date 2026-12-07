@@ -5,19 +5,17 @@ The public repository is https://github.com/chase-sets/chase-sets-controller.
 `main` only. There are no PR triggers. Actions are SHA-pinned, tokens are
 read-only, checkout credentials are not persisted, and no repository secrets
 are required. A calibrated plan raises the shard count from 16 until the LPT
-predicted maximum is at most 200000 ms, capped at 48. When no count meets that
-target, the cap is used if its predicted maximum is at most 300000 ms. Each
-execution shard must finish within 300000 ms. The workflow input `role`
-(`candidate`, the default, or `baseline`) is passed to Plan mode and decides
-enforcement; the runner ref and checkout are not consulted
-([#123 [controller] Run dispatch-lane.test.ps1 on hosted CI in parts within the shard bound](https://github.com/chase-sets/chase-sets-controller/issues/123)).
-Unless the role is `baseline`, Plan refuses a plan whose largest shard
-`estimatedMs` exceeds 300000 or whose items use `fallback`, whole-item
-`stale-recorded` or `*-split-estimate` timings; `stale-recorded-part` is
-accepted. This holds for a candidate dispatched from `--ref main` against a
-foreign checkout. A `baseline` run is a comparison run. `planning.bound`
-records `role`, `enforced`, `boundMs`, `maxEstimatedMs`, `checkoutHead`
-and `runnerHead` for both roles. A `push` run on `main` has no inputs and
+predicted maximum is at most 200000 ms, capped at 48. Plan uses the recorded
+shard count and timing estimates to schedule work. Stale, split, fallback and
+over-budget estimates are advisory; they cannot qualify a run or prevent it
+from collecting actual evidence. Merge checks every exact shard receipt,
+including empty shards, for a finite nonnegative elapsed time at most 300000 ms.
+The workflow input `role` (`candidate`, the default, or `baseline`) is passed
+to Plan and distinguishes candidate qualification from comparison, independent
+of runner and checkout identity. `planning.bound` records `role`,
+`enforced`, `measurement`, `boundMs`, `maxEstimatedMs`,
+`nonCurrentEstimateCount`, `checkoutHead` and `runnerHead` for both roles.
+A `push` run on `main` has no inputs and
 plans as `baseline`, so it is a recording run whose durations can be
 appended; a dispatch without `role` stays `candidate`
 ([#225 [controller] Hosted battery push runs on main plan as enforced candidates and refuse stale records](https://github.com/chase-sets/chase-sets-controller/issues/225)).
@@ -78,21 +76,27 @@ gh workflow run controller-battery.yml -R chase-sets/chase-sets-controller --ref
 
 The same candidate runner/workflow commit and product SHA must execute baseline
 and candidate sequentially for a gate pair. The baseline passes
-`-f role=baseline`, so its plan records `enforced: false` and the base's
-shard sizes cannot fail its plan. The candidate passes `-f role=candidate`
-(also the default) and must satisfy the bound. Keep every run ID, exact plan bytes,
+`-f role=baseline`, so its plan records `enforced: false` and carries no
+candidate authority. The candidate passes `-f role=candidate` (also the default).
+Both runs record and check actual shard wall time. Keep every run ID, exact plan bytes,
 raw item logs, shard receipts and final receipt. A green shard job is not proof
 that its items passed.
 
 Before accepting a run as candidate evidence, inspect its exact downloaded
 `plan.json`: `planning.bound.role` must be the string `candidate` and
-`planning.bound.enforced` must be the JSON boolean `true`. Refuse candidate
-evidence if either field is absent, has another type or value, or belongs to
-a different plan than the digest bound by the shard and final receipts. A
+`planning.bound.enforced` must be the JSON boolean `true`. For a runner using
+this policy, verify `planning.bound.measurement` is `actual-shard-wall/v1`
+and the final receipt's `ci.timing` has the same measurement, a 300000 ms bound,
+`status: PASS` and no violations. Check that the exact shard receipts agree.
+Refuse candidate evidence if any required field is absent, has another type or
+value, or belongs to a different plan than the digest bound by the shard and
+final receipts. A
 `role=baseline` plan always remains comparison/recording evidence, even if
 all its items pass. Do not infer candidate enforcement from the workflow ref,
 checkout head, run conclusion or the final receipt alone. This is a required
-evidence-acceptance step, not a claim that Merge enforces the plan role.
+evidence-acceptance step: Merge enforces the wall bound for both roles, not
+candidate eligibility. A timing failure prevents PASS, but the final receipt
+still includes functional failures and missing coverage.
 
 ## Calibration
 
@@ -102,7 +106,8 @@ case and mutant tables; mutant children retain their original focused cases.
 Board arms keep candidate/inert and ten-item/scan together. Cleanup remains a
 whole item, including construction and synchronous teardown.
 
-Calibrate the entire candidate inventory on hosted runners before the gate.
+Use hosted durations to improve scheduling, not as a prerequisite to run the
+gate.
 `controller-ci-record-durations.ps1 -RecordPlanPath <plan> -ResultPath <final>
 -OutputPath .orchestrator/controller-ci-durations.json` records exact Git blob
 UTF-8 source digests, not console-decoded text or worktree fallback. CRLF is
@@ -119,39 +124,27 @@ original run/head/plan provenance; they are not relabeled as new executions.
 
 Run `controller-ci-prediction.ps1 -EvidenceDirectory <evidence> -CalibrationPlanPath
 <plan> -WriteProfile` to replay N=16..48 and record the chosen N (above). No
-count within 300000 ms means stop for decomposition. Every estimate must be a
-hosted observation of that exact execution identity: `recorded`,
+count within 300000 ms means the profile needs decomposition before the
+prediction tool will approve it. The tool requires an observed estimate for
+each execution identity: `recorded`,
 `recorded-part`, `stale-recorded-part` or `local-only`. A whole item must
 be recorded at its current source and dependency set; whole-item
 `stale-recorded`, fallback and equal-weight `*-split-estimate` timings
-refuse, in prediction and in an enforced Plan. A split part with only stale records uses its own slowest stale
+refuse in this profile tuning tool, not in Plan. A split part with only stale records uses its own slowest stale
 observation; an equal-weight share of the whole suite is used only for a part
-that was never observed. Record a full hosted run of the head under test
-(`-Append`) so its records carry the current source digests, and record both
-gate runs so the next plan takes the slowest hosted observation per item. Records older than 30 days or changed dependencies cannot be
-used as fresh proof. No timeout, retry, skip, sampling or waiver is introduced.
+that was never observed. Append useful records from reconciled hosted runs so
+the next plan can use current observations. Records older than 30 days or
+with changed dependencies are not current measurements. No timeout, retry,
+skip, sampling or waiver is introduced.
 
 After any change to the runner or workflow (`controller-ci.ps1` or
 `.github/workflows/controller-battery.yml`), every whole item's records are
-`stale-recorded`, because those bytes are in every item's dependency closure,
-and an enforced candidate plan refuses them. The first hosted run after such a
-change is therefore a recording run:
-
-1. Push the change and dispatch a full run at its head with `-f role=baseline`
-   (no items). Its plan records the bound without enforcing it.
-2. Append that run's durations with `controller-ci-record-durations.ps1
-   -RecordPlanPath <plan> -ResultPath <final> -OutputPath
-   .orchestrator/controller-ci-durations.json -Append`. `-Append` keeps the
-   profile's `shardCount` (the `RECORDED` line prints it); check it before
-   committing, because a profile without it makes Plan fall back to 18
-   shards. Rerun `controller-ci-prediction.ps1 -WriteProfile` only to change
-   the count. Commit only the profile. The profile is excluded from every
-   digest, so this commit leaves the new records current.
-3. Only then dispatch `role=candidate` runs, at the durations commit.
-
+`stale-recorded`, because those bytes are in every item's dependency closure.
 The `controller-ci*` checks digest every tracked file except the profile, so
-any other commit after the recording run, documentation included, makes them
-`stale-recorded` again and needs a new recording run.
+documentation changes can also stale those estimates. Neither case requires
+a recording-only run. When appending durations, verify that `-Append` kept
+the profile's `shardCount`; a profile without it makes Plan fall back to 18
+shards. The profile is excluded from each timing digest.
 
 The hosted inventory explicitly adds `check:controller-ci-coverage`,
 `check:controller-ci-sharding` and `check:controller-ci-record-durations` to the
