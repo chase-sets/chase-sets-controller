@@ -1,4 +1,6 @@
 # Advisory telemetry only. The caller owns start and terminal authority.
+. (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
+
 function Get-AgentPoolsLaneRootSid([string]$Provider, [string]$Path) {
   $stream = $null
   $doc = $null
@@ -38,8 +40,9 @@ function Get-AgentPoolsLaneRootSid([string]$Provider, [string]$Path) {
 
 function Send-AgentPoolsLaneWork($Body, [string]$Phase) {
   try {
-    $response = Invoke-WebRequest -Uri 'http://127.0.0.1:8318/api/work' -Method Post -NoProxy `
-      -Headers @{Origin='http://127.0.0.1:8318'} -ContentType 'application/json' `
+    $origin = Get-AgentPoolsOrigin
+    $response = Invoke-WebRequest -Uri "$origin/api/work" -Method Post -NoProxy `
+      -Headers @{Origin=$origin} -ContentType 'application/json' `
       -Body (ConvertTo-Json -InputObject $Body -Compress -Depth 4) -MaximumRedirection 0 `
       -ConnectionTimeoutSeconds 2 -OperationTimeoutSeconds 2 -ErrorAction Stop
     if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $true }

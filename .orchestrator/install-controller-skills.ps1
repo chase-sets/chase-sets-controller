@@ -176,6 +176,7 @@ $runtimeFiles = @(
   "review-head-contract.psm1",
   "landed-integration-evidence.psm1",
   "dispatch-lane.ps1",
+  "agentpools-endpoint.ps1",
   "agentpools-lane-work.ps1",
   "agentpools-work-advice.ps1",
   "capacity-pacing.ps1",

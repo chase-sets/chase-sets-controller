@@ -22,6 +22,42 @@ function New-WorkAdvice {
   }
 }
 
+function Test-LiveAdviceOrigin {
+  . $reducer -Library
+  $saved = $env:AGENT_POOLS_URL
+  $script:getRequests = [Collections.Generic.List[object]]::new()
+  function Invoke-WebRequest {
+    [CmdletBinding()]
+    param($Uri,$TimeoutSec,[switch]$NoProxy,$MaximumRedirection)
+    $script:getRequests.Add(@{uri=$Uri;timeout=$TimeoutSec;noProxy=[bool]$NoProxy;redirects=$MaximumRedirection})
+    [pscustomobject]@{Content=('{"format":"work-advice/v1"}')}
+  }
+  try {
+    foreach ($case in @(
+      @{setting=$null; origin='https://ms-a2-1.tail1b83c7.ts.net:8443'},
+      @{setting='https://pool.example.invalid:9443/'; origin='https://pool.example.invalid:9443'},
+      @{setting='http://pool.example.invalid:9443'},
+      @{setting='https://user@pool.example.invalid:9443'},
+      @{setting='https://pool.example.invalid:9443/elsewhere'},
+      @{setting='https://pool.example.invalid:9443/?query'}
+    )) {
+      $env:AGENT_POOLS_URL = $case.setting
+      $script:getRequests.Clear()
+      $result = Read-PacingAdvice ''
+      if ($case.origin) {
+        if ($result.reason -or $result.snapshot.format -cne 'work-advice/v1' -or
+            $script:getRequests.Count -ne 1 -or $script:getRequests[0].uri -cne "$($case.origin)/api/work" -or
+            $script:getRequests[0].timeout -ne 3 -or -not $script:getRequests[0].noProxy -or
+            $script:getRequests[0].redirects -ne 0) { throw 'GET must use the resolved, bounded HTTPS work endpoint' }
+      } elseif ($result.reason -cne 'WORK_ADVICE_UNREACHABLE' -or $script:getRequests.Count) {
+        throw 'invalid Agent Pools origin must fail pacing closed before transport'
+      }
+    }
+  } finally {
+    $env:AGENT_POOLS_URL = $saved
+  }
+}
+
 function Assert-Decision {
   param([string]$Name, [scriptblock]$Change, [string]$Expected, [int]$Codex = 0, [int]$Claude = 0,
     [scriptblock]$RawAdvice)
@@ -56,7 +92,7 @@ function Assert-Decision {
 function Test-LiveCensusBounds {
   param([string]$Name, [bool]$RemoveDeadline)
   $dir = [IO.Directory]::CreateDirectory((Join-Path $root $Name)).FullName
-  foreach ($name in 'routing-data.ps1','agentpools-work-advice.ps1') {
+  foreach ($name in 'routing-data.ps1','agentpools-work-advice.ps1','agentpools-endpoint.ps1') {
     [IO.File]::Copy((Join-Path $PSScriptRoot $name), (Join-Path $dir $name))
   }
   $source = [IO.File]::ReadAllText($reducer)
@@ -80,6 +116,7 @@ function Get-LiveDispatchOwnership {
 }
 
 try {
+  Test-LiveAdviceOrigin
   $fixture = New-RoutingDataFixture -Root (Join-Path $root 'state') -NowUtc $now -Families @(
     @{name='sol';provider='codex';current='gpt-6.2-sol';historical=@('gpt-old')},
     @{name='opus';provider='claude';current='claude-opus';historical=@()}
@@ -130,7 +167,7 @@ try {
   if ($live.reason -or $live.liveLanes.codex -ne 1) { throw 'native census shape or bounds regressed' }
   $mutant = Test-LiveCensusBounds 'live-census-mutant' $true
   if ($mutant.reason -cne 'CENSUS_UNAVAILABLE') { throw 'census deadline mutant survived' }
-  "Capacity pacing: $script:cases canonical caller cases passed, with exact replays; live census bounds and mutant passed."
+  "Capacity pacing: $script:cases canonical caller cases passed, with exact replays; live HTTPS origin and census controls passed."
 } finally {
   $resolved = [IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $resolved).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or

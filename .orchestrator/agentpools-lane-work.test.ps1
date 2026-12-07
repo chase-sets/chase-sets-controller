@@ -11,6 +11,7 @@ $script:fail = [Collections.Generic.Queue[bool]]::new()
 $script:assertions = 0
 $script:lifecycleProcess = $null
 $script:endFailures = 0
+$savedPoolUrl = $env:AGENT_POOLS_URL
 
 function Assert-LaneWork([bool]$Condition, [string]$Message) {
   $script:assertions++
@@ -22,8 +23,8 @@ function Invoke-WebRequest {
   [CmdletBinding()]
   param($Uri,$Method,[switch]$NoProxy,$Headers,$ContentType,$Body,$MaximumRedirection,
     $ConnectionTimeoutSeconds,$OperationTimeoutSeconds)
-  Assert-LaneWork ($Uri -ceq 'http://127.0.0.1:8318/api/work' -and $Method -ceq 'Post' -and $NoProxy) 'fixed local POST transport'
-  Assert-LaneWork ($ContentType -ceq 'application/json' -and $Headers.Origin -ceq 'http://127.0.0.1:8318') 'same-origin JSON'
+  Assert-LaneWork ($Uri -ceq "$script:expectedOrigin/api/work" -and $Method -ceq 'Post' -and $NoProxy) 'resolved HTTPS POST transport'
+  Assert-LaneWork ($ContentType -ceq 'application/json' -and $Headers.Origin -ceq $script:expectedOrigin) 'same-origin JSON'
   Assert-LaneWork ($MaximumRedirection -eq 0 -and $ConnectionTimeoutSeconds -eq 2 -and $OperationTimeoutSeconds -eq 2) 'bounded non-redirecting write'
   $request = ConvertFrom-Json -InputObject $Body -AsHashtable
   if ($script:lifecycleProcess) {
@@ -42,6 +43,15 @@ function Invoke-WebRequest {
 function Set-RootRecord([string]$Contents) { [IO.File]::WriteAllText($path, $Contents) }
 
 try {
+  $script:expectedOrigin = 'https://pool.example.invalid:9443'
+  $env:AGENT_POOLS_URL = "$script:expectedOrigin/"
+  Assert-LaneWork (Send-AgentPoolsLaneWork @{id=$id;ended=$true} 'test') 'configured origin accepted'
+  $script:requests.Clear()
+  $env:AGENT_POOLS_URL = 'https://pool.example.invalid:9443/#fragment'
+  Assert-LaneWork (-not (Send-AgentPoolsLaneWork @{id=$id;ended=$true} 'test' 3>$null) -and
+    $script:requests.Count -eq 0) 'invalid origin makes no request'
+  $env:AGENT_POOLS_URL = $null
+  $script:expectedOrigin = 'https://ms-a2-1.tail1b83c7.ts.net:8443'
   $codex = '{"type":"thread.started","thread_id":"' + $sid + '"}'
   $claude = '{"type":"system","subtype":"init","session_id":"' + $sid + '","plugins":[]}'
   foreach ($case in @(
@@ -147,7 +157,9 @@ try {
   $fixture = Join-Path $root 'lifecycle.ps1'
   $startOnly = Join-Path $root 'start-only.ps1'
   $mutant = Join-Path $root 'unconditional-start.ps1'
-  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1') -Destination $root
+  foreach ($name in 'agentpools-lane-work.ps1','agentpools-endpoint.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root
+  }
   [IO.File]::WriteAllText($fixture, $lifecycle)
   [IO.File]::WriteAllText($startOnly, $startHook.Extent.Text)
   [IO.File]::WriteAllText($mutant, $lifecycle.Replace($guard, '$true'))
@@ -292,6 +304,7 @@ function Invoke-WebRequest { throw 'mock subprocess terminal transport unavailab
 
   "AgentPools lane work: $script:assertions assertions passed."
 } finally {
+  $env:AGENT_POOLS_URL = $savedPoolUrl
   $resolved = [IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $resolved).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or
     (Split-Path -Leaf $resolved) -notlike 'agentpools-lane-work-*') { throw 'unsafe test cleanup target' }

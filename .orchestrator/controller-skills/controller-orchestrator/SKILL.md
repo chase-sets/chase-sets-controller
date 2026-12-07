@@ -46,9 +46,13 @@ dispatch, release or escaped defect to `state/ledger.jsonl` with `ts`,
 
 ## 4. Capacity: product first
 
-Before starting model work, read `GET http://127.0.0.1:8318/api/work` and
-follow the workstation's AgentPools work-advice rules. AgentPools advises;
-the controller decides and keeps product first. For a fresh scaling candidate,
+Before starting model work, read `GET <origin>/api/work` and follow the
+workstation's AgentPools work-advice rules. `AGENT_POOLS_URL` selects the
+HTTPS origin for both reads and declarations; it defaults to
+`https://ms-a2-1.tail1b83c7.ts.net:8443`. Declaration POSTs send that same
+origin in the `Origin` header; only the owner's tailnet devices may write.
+AgentPools advises; the controller decides and keeps product first.
+For a fresh scaling candidate,
 check `capacity-pacing.ps1` with `-CandidateProject chase-sets-controller`,
 `-CandidateKind controller-lane` and the prepared route's exact
 `-CandidateModel` and `-CandidateEffort`. Require its candidate

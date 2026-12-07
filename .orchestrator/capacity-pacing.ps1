@@ -30,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 $script:PacingInvocation = @{} + $PSBoundParameters
 . (Join-Path $PSScriptRoot 'routing-data.ps1') -Library
 . (Join-Path $PSScriptRoot 'agentpools-work-advice.ps1')
+. (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
 
 function Read-PacingAdvice([string]$Path) {
   $result = [ordered]@{source=$(if ($Path) { 'fixture' } else { 'live' });reason=$null;snapshot=$null}
@@ -37,7 +38,8 @@ function Read-PacingAdvice([string]$Path) {
     $body = if ($Path) {
       [IO.File]::ReadAllText([IO.Path]::GetFullPath($Path))
     } else {
-      (Invoke-WebRequest -Uri 'http://127.0.0.1:8318/api/work' -TimeoutSec 3 -NoProxy -ErrorAction Stop).Content
+      $origin = Get-AgentPoolsOrigin
+      (Invoke-WebRequest -Uri "$origin/api/work" -TimeoutSec 3 -NoProxy -MaximumRedirection 0 -ErrorAction Stop).Content
     }
   } catch { $result.reason = 'WORK_ADVICE_UNREACHABLE'; return $result }
   try {

@@ -49,7 +49,7 @@ try {
   )
   $runtimeFixtures = @(
     "landed-integration-evidence.psm1", "integration-dispatch-contract.ps1", "dispatch-lane.ps1",
-    "agentpools-lane-work.ps1", "agentpools-work-advice.ps1", "capacity-pacing.ps1",
+    "agentpools-endpoint.ps1", "agentpools-lane-work.ps1", "agentpools-work-advice.ps1", "capacity-pacing.ps1",
     "rebase-integration.ps1", "landed-integration-consume.ps1", "landed-integration-dispatch.ps1",
     "orchestration-log-lock.psm1", "lease-contract.psm1", "lease.ps1", "review-head-reducer.ps1",
     "landing-preflight.ps1", "review-queue-health.ps1", "log-event.ps1", "harvest-observed-lanes.ps1",
