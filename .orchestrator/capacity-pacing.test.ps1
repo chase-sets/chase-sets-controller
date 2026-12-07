@@ -16,8 +16,8 @@ function New-WorkAdvice {
     inputs=@{forecastStaleAfter='2026-12-04T20:41:00Z'}
     providers=@{
       codex=@{advice=@{mode='burn';source='guidance';from='2026-12-04T19:00:00Z';until='2026-12-04T21:00:00Z';ceilingUnitsPerHour=47.6};costs=@()}
-      claude=@{advice=@{mode='pace';source='natural';pendingUnknown=0;spareUnitsPerHour=1}
-        costs=@(@{project='chase-sets';kind='product-lane';model='claude-opus';effort='high';unitsPerHour=1;samples=2;fitsInSpare=1})}
+      claude=@{advice=@{mode='pace';source='natural';pendingUnknown=1;pendingUnestimated=0;spareUnitsPerHour=2;conservativeSpareUnitsPerHour=1}
+        costs=@(@{project='chase-sets';kind='product-lane';model='claude-opus';effort='high';unitsPerHour=1;samples=2;fitsInSpare=2;fitsInConservativeSpare=1})}
     }
   }
 }
@@ -133,19 +133,33 @@ try {
   $null = Assert-Decision 'controller burn' {
     $argsForRun.CandidateProject='chase-sets-controller'; $argsForRun.CandidateKind='controller-lane'
   } WORK_ADVICE_BURN 1
-  $null = Assert-Decision 'pace exact fit' { $argsForRun.CandidateModel='claude-opus' } WORK_ADVICE_PACE_FITS 0 1
+  $null = Assert-Decision 'pace exact fit after accounting for unpriced work' {
+    $argsForRun.CandidateModel='claude-opus'
+  } WORK_ADVICE_PACE_FITS 0 1
   $null = Assert-Decision 'pace with null fit' {
-    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.costs[0].fitsInSpare=$null
+    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.costs[0].fitsInConservativeSpare=$null
   } WORK_ADVICE_COST_UNKNOWN
+  $null = Assert-Decision 'pace with unestimated work and no conservative spare' {
+    $argsForRun.CandidateModel='claude-opus'
+    $advice.providers.claude.advice.pendingUnestimated=1
+    $advice.providers.claude.advice.conservativeSpareUnitsPerHour=$null
+    $advice.providers.claude.costs[0].fitsInConservativeSpare=$null
+  } WORK_ADVICE_UNKNOWN
   $null = Assert-Decision 'duplicate mode cannot turn idle into burn' {} WORK_ADVICE_INVALID -RawAdvice {
     param($Json)
     $Json.Replace('"mode":"burn"','"mode":"idle","mo\u0064e":"burn"')
+  }
+  $null = Assert-Decision 'duplicate conservative spare cannot turn no-fit into fit' {
+    $argsForRun.CandidateModel='claude-opus'
+  } WORK_ADVICE_INVALID -RawAdvice {
+    param($Json)
+    $Json.Replace('"conservativeSpareUnitsPerHour":1','"conservativeSpareUnitsPerHour":0,"conservativeSpareUnitsPerHou\u0072":1')
   }
   $null = Assert-Decision 'pace wrong cost cohort' {
     $argsForRun.CandidateModel='claude-opus'; $argsForRun.CandidateEffort='medium'
   } WORK_ADVICE_COST_UNKNOWN
   $null = Assert-Decision 'pace insufficient spare' {
-    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.advice.spareUnitsPerHour=0.01
+    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.advice.conservativeSpareUnitsPerHour=0.01
   } WORK_ADVICE_NO_SPARE
   $null = Assert-Decision 'idle' { $advice.providers.codex.advice.mode='idle' } WORK_ADVICE_IDLE
   $null = Assert-Decision 'unknown' { $advice.providers.codex.advice.mode='unknown' } WORK_ADVICE_UNKNOWN

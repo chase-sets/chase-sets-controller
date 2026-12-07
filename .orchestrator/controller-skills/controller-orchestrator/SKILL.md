@@ -52,6 +52,8 @@ HTTPS origin for both reads and declarations; it defaults to
 `https://ms-a2-1.tail1b83c7.ts.net:8443`. Declaration POSTs send that same
 origin in the `Origin` header; only the owner's tailnet devices may write.
 AgentPools advises; the controller decides and keeps product first.
+In pace mode, use conservative spare and the exact cohort's conservative fit
+from AgentPools. Do not recalculate burn, headroom or pending cost locally.
 For a fresh scaling candidate,
 check `capacity-pacing.ps1` with `-CandidateProject chase-sets-controller`,
 `-CandidateKind controller-lane` and the prepared route's exact
