@@ -104,8 +104,8 @@ function Test-LiveCensusBounds {
   [IO.File]::WriteAllText((Join-Path $dir 'capacity-pacing.ps1'), $source)
   [IO.File]::WriteAllText((Join-Path $dir 'dispatch-ownership.ps1'), @'
 function Get-LiveDispatchOwnership {
-  param([string]$RuntimeRoot, [string]$TempRoot, [string]$ContainerRoot, [int]$MaxRecords=64, [int]$DeadlineMs=5000)
-  if ($DeadlineMs -ne 60000 -or $MaxRecords -ne 64 -or $PSBoundParameters.ContainsKey('MaxRecords')) { throw 'wrong bounds' }
+  param([string]$RuntimeRoot, [string]$TempRoot, [string]$ContainerRoot, [int]$MaxRecords=64, [int]$DeadlineMs=5000, [switch]$IncludeAttachedProduct)
+  if ($DeadlineMs -ne 60000 -or $MaxRecords -ne 64 -or $PSBoundParameters.ContainsKey('MaxRecords') -or $IncludeAttachedProduct) { throw 'wrong bounds or scope' }
   [pscustomobject]@{activeLanes=@([ordered]@{family='sol'});health=[ordered]@{status='ok'}}
 }
 '@)
@@ -115,8 +115,106 @@ function Get-LiveDispatchOwnership {
   }
 }
 
+function Test-AttachedProductCensus {
+  . $reducer -Library
+  . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
+  . (Join-Path $PSScriptRoot 'product-census-test-support.ps1')
+  $fixture = New-CensusFixture (Join-Path $root 'attached product')
+  $origin = 'https://github.com/chase-sets/chase-sets.git'
+  [void](Invoke-CensusFixtureGit $fixture.main @('remote','add','origin',$origin))
+  $seat = Join-Path $fixture.parent 'attached-seat'
+  [void](Invoke-CensusFixtureGit $fixture.main @('worktree','add','-q','-b','synthetic/attached',$seat,'HEAD'))
+  $owner = New-CensusFixtureOwner $fixture $seat
+  $owner.record | Add-Member -NotePropertyMembers @{
+    policyGeneration=1L; registryAuthorityDigest=('a'*64); family='sol'; slot='codex.primary'; usedLastKnownGood=$false
+  }
+  Write-DispatchOwnershipRecord $owner.path $owner.record
+  $before = [IO.File]::ReadAllText($owner.path)
+
+  $direct = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
+  Assert-CensusFixture ($direct.health.status -ceq 'ok') "linked-seat proof cannot resolve owner ($(Get-DispatchBlockingDiagnostics $direct))"
+  $paced = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+  Assert-CensusFixture ($null -eq $paced.reason -and $paced.liveLanes.codex -eq 1) "real pacing counts one linked product owner (reason=$($paced.reason), count=$($paced.liveLanes.codex))"
+  $unscoped = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets-controller'
+  Assert-CensusFixture ($unscoped.reason -ceq 'CENSUS_UNHEALTHY') 'nonproduct pacing stays strict'
+
+  # Execute the stock handoff observation, without running the orchestration
+  # entry point or connecting to a provider.
+  $tokens = $null; $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'landed-integration-dispatch.ps1'), [ref]$tokens, [ref]$errors)
+  $definitions = @($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -ceq 'Get-HandoffOwnership'}, $false))
+  Assert-CensusFixture ($errors.Count -eq 0 -and $definitions.Count -eq 1) 'unique stock handoff observation'
+  . ([scriptblock]::Create($definitions[0].Extent.Text))
+  $Repository = 'chase-sets/chase-sets'; $RuntimeRoot = $fixture.runtime; $ContainerRoot = $fixture.container
+  $observed = Get-HandoffOwnership
+  Assert-CensusFixture ($observed.activeLanes.Count -eq 1 -and $observed.activeLanes[0].launchId -ceq $owner.record.launchId) 'stock handoff retains the linked product owner'
+  Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'both observations leave owner bytes unchanged'
+
+  & {
+    $readGit = ${function:Invoke-ProductCensusGit}
+    function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {
+      $result = & $readGit $Checkout $Arguments $Budget
+      if ($Arguments[0] -ceq 'worktree' -and $Arguments -ccontains '-z') {
+        $result.text = $result.text.Substring(0, $result.text.Length - 1)
+      }
+      return $result
+    }
+    $incomplete = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
+    Assert-CensusFixture ($incomplete.health.status -ceq 'partial' -and $incomplete.activeLanes.Count -eq 0) 'truncated native roster cannot admit an attached owner'
+  }
+  $platform = New-CensusFixtureOwner $fixture
+  $mixed = Get-HandoffOwnership
+  Assert-CensusFixture ($mixed.activeLanes.Count -eq 1 -and $mixed.activeLanes[0].launchId -ceq $owner.record.launchId -and
+    @($mixed.health.diagnostics | Where-Object code -CEQ 'worktree-outside-product-repository').Count -eq 1) 'handoff still excludes proven platform owners'
+  [IO.File]::Delete($platform.path)
+
+  $gitFile = Join-Path $seat '.git'
+  $gitBytes = [IO.File]::ReadAllBytes($gitFile)
+  $gitAttributes = [IO.File]::GetAttributes($gitFile)
+  [IO.File]::SetAttributes($gitFile, [IO.FileAttributes]::Normal)
+  try {
+    [IO.File]::WriteAllBytes($gitFile, [IO.File]::ReadAllBytes((Join-Path $fixture.product '.git')))
+    $misbound = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+    Assert-CensusFixture ($misbound.reason -ceq 'CENSUS_UNHEALTHY') 'a seat pointing at a different linked admin is not admitted'
+  } finally {
+    [IO.File]::WriteAllBytes($gitFile, $gitBytes)
+    [IO.File]::SetAttributes($gitFile, $gitAttributes)
+  }
+  [void](Invoke-CensusFixtureGit $fixture.main @('remote','set-url','origin','https://example.invalid/not-product.git'))
+  $wrongAnchor = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+  Assert-CensusFixture ($wrongAnchor.reason -ceq 'CENSUS_UNHEALTHY') 'a wrong anchor cannot admit an attached owner'
+  [void](Invoke-CensusFixtureGit $fixture.main @('remote','set-url','origin',$origin))
+  [IO.File]::Delete($owner.path)
+  $lookalike = Join-Path $fixture.parent 'separate-clone'
+  [void](Invoke-CensusFixtureGit $fixture.parent @('clone','-q',$fixture.main,$lookalike))
+  [void](Invoke-CensusFixtureGit $lookalike @('remote','set-url','origin',$origin))
+  [void](New-CensusFixtureOwner $fixture $lookalike)
+  $notLinked = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+  Assert-CensusFixture ($notLinked.reason -ceq 'CENSUS_UNHEALTHY') 'same origin without native membership is not a product owner'
+  try { [void](Get-HandoffOwnership); throw 'expected handoff refusal' }
+  catch { if ($_.Exception.Message -cnotmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:') { throw } }
+  $script:cases += 1
+}
+
 try {
   Test-LiveAdviceOrigin
+  # The fixture owns its Git repositories and must not inherit harness-provided
+  # config injection. The actual census still refuses such an environment.
+  $savedGitConfig = @{}
+  try {
+    foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {
+      if ($key -notmatch '^GIT_CONFIG_') { continue }
+      $savedGitConfig[$key] = [Environment]::GetEnvironmentVariable($key)
+      Remove-Item -LiteralPath "Env:$key"
+    }
+    Test-AttachedProductCensus
+  } finally {
+    foreach ($key in $savedGitConfig.Keys) {
+      [Environment]::SetEnvironmentVariable($key, $savedGitConfig[$key])
+    }
+  }
   $fixture = New-RoutingDataFixture -Root (Join-Path $root 'state') -NowUtc $now -Families @(
     @{name='sol';provider='codex';current='gpt-6.2-sol';historical=@('gpt-old')},
     @{name='opus';provider='claude';current='claude-opus';historical=@()}
@@ -172,5 +270,5 @@ try {
   $resolved = [IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $resolved).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or
       (Split-Path -Leaf $resolved) -notlike 'capacity-pacing-test-*') { throw 'unsafe capacity-pacing cleanup target' }
-  [IO.Directory]::Delete($resolved, $true)
+  Remove-Item -LiteralPath $resolved -Recurse -Force
 }

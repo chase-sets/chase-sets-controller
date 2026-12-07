@@ -171,6 +171,79 @@ function Get-ProductCensusRepository([string]$Checkout, $Budget) {
   }
 }
 
+function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoot, $Budget) {
+  try {
+    if (Test-Path Env:GIT_WORK_TREE) { throw 'git-environment' }
+    $main = Get-DispatchCanonicalExistingPath (Join-Path $ContainerRoot 'main')
+    if (-not $main) { return $null }
+    $anchor = Get-ProductCensusRepository $main $Budget
+    if (-not (Test-DispatchSameCanonicalPath $anchor.topLevel $main)) { return $null }
+    $origin = Invoke-ProductCensusGit $main @('remote','get-url','--all','origin') $Budget
+    if ($origin.exitCode -ne 0 -or $origin.text -notmatch '\A(?:https://github\.com/|git@github\.com:)chase-sets/chase-sets(?:\.git)?\z') {
+      return $null
+    }
+    $roster = Invoke-ProductCensusGit $main @('worktree','list','--porcelain','-z') $Budget
+    $separator = [string][char]0
+    $boundary = $separator + $separator
+    if ($roster.exitCode -ne 0 -or -not $roster.text.EndsWith($boundary, [StringComparison]::Ordinal)) { return $null }
+    $rows = $roster.text.Substring(0, $roster.text.Length - 2).Split([string[]]@($boundary), [StringSplitOptions]::None)
+    $proof = $null
+    foreach ($row in $rows) {
+      $fields = $row.Split([char]0)
+      if ($fields.Count -lt 3 -or $fields[0] -cnotmatch '^worktree (.+)$') { return $null }
+      $registered = $Matches[1]
+      if (-not [IO.Path]::IsPathFullyQualified($registered) -or $fields[1] -cnotmatch '^HEAD ([a-f0-9]{40})$') { return $null }
+      $head = $Matches[1]
+      $branch = if ($fields[2] -cmatch '^branch refs/heads/(\S+)$') { $Matches[1] }
+        elseif ($fields[2] -cne 'detached') { return $null } else { '' }
+      $prunable = $false
+      $locked = $false
+      foreach ($marker in @($fields | Select-Object -Skip 3)) {
+        if (-not $prunable -and $marker -cmatch '\Aprunable(?: [\s\S]+)?\z') { $prunable = $true }
+        elseif (-not $locked -and $marker -cmatch '\Alocked(?: [\s\S]+)?\z') { $locked = $true }
+        else { return $null }
+      }
+      if (-not (Test-DispatchSameCanonicalPath $registered $Worktree)) { continue }
+      if ($null -ne $proof -or $prunable) { return $null }
+      $proof = [pscustomobject]@{ head=$head; branch=$branch }
+    }
+    if ($null -eq $proof) { return $null }
+    $seat = Get-ProductCensusRepository $Worktree $Budget
+    if (-not (Test-DispatchSameCanonicalPath $seat.topLevel $Worktree) -or
+        -not (Test-DispatchSameCanonicalPath $seat.commonDir $anchor.commonDir) -or
+        $seat.head -cne $proof.head) { return $null }
+    # The registry names the seat; the seat's linked admin directory must
+    # point back to it. A copied .git pointer into a different seat is not proof.
+    $gitDir = Invoke-ProductCensusGit $Worktree @('rev-parse','--absolute-git-dir') $Budget
+    if ($gitDir.exitCode -ne 0 -or $gitDir.text -match '[\r\n]' -or
+        -not [IO.Path]::IsPathFullyQualified($gitDir.text)) { return $null }
+    $admin = Get-DispatchCanonicalExistingPath $gitDir.text
+    if (-not $admin -or -not (Test-DispatchSameCanonicalPath $admin $gitDir.text) -or
+        -not (Test-DispatchSameCanonicalPath (Split-Path -Parent $admin) (Join-Path $anchor.commonDir 'worktrees'))) { return $null }
+    $backlink = Get-Item -LiteralPath (Join-Path $admin 'gitdir') -Force -ErrorAction Stop
+    if ($backlink -isnot [IO.FileInfo] -or $backlink.Length -le 0 -or $backlink.Length -gt 16384 -or
+        ($backlink.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+    $bytes = [byte[]]::new(16385)
+    $stream = [IO.File]::OpenRead($backlink.FullName)
+    try {
+      $count = 0
+      while ($count -lt $bytes.Length) {
+        $read = $stream.Read($bytes, $count, $bytes.Length - $count)
+        if ($read -eq 0) { break }
+        $count += $read
+      }
+    } finally { $stream.Dispose() }
+    if ($count -eq 0 -or $count -eq $bytes.Length -or $Budget.watch.ElapsedMilliseconds -ge $Budget.deadline) { return $null }
+    $target = [Text.UTF8Encoding]::new($false, $true).GetString($bytes, 0, $count).TrimEnd("`r", "`n")
+    if ($target -match '[\x00\r\n]' -or -not [IO.Path]::IsPathFullyQualified($target) -or
+        -not (Test-DispatchSameCanonicalPath $target (Join-Path $Worktree '.git'))) { return $null }
+    return $proof
+  } catch {
+    # This optional projection cannot turn incomplete Git evidence into a live owner.
+    return $null
+  }
+}
+
 function Assert-ProductCensusEndpoints([string]$Checkout, $Budget) {
   $result = Invoke-ProductCensusGit $Checkout @('remote') $Budget
   if ($result.exitCode -ne 0 -or -not $result.text) { throw 'remote-enumeration' }
@@ -1355,6 +1428,7 @@ function Get-LiveDispatchOwnership(
   [int]$MaxRecords = 64,
   [int]$DeadlineMs = 5000,
   [switch]$ProductCensus,
+  [switch]$IncludeAttachedProduct,
   [scriptblock]$ProcessStateResolver = {
     param($ProcessId, $StartIdentity)
     Get-DispatchProcessIdentityState ([int]$ProcessId) ([string]$StartIdentity)
@@ -1584,20 +1658,26 @@ function Get-LiveDispatchOwnership(
       continue
     }
     $platformSeat = $false
+    $attachedProduct = $null
     if (-not [string]::Equals(
         (Split-Path -Parent $canonicalWorktree),
         $containerResolved,
         [StringComparison]::OrdinalIgnoreCase
       )) {
-      $proof = if ($ProductCensus) { Test-ProductCensusPlatformSeat $canonicalWorktree $record $containerResolved $productBudget $productAnchors } else { $null }
-      if ($null -eq $proof -or -not $proof.proven) {
-        $counts.inactive += 1
-        $diagnostic = [ordered]@{ code = "worktree-outside-container"; lane = [string]$record.lane }
-        if ($ProductCensus) { $diagnostic.reason = $proof.reason }
-        $diagnostics += $diagnostic
-        continue
+      if ($IncludeAttachedProduct) {
+        $attachedProduct = Get-AttachedProductCensusProof $canonicalWorktree $containerResolved $productBudget
       }
-      $platformSeat = $true
+      if ($null -eq $attachedProduct) {
+        $proof = if ($ProductCensus) { Test-ProductCensusPlatformSeat $canonicalWorktree $record $containerResolved $productBudget $productAnchors } else { $null }
+        if ($null -eq $proof -or -not $proof.proven) {
+          $counts.inactive += 1
+          $diagnostic = [ordered]@{ code = "worktree-outside-container"; lane = [string]$record.lane }
+          if ($ProductCensus) { $diagnostic.reason = $proof.reason }
+          $diagnostics += $diagnostic
+          continue
+        }
+        $platformSeat = $true
+      }
     }
     if (-not $platformSeat) {
     try {
@@ -1624,6 +1704,10 @@ function Get-LiveDispatchOwnership(
     $gitMatches = $gitIdentity.status -eq "ok" -and
       $gitHead -cmatch "^[a-f0-9]{40}$" -and
       (Test-DispatchSameCanonicalPath ([string]$gitIdentity.worktree) $canonicalWorktree)
+    if ($null -ne $attachedProduct) {
+      $gitMatches = $gitMatches -and $gitHead -ceq $attachedProduct.head -and
+        [string]$gitIdentity.branch -ceq $attachedProduct.branch
+    }
     if ($gitMatches -and $record.identityMode -ceq "branch") {
       # Launch branch/head are telemetry from before the child advances. Exact
       # process identity plus canonical worktree confinement remain identity

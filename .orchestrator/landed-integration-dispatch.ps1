@@ -409,7 +409,8 @@ function Assert-HandoffAcknowledgementNamespace{
   }
 }
 function Get-HandoffOwnership{
-  $ownership=Get-LiveDispatchOwnership -RuntimeRoot $RuntimeRoot -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $ContainerRoot -ProductCensus:($Repository -ceq 'chase-sets/chase-sets')
+  $productCensus = $Repository -ceq 'chase-sets/chase-sets'
+  $ownership=Get-LiveDispatchOwnership -RuntimeRoot $RuntimeRoot -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $ContainerRoot -ProductCensus:$productCensus -IncludeAttachedProduct:$productCensus
   if($ownership.health.status-cne'ok'){throw "CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=$(Get-DispatchBlockingDiagnostics $ownership)"}
   return $ownership
 }
@@ -588,7 +589,8 @@ foreach($file in @($census.landed.files.nodes)){if([string]::IsNullOrWhiteSpace(
 
 $activeBranches=@();$activeLanes=@()
 if($FixturePath-and$null-ne$census.PSObject.Properties['activeBranches']){$activeBranches=@($census.activeBranches)}else{
-  $ownership=Get-LiveDispatchOwnership -RuntimeRoot $RuntimeRoot -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $ContainerRoot -ProductCensus:($Repository -ceq 'chase-sets/chase-sets')
+  $productCensus = $Repository -ceq 'chase-sets/chase-sets'
+  $ownership=Get-LiveDispatchOwnership -RuntimeRoot $RuntimeRoot -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $ContainerRoot -ProductCensus:$productCensus -IncludeAttachedProduct:$productCensus
   if($ownership.health.status-cne'ok'){throw "CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=$(Get-DispatchBlockingDiagnostics $ownership)"}
   $activeLanes=@($ownership.activeLanes);$activeBranches=@($activeLanes|ForEach-Object{$_.branch})
 }
