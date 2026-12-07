@@ -1,4 +1,5 @@
 {
+  "schemaVersion": "controller-ci-durations/v1",
   "records": [
     {
       "identity": "test:cleanup-orphan-worktree-dirs.test.ps1",
@@ -73364,8 +73365,37 @@
       "planSha256": "214964c670b762ec76df542908649233c80ad2fceab350d729fdd1ddc90cf25a",
       "result": "PASS",
       "exitCode": 0
+    },
+    {
+      "identity": "test:dispatch-lane.test.ps1#dispatch-incident-a-binding-mutants",
+      "elapsedMs": 223647,
+      "recordedAtUtc": "2026-12-07T04:44:51.4619426Z",
+      "sourceSha256": "84d658e3b57a3c1ff0312607f215778cccd324fb62f79818870462e3670c2f25",
+      "sourceSetSha256": "27e9d2e90f92c0cc8b2ac63175386cdfdc6165b93099a48df9b063265ac7095b",
+      "controllerHead": "4ac4aa685227d30922218a5cfbc91d3ed1f4c25f",
+      "checkoutHead": "4ac4aa685227d30922218a5cfbc91d3ed1f4c25f",
+      "runnerHead": "4ac4aa685227d30922218a5cfbc91d3ed1f4c25f",
+      "productSha": "cb5bf4a89fc4b75eb3c2f2f93c8d6e911c55869d",
+      "runId": "47750436040",
+      "planSha256": "bba3773347ec3d3ee4ebc9c3b418351a51f2808ab780158b9a28b3abea8ace30",
+      "result": "PASS",
+      "exitCode": 0
+    },
+    {
+      "identity": "test:dispatch-lane.test.ps1#dispatch-incident-a-binding-structure",
+      "elapsedMs": 99408,
+      "recordedAtUtc": "2026-12-07T04:40:11.4234557Z",
+      "sourceSha256": "84d658e3b57a3c1ff0312607f215778cccd324fb62f79818870462e3670c2f25",
+      "sourceSetSha256": "27e9d2e90f92c0cc8b2ac63175386cdfdc6165b93099a48df9b063265ac7095b",
+      "controllerHead": "4ac4aa685227d30922218a5cfbc91d3ed1f4c25f",
+      "checkoutHead": "4ac4aa685227d30922218a5cfbc91d3ed1f4c25f",
+      "runnerHead": "4ac4aa685227d30922218a5cfbc91d3ed1f4c25f",
+      "productSha": "cb5bf4a89fc4b75eb3c2f2f93c8d6e911c55869d",
+      "runId": "47750436040",
+      "planSha256": "bba3773347ec3d3ee4ebc9c3b418351a51f2808ab780158b9a28b3abea8ace30",
+      "result": "PASS",
+      "exitCode": 0
     }
   ],
-  "shardCount": 48,
-  "schemaVersion": "controller-ci-durations/v1"
+  "shardCount": 48
 }
