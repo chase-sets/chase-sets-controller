@@ -603,9 +603,17 @@ $queueWatch | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [Time
       $runnerDeadline = [DateTime]::UtcNow.AddSeconds(15)
       while (-not $runner.process.HasExited -and [DateTime]::UtcNow -lt $runnerDeadline) { Start-Sleep -Milliseconds 25 }
     }
+    # Exit can occur after the last read returned pending. Observe the
+    # supervisor's final atomic publication after the exact runner has exited.
+    if ($runner.process.HasExited) {
+      $result = $null
+      if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
+        $result = Read-SharedText $resultPath | ConvertFrom-Json -DateKind String
+      }
+    }
     $historyPath = Join-Path $fixture.runtime "long-product-gate-$launchId.stderr.log"
     $history = if (Test-Path -LiteralPath $historyPath) { Read-SharedText $historyPath } else { '' }
-    Assert-True ($result -and $runner.process.HasExited) "transient census case $Mode reached a terminal result (runnerExit=$($runner.process.ExitCode) result=$result history=$history)"
+    Assert-True ($result -and $result.status -cne 'pending' -and $runner.process.HasExited) "transient census case $Mode reached a terminal result (runnerExit=$($runner.process.ExitCode) result=$result history=$history)"
     switch ($Mode) {
       'held' {
         $tickets = @([regex]::Matches($history, '(?m)^heavy-verifier: queued; ticket=([0-9]+) ') | ForEach-Object { $_.Groups[1].Value })
