@@ -1379,11 +1379,33 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
     $event='{"type":"item.completed","item":{"type":"command_execution","id":"native-helper","exit_code":128,"aggregated_output":"private command output"}}'
     [IO.File]::WriteAllText($outPath,$event)
     Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=128 childStage=native-helper') 'nested helper result not separated from wrapper exit'
+    $watchJson=$watch|ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($watchPath,"[$watchJson]")
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq$unbound) 'singleton root array is not a watchdog record'
+    foreach($field in @('schemaVersion','label','worktree','interruptedIntegration','errorPath','partialReportPath','state')){
+      $scalar=$watch[$field]
+      $watch[$field]=@($scalar)
+      [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))
+      Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq$unbound) "watchdog array field admitted: $field"
+      $watch[$field]=$scalar
+    }
+    [IO.File]::WriteAllText($watchPath,$watchJson)
+    foreach($invalidEvent in @("[$event]",
+      $event.Replace('"type":"item.completed"','"type":["item.completed"]'),
+      $event.Replace('"item":{','"item":[{').Replace('}}','}]}'),
+      $event.Replace('"type":"command_execution"','"type":["command_execution"]'),
+      $event.Replace('"id":"native-helper"','"id":["native-helper"]'))){
+      [IO.File]::WriteAllText($outPath,$invalidEvent)
+      Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=unknown childStage=native-helper') 'array-shaped helper event admitted'
+    }
     $watch.state='running'
     [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))
     [IO.File]::WriteAllText($outPath,("$event`n$event"))
     Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=running watchdogExit=unknown helperExit=unknown childStage=native-helper') 'nonterminal watchdog or duplicate helper cannot provide an exit'
-    [IO.File]::WriteAllText($errPath,('x'*16385+'synthetic stage failed'))
+    $atCap='synthetic stage failed'.PadRight(16384,'x')
+    [IO.File]::WriteAllText($errPath,$atCap)
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=running watchdogExit=unknown helperExit=unknown childStage=stage-conflict') 'exact-cap child capture did not classify'
+    [IO.File]::WriteAllText($errPath,($atCap+'x'))
     Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=running watchdogExit=unknown helperExit=unknown childStage=unknown') 'oversize child capture must not classify a partial read'
     $watch.errorPath=Join-Path $fixtureRoot 'not-the-child.err.log'
     [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))

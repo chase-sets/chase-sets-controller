@@ -1147,8 +1147,9 @@ function Get-7963PostEntryWitness($Fixture) {
       if($leaf -isnot [IO.FileInfo] -or ($leaf.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $null}
       $stream=$leaf.Open([IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
       try {
-        if($stream.Length-gt16384){return $null}
-        $bytes=[byte[]]::new([int]$stream.Length)
+        $length=$stream.Length
+        if($length-gt16384){return $null}
+        $bytes=[byte[]]::new([int]$length)
         $stream.ReadExactly($bytes)
         if($stream.ReadByte()-ne-1){return $null}
         [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
@@ -1158,11 +1159,15 @@ function Get-7963PostEntryWitness($Fixture) {
   $unbound='watchdog=unbound watchdogExit=unknown helperExit=unknown childStage=unknown'
   try {
     $label=$Fixture.cfg.label
-    if($label -cnotmatch '^[a-z0-9-]+-resume$'){return $unbound}
+    if($label -isnot [string] -or $label -cnotmatch '^[a-z0-9-]+-resume$'){return $unbound}
     $runtime=[IO.Path]::GetFullPath($Fixture.runtime)
     $watch=Read-7963FixtureReceipt (Join-Path $runtime "watchdog-lane-$label.json")
     if(!$watch){return $unbound}
-    $receipt=$watch | ConvertFrom-Json -Depth 12 -DateKind String -ErrorAction Stop
+    $receipt=$watch | ConvertFrom-Json -AsHashtable -Depth 12 -DateKind String -NoEnumerate -ErrorAction Stop
+    if($receipt -isnot [System.Collections.IDictionary]){return $unbound}
+    foreach($field in @('schemaVersion','label','worktree','interruptedIntegration','errorPath','partialReportPath','state')){
+      if($receipt[$field] -isnot [string]){return $unbound}
+    }
     $err=Join-Path $runtime "$label.err.log"
     $out=Join-Path $runtime "$label.jsonl"
     if($receipt.schemaVersion-cne'watchdog-lane/v4'-or$receipt.label-cne$label-or
@@ -1178,8 +1183,12 @@ function Get-7963PostEntryWitness($Fixture) {
     if($transcript){
       $helpers=@(foreach($line in ($transcript -split '\r?\n')){
         if(!$line){continue}
-        try {$event=$line | ConvertFrom-Json -Depth 12 -DateKind String -ErrorAction Stop} catch {continue}
-        if($event.type-ceq'item.completed'-and$event.item.type-ceq'command_execution'-and$event.item.id-ceq'native-helper'){$event.item}
+        try {$event=$line | ConvertFrom-Json -AsHashtable -Depth 12 -DateKind String -NoEnumerate -ErrorAction Stop} catch {continue}
+        if($event -is [System.Collections.IDictionary] -and $event['type'] -is [string] -and $event['type'] -ceq 'item.completed'){
+          $item=$event['item']
+          if($item -is [System.Collections.IDictionary] -and $item['type'] -is [string] -and $item['type'] -ceq 'command_execution' -and
+            $item['id'] -is [string] -and $item['id'] -ceq 'native-helper'){$item}
+        }
       })
       if($helpers.Count-eq1-and$helpers[0].exit_code-is[long]){$helperExit=$helpers[0].exit_code}
     }
