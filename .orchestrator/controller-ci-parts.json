@@ -577,9 +577,10 @@
       "selector": "-Part",
       "parts": [
         { "name": "hosted-controller", "weight": 1 },
-        { "name": "hosted-main", "weight": 3 }
+        { "name": "hosted-product", "weight": 2 },
+        { "name": "hosted-recovery", "weight": 1 }
       ],
-      "ownership": { "parts": ["hosted-controller", "hosted-main"] }
+      "ownership": { "parts": ["hosted-controller", "hosted-product", "hosted-recovery"] }
     },
     {
       "identity": "test:heavy-slot.test.ps1",
