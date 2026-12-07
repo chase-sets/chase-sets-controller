@@ -1085,6 +1085,12 @@ $carrierPredicateReplacements=@{
   'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-mutants'')'=@(
     'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-binding-mutants'',''dispatch-incident-b-binding-mutants'')'
   )
+  'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-structure'')'=@(
+    'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding-structure'',''dispatch-incident-b-binding-structure'')'
+  )
+  'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-mutants'')'=@(
+    'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding-mutants'',''dispatch-incident-b-binding-mutants'')'
+  )
   # AC2 intentionally removes the bounded WaitForExit($TimeoutSeconds*1000)
   # predicate. Its replacement is the exact producer terminal state: process
   # exit plus both redirected streams reaching EOF.
