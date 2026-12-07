@@ -74,11 +74,26 @@ Assert-AdviceCase 'incorrect provider identity' {} WORK_ADVICE_INVALID -Provider
 Assert-AdviceCase 'wrong revision' { $snapshot.format = 'work-advice/v2' } WORK_ADVICE_INVALID
 Assert-AdviceCase 'non-scalar advisory flag' { $snapshot.advisoryOnly = @($true) } WORK_ADVICE_INVALID
 Assert-AdviceCase 'stale generation' { $snapshot.generatedAt = '2026-12-04T19:59:59Z' } WORK_ADVICE_STALE
-Assert-AdviceCase 'future generation' { $snapshot.generatedAt = '2026-12-04T20:30:01Z' } WORK_ADVICE_STALE
+Assert-AdviceCase 'measured subsecond clock skew' { $snapshot.generatedAt = '2026-12-04T20:30:00.350Z' } WORK_ADVICE_PACE_FITS $true
+Assert-AdviceCase 'generation skew limit is inclusive' { $snapshot.generatedAt = '2026-12-04T20:30:02Z' } WORK_ADVICE_PACE_FITS $true
+Assert-AdviceCase 'generation beyond skew limit' { $snapshot.generatedAt = '2026-12-04T20:30:02.001Z' } WORK_ADVICE_STALE
+Assert-AdviceCase 'generation still requires UTC Z syntax' { $snapshot.generatedAt = '2026-12-04T20:30:00.350+00:00' } WORK_ADVICE_STALE
 Assert-AdviceCase 'stale forecast' { $snapshot.inputs.forecastStaleAfter = '2026-12-04T20:29:59Z' } WORK_ADVICE_STALE
+Assert-AdviceCase 'generation skew does not extend forecast expiry' {
+  $snapshot.generatedAt = '2026-12-04T20:30:00.350Z'
+  $snapshot.inputs.forecastStaleAfter = '2026-12-04T20:29:59.999Z'
+} WORK_ADVICE_STALE
 Assert-AdviceCase 'missing forecast freshness' { $snapshot.inputs.Clear() } WORK_ADVICE_STALE
 Assert-AdviceCase 'expired guidance' { $a.until = '2026-12-04T20:30:00Z' } WORK_ADVICE_STALE
+Assert-AdviceCase 'generation skew does not extend guidance expiry' {
+  $snapshot.generatedAt = '2026-12-04T20:30:00.350Z'
+  $a.until = '2026-12-04T20:30:00Z'
+} WORK_ADVICE_STALE
 Assert-AdviceCase 'future guidance' { $a.from = '2026-12-04T20:27:00Z' } WORK_ADVICE_STALE
+Assert-AdviceCase 'generation skew does not activate future guidance' {
+  $snapshot.generatedAt = '2026-12-04T20:30:00.350Z'
+  $a.from = $snapshot.generatedAt
+} WORK_ADVICE_STALE
 Assert-AdviceCase 'non-scalar source' { $a.source = @('guidance') } WORK_ADVICE_INVALID
 Assert-AdviceCase 'non-scalar spare' { $a.spareUnitsPerHour = @(2.25) } WORK_ADVICE_UNKNOWN
 Assert-AdviceCase 'negative spare' { $a.spareUnitsPerHour = -1 } WORK_ADVICE_NO_SPARE

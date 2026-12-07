@@ -62,7 +62,9 @@ function Get-AgentPoolsCandidateAdvice {
         $advisory -isnot [bool] -or -not $advisory) { return 'WORK_ADVICE_INVALID' }
 
     $generated = ConvertTo-AgentPoolsAdviceInstant (Get-AgentPoolsAdviceField $Snapshot 'generatedAt')
-    if ($null -eq $generated -or $generated -gt $Now -or $Now - $generated -gt [TimeSpan]::FromMinutes(30)) {
+    # Allow small server-ahead skew on receipt, not on forecast or guidance deadlines.
+    if ($null -eq $generated -or ($generated - $Now) -gt [TimeSpan]::FromSeconds(2) -or
+        ($Now - $generated) -gt [TimeSpan]::FromMinutes(30)) {
       return 'WORK_ADVICE_STALE'
     }
     $providers = Get-AgentPoolsAdviceField $Snapshot 'providers'
@@ -80,7 +82,8 @@ function Get-AgentPoolsCandidateAdvice {
     if (Test-AgentPoolsAdviceText $source 'guidance') {
       $from = ConvertTo-AgentPoolsAdviceInstant $fromRaw
       $until = ConvertTo-AgentPoolsAdviceInstant $untilRaw
-      if ($null -eq $from -or $null -eq $until -or $from -gt $generated -or $from -ge $until -or $Now -ge $until) {
+      if ($null -eq $from -or $null -eq $until -or $from -gt $generated -or $from -gt $Now -or
+          $from -ge $until -or $Now -ge $until) {
         return 'WORK_ADVICE_STALE'
       }
     } elseif (-not $ordinal.Equals($nativeMode, 'pace') -or
