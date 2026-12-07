@@ -1356,3 +1356,41 @@ foreach($badCount in @(15,49)){
   Refuses-Coverage {New-CiAssignments $splitInventory '' $manifest -ShardCount $badCount}
 }
 Write-Output 'PASS full manifest execution coverage preserved at every shard count 16..48; 15/49 refused'
+
+& {
+  . (Join-Path $PSScriptRoot 'interrupted-integration-test-support.ps1')
+  $fixtureRoot=[IO.Directory]::CreateTempSubdirectory('7963-post-entry-').FullName
+  $fixtureLabel='synthetic-resume'
+  $watchPath=Join-Path $fixtureRoot "watchdog-lane-$fixtureLabel.json"
+  $errPath=Join-Path $fixtureRoot "$fixtureLabel.err.log"
+  $outPath=Join-Path $fixtureRoot "$fixtureLabel.jsonl"
+  try {
+    $fixture=@{runtime=$fixtureRoot;repo=(Join-Path $fixtureRoot 'repo');cfg=@{label=$fixtureLabel};binding=@{sentinel='synthetic'}}
+    $unbound='watchdog=unbound watchdogExit=unknown helperExit=unknown childStage=unknown'
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq$unbound) 'absent watchdog must stay unbound'
+    $watch=[ordered]@{schemaVersion='watchdog-lane/v4';worktree=$fixture.repo;label=$fixtureLabel
+      interruptedIntegration=($fixture.binding|ConvertTo-Json -Depth 12 -Compress);errorPath=$errPath;partialReportPath=$outPath;state='exited';exitCode=1}
+    [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText($errPath,'synthetic unmerged inventory failed; private diagnostic bytes')
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=unknown childStage=unmerged-inventory') 'early child failure misclassified or printed raw content'
+    [IO.File]::WriteAllText($errPath,'synthetic stage failed; private diagnostic bytes')
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=unknown childStage=stage-conflict') 'stage failure conflated with helper execution'
+    [IO.File]::WriteAllText($errPath,'synthetic continuation exit=128; private diagnostic bytes')
+    $event='{"type":"item.completed","item":{"type":"command_execution","id":"native-helper","exit_code":128,"aggregated_output":"private command output"}}'
+    [IO.File]::WriteAllText($outPath,$event)
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=128 childStage=native-helper') 'nested helper result not separated from wrapper exit'
+    $watch.state='running'
+    [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText($outPath,("$event`n$event"))
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=running watchdogExit=unknown helperExit=unknown childStage=native-helper') 'nonterminal watchdog or duplicate helper cannot provide an exit'
+    [IO.File]::WriteAllText($errPath,('x'*16385+'synthetic stage failed'))
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=running watchdogExit=unknown helperExit=unknown childStage=unknown') 'oversize child capture must not classify a partial read'
+    $watch.errorPath=Join-Path $fixtureRoot 'not-the-child.err.log'
+    [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq$unbound) 'mismatched watchdog path authorized evidence'
+  } finally {
+    foreach($path in @($watchPath,$errPath,$outPath)){[IO.File]::Delete($path)}
+    [IO.Directory]::Delete($fixtureRoot)
+  }
+}
+Write-Output 'PASS fixture-owned post-entry evidence distinguishes inventory, staging and helper failures without raw output; unavailable or unbound evidence stays unknown'

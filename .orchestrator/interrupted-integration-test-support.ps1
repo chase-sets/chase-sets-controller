@@ -1048,6 +1048,7 @@ exit 0
         $entryExists=Test-Path -LiteralPath $f.cfg.entry
         if($run.exit-notin@(0,2)-or-not$entryExists){
           [Console]::Error.WriteLine("7963 candidate launcher: incident=$incident exit=$($run.exit) entryExists=$entryExists launcherRefusal=$(Get-7963LauncherRefusal $run.stderr)")
+          [Console]::Error.WriteLine("7963 candidate handoff: $(Get-7963PostEntryWitness $f)")
         }
       }
       Proof ($run.exit-in@(0,2)-and(Test-Path -LiteralPath $f.cfg.entry)) "$incident candidate actual child entry exit=$($run.exit) raw=$($run.resultPath)"
@@ -1137,6 +1138,60 @@ exit 0
   } finally {
     Write-Output "RETAINED 7963 $Carrier native objects, stage bodies, entry snapshots and source evidence: $root; finished=$finished"
   }
+}
+
+function Get-7963PostEntryWitness($Fixture) {
+  function Read-7963FixtureReceipt([string]$Path) {
+    try {
+      $leaf=Get-Item -LiteralPath $Path -ErrorAction Stop
+      if($leaf -isnot [IO.FileInfo] -or ($leaf.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $null}
+      $stream=$leaf.Open([IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+      try {
+        if($stream.Length-gt16384){return $null}
+        $bytes=[byte[]]::new([int]$stream.Length)
+        $stream.ReadExactly($bytes)
+        if($stream.ReadByte()-ne-1){return $null}
+        [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+      } finally {$stream.Dispose()}
+    } catch {return $null}
+  }
+  $unbound='watchdog=unbound watchdogExit=unknown helperExit=unknown childStage=unknown'
+  try {
+    $label=$Fixture.cfg.label
+    if($label -cnotmatch '^[a-z0-9-]+-resume$'){return $unbound}
+    $runtime=[IO.Path]::GetFullPath($Fixture.runtime)
+    $watch=Read-7963FixtureReceipt (Join-Path $runtime "watchdog-lane-$label.json")
+    if(!$watch){return $unbound}
+    $receipt=$watch | ConvertFrom-Json -Depth 12 -DateKind String -ErrorAction Stop
+    $err=Join-Path $runtime "$label.err.log"
+    $out=Join-Path $runtime "$label.jsonl"
+    if($receipt.schemaVersion-cne'watchdog-lane/v4'-or$receipt.label-cne$label-or
+      ![string]::Equals($receipt.worktree,$Fixture.repo,[StringComparison]::OrdinalIgnoreCase)-or
+      $receipt.interruptedIntegration-cne($Fixture.binding|ConvertTo-Json -Depth 12 -Compress)-or
+      $receipt.errorPath-cne$err-or$receipt.partialReportPath-cne$out-or
+      $receipt.state-cnotin@('launching','running','exited')){return $unbound}
+    # The final wrapper can replace the watchdog exit; report it as a receipt,
+    # not proof of the raw process exit. The helper result is independent.
+    $watchExit=if($receipt.state-ceq'exited'-and$receipt.exitCode-is[long]){$receipt.exitCode}else{'unknown'}
+    $helperExit='unknown'
+    $transcript=Read-7963FixtureReceipt $out
+    if($transcript){
+      $helpers=@(foreach($line in ($transcript -split '\r?\n')){
+        if(!$line){continue}
+        try {$event=$line | ConvertFrom-Json -Depth 12 -DateKind String -ErrorAction Stop} catch {continue}
+        if($event.type-ceq'item.completed'-and$event.item.type-ceq'command_execution'-and$event.item.id-ceq'native-helper'){$event.item}
+      })
+      if($helpers.Count-eq1-and$helpers[0].exit_code-is[long]){$helperExit=$helpers[0].exit_code}
+    }
+    $childError=Read-7963FixtureReceipt $err
+    $stages=@(if($childError){
+      if($childError.Contains('synthetic unmerged inventory failed',[StringComparison]::Ordinal)){'unmerged-inventory'}
+      if($childError.Contains('synthetic stage failed',[StringComparison]::Ordinal)){'stage-conflict'}
+      if($childError.Contains('synthetic continuation exit=',[StringComparison]::Ordinal)){'native-helper'}
+    })
+    $childStage=if($stages.Count-eq1){$stages[0]}elseif($stages.Count-gt1){'ambiguous'}else{'unknown'}
+    "watchdog=$($receipt.state) watchdogExit=$watchExit helperExit=$helperExit childStage=$childStage"
+  } catch {return $unbound}
 }
 
 # #8102: carriers run in order; a fixture that classified a missed bound as
