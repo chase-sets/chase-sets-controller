@@ -95,8 +95,8 @@ function Get-7963LauncherRefusal([string]$Stderr) {
   return 'unavailable'
 }
 
-function Test-7963ResumeCarrier([ValidateSet('dispatch','ownership','rebase','watchdog','retained','native-branch')][string]$Carrier, [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [ValidateSet('','7906','7927')][string]$Incident='', [switch]$NoHistoricalArchive) {
-  if ($Part -in @('dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native')) { $Incident = '7906' }
+function Test-7963ResumeCarrier([ValidateSet('dispatch','ownership','rebase','watchdog','retained','native-branch')][string]$Carrier, [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [ValidateSet('','7906','7927')][string]$Incident='', [switch]$NoHistoricalArchive) {
+  if ($Part -in @('dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native')) { $Incident = '7906' }
   if ($Part -in @('dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native')) { $Incident = '7927' }
   Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking
   . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1'); . (Join-Path $PSScriptRoot 'integration-dispatch-test-support.ps1')
@@ -719,8 +719,8 @@ exit $LASTEXITCODE
     $runNativeResume = -not $Part -or $Part -ceq 'native-branch-resume'
     $runDispatchRouteBaseline = -not $Part -or $Part -in @('dispatch-incident-a-route','dispatch-incident-b-route-baseline')
     $runDispatchRouteMatrix = -not $Part -or $Part -in @('dispatch-incident-a-route','dispatch-incident-b-route-matrix')
-    $runDispatchBindingStructure = -not $Part -or $Part -in @('dispatch-incident-a-binding','dispatch-incident-b-binding-structure')
-    $runDispatchBindingMutants = -not $Part -or $Part -in @('dispatch-incident-a-binding','dispatch-incident-b-binding-mutants')
+    $runDispatchBindingStructure = -not $Part -or $Part -in @('dispatch-incident-a-binding-structure','dispatch-incident-b-binding-structure')
+    $runDispatchBindingMutants = -not $Part -or $Part -in @('dispatch-incident-a-binding-mutants','dispatch-incident-b-binding-mutants')
     $runDispatchSourceBinding = -not $Part -or $Part -in @('dispatch-incident-a-source-native','dispatch-incident-b-source-binding')
     $runDispatchSourceRemote = -not $Part -or $Part -in @('dispatch-incident-a-source-native','dispatch-incident-b-source-remote')
     $runDispatchNative = -not $Part -or $Part -ceq 'dispatch-incident-a-source-native' -or $Part -ceq 'dispatch-incident-b-native'
@@ -1143,7 +1143,7 @@ exit 0
 # MEASURED_LOAD ends the test process with exit 75 and one standalone
 # MEASURED_LOAD line (holder identity and elapsed time), never PASS or FAIL.
 # Every other failure propagates unchanged (exit 1).
-function Invoke-7963ResumeCarriers([string[]]$Carriers, [ValidateSet('','7906','7927')][string]$Incident='', [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [switch]$NoHistoricalArchive) {
+function Invoke-7963ResumeCarriers([string[]]$Carriers, [ValidateSet('','7906','7927')][string]$Incident='', [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [switch]$NoHistoricalArchive) {
   foreach ($carrier in $Carriers) {
     try { Test-7963ResumeCarrier $carrier -Incident $Incident -Part $Part -NoHistoricalArchive:$NoHistoricalArchive }
     catch {

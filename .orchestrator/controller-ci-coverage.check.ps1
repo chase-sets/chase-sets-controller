@@ -112,12 +112,27 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1')
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
   $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
-  Assert-Ci (@($Manifest.items).Count-eq18-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += 'test:diagnostic-admission.test.ps1'
+  Assert-Ci (@($Manifest.items).Count-eq19-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
 Assert-Conservation $manifest
 function Refuses-Coverage([scriptblock]$Body){$refused=$false;try{&$Body}catch{$refused=$true};Assert-Ci $refused 'coverage bypass survived'}
+
+$diagnosticPath=Join-Path $PSScriptRoot 'diagnostic-admission.test.ps1'
+$diagnosticParts=@(Get-SuiteExpectedParts $diagnosticPath)
+Assert-Ci (($diagnosticParts -join ',') -ceq 'cost-attribution,existing-admission') 'diagnostic admission selector census changed'
+$diagnosticItem=$manifest.items|Where-Object identity -CEQ 'test:diagnostic-admission.test.ps1'
+foreach ($name in $diagnosticParts) {
+  Refuses-Coverage {
+    $omitted=($manifest | ConvertTo-Json -Depth 80 | ConvertFrom-Json -Depth 80)
+    $test=$omitted.items|Where-Object identity -CEQ $diagnosticItem.identity
+    $test.parts=@($test.parts|Where-Object name -CNE $name)
+    $test.ownership.parts=@($test.ownership.parts|Where-Object {$_ -cne $name})
+    Assert-Conservation $omitted
+  }
+}
 
 $codexPath=Join-Path $PSScriptRoot 'codex-launch-boundary.test.ps1'
 $codexItem=$manifest.items|Where-Object identity -eq 'test:codex-launch-boundary.test.ps1'
@@ -374,7 +389,8 @@ $dispatchCaseExpected=[ordered]@{
   'dispatch-guard-timed'='dispatch-guard-timed'
   'dispatch-guard-regression'='dispatch-guard-regression'
   'dispatch-incident-a-route'='dispatch-incident-a-route'
-  'dispatch-incident-a-binding'='dispatch-incident-a-binding'
+  'dispatch-incident-a-binding-structure'='dispatch-incident-a-binding-structure'
+  'dispatch-incident-a-binding-mutants'='dispatch-incident-a-binding-mutants'
   'dispatch-incident-a-source-native'='dispatch-incident-a-source-native'
   'dispatch-incident-b-route-baseline'='dispatch-incident-b-route-baseline'
   'dispatch-incident-b-route-matrix'='dispatch-incident-b-route-matrix'
@@ -507,7 +523,7 @@ function Assert-DispatchCarrierShape([string]$Source,[string]$Baseline) {
   $actual=@($whole[0].Clauses[0].Item2.Statements|ForEach-Object{$_.Extent.Text})
   Assert-Ci (($actual -join "`n") -ceq ($expected -join "`n")) 'dispatch whole-run top-level sequence differs from base'
   $parts=[ordered]@{}
-  foreach($name in @('dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native')){$parts[$name]='dispatch'}
+  foreach($name in @('dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native')){$parts[$name]='dispatch'}
   $parts['native-branch-scope']='native-branch';$parts['native-branch-resume']='native-branch'
   $measured=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Invoke-DispatchMeasuredCase' -and $n.CommandElements.Count -ge 4 -and $n.CommandElements[1] -is [Management.Automation.Language.StringConstantExpressionAst]},$true))
   foreach($case in @($measured|Where-Object{$_.CommandElements[1].Value -like 'dispatch-guard-*'})){Assert-Ci (Test-DispatchAstWithin $case $whole[0].ElseClause) "dispatch single-part guard escaped into the whole run: $($case.CommandElements[1].Value)"}
@@ -522,7 +538,7 @@ $dispatchBaseHead=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob'
 Assert-DispatchCarrierShape $dispatchSource $dispatchBaseHead
 foreach($carrierMutant in @(
   @("Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-b-native'","Test-7963ResumeCarrier 'dispatch' -Part 'dispatch-incident-b-native'"),
-  @("-Part 'dispatch-incident-a-route' }","-Part 'dispatch-incident-a-binding' }"),
+  @("-Part 'dispatch-incident-a-binding-structure' }","-Part 'dispatch-incident-a-binding-mutants' }"),
   @("`n    Invoke-7963ResumeCarriers @('dispatch')`n","`n    Write-Output 'carrier omitted'`n"),
   @("`n    Write-Output `"PASS 8102 `$test held-miss=MEASURED_LOAD vacant-miss=FAIL vacant-mutant=CAUGHT`"`n","`n    Write-Output `"PASS 8102 `$test held-miss=MEASURED_LOAD vacant-miss=FAIL vacant-mutant=CAUGHT vacant=PASS`"`n"),
   @("`nTest-TimedFixtureUnderFleetLoadMeasuresLoad`n","`n"),
@@ -533,6 +549,30 @@ foreach($carrierMutant in @(
   Refuses-Coverage { Assert-DispatchCarrierShape $mutantSource $dispatchBaseHead }
 }
 Write-Output 'PASS dispatch carrier shape: whole-run base sequence and two guarded 8102 carrier calls; single parts through Invoke-7963ResumeCarriers -Part; 6 carrier mutants refused'
+function Assert-DispatchBindingPartRouting([string]$Source) {
+  $tokens=$null;$errors=$null
+  $tree=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
+  $carrier=@($tree.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-7963ResumeCarrier'},$true))
+  Assert-Ci ($errors.Count -eq 0 -and $carrier.Count -eq 1) 'dispatch binding carrier missing or invalid'
+  $incident=$carrier[0].Body.EndBlock.Statements[0].Extent.Text
+  Assert-Ci ($incident -ceq "if (`$Part -in @('dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native')) { `$Incident = '7906' }") 'dispatch binding A parts must use incident 7906'
+  foreach($phase in @('Structure','Mutants')){
+    $selector="runDispatchBinding$phase"
+    $part=$phase.ToLowerInvariant()
+    $assign=@($carrier[0].Body.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+      $n.Left -is [Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -ceq $selector},$true))
+    Assert-Ci ($assign.Count -eq 1 -and $assign[0].Extent.Text -ceq "`$$selector = -not `$Part -or `$Part -in @('dispatch-incident-a-binding-$part','dispatch-incident-b-binding-$part')") "dispatch binding $part activation drifted"
+    $guard=@($carrier[0].Body.FindAll({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and
+      $n.Clauses[0].Item1.Extent.Text -ceq "`$$selector"},$true))
+    Assert-Ci ($guard.Count -eq 1 -and $guard[0].Clauses.Count -eq 1 -and $null -eq $guard[0].ElseClause) "dispatch binding $part guard dropped or duplicated"
+  }
+}
+$dispatchCarrierSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'interrupted-integration-test-support.ps1')).Replace("`r`n","`n")
+Assert-DispatchBindingPartRouting $dispatchCarrierSource
+Refuses-Coverage { Assert-DispatchBindingPartRouting $dispatchCarrierSource.Replace("`$Incident = '7906'","`$Incident = '7927'") }
+Refuses-Coverage { Assert-DispatchBindingPartRouting $dispatchCarrierSource.Replace("'dispatch-incident-a-binding-structure','dispatch-incident-b-binding-structure'","'dispatch-incident-a-binding-mutants','dispatch-incident-b-binding-structure'") }
+Refuses-Coverage { Assert-DispatchBindingPartRouting $dispatchCarrierSource.Replace('if ($runDispatchBindingMutants) {','if ($true) {') }
+Write-Output 'PASS dispatch A binding parts preserve incident, structure and mutant ownership; wrong incident, swapped selector and ungated mutants refused'
 # Historical fixtures are verified by their raw Git blob ids computed in process.
 # The tracked * -text policy keeps the public fixture bytes stable. A tampered
 # copy and a line-ending-mutated copy are refused.
@@ -1051,6 +1091,21 @@ function Get-CarrierProofCensus([string]$Source){
   return $keys
 }
 $carrierPredicateReplacements=@{
+  'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-route'',''dispatch-incident-a-binding'',''dispatch-incident-a-source-native'')'=@(
+    'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-route'',''dispatch-incident-a-binding-structure'',''dispatch-incident-a-binding-mutants'',''dispatch-incident-a-source-native'')'
+  )
+  'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-structure'')'=@(
+    'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-binding-structure'',''dispatch-incident-b-binding-structure'')'
+  )
+  'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-mutants'')'=@(
+    'BinaryExpressionAst:$Part -in @(''dispatch-incident-a-binding-mutants'',''dispatch-incident-b-binding-mutants'')'
+  )
+  'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-structure'')'=@(
+    'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding-structure'',''dispatch-incident-b-binding-structure'')'
+  )
+  'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding'',''dispatch-incident-b-binding-mutants'')'=@(
+    'BinaryExpressionAst:-not $Part -or $Part -in @(''dispatch-incident-a-binding-mutants'',''dispatch-incident-b-binding-mutants'')'
+  )
   # AC2 intentionally removes the bounded WaitForExit($TimeoutSeconds*1000)
   # predicate. Its replacement is the exact producer terminal state: process
   # exit plus both redirected streams reaching EOF.
@@ -1084,7 +1139,7 @@ function Assert-CarrierProofCensus([string]$Source,[string]$Baseline){
     if([int]$after[$key] -ge $before[$key]){continue}
     if($carrierPredicateReplacements.ContainsKey($key)){
       foreach($replacement in $carrierPredicateReplacements[$key]){
-        Assert-Ci ([int]$after[$replacement] -ge 1) "historical carrier AC2 replacement predicate/mutant lost: $key -> $replacement"
+        Assert-Ci ([int]$after[$replacement] -ge 1) "historical carrier replacement predicate/mutant lost: $key -> $replacement"
       }
       continue
     }
@@ -1214,10 +1269,10 @@ foreach($leaf in $carrierBaselineBlobs.Keys){
   if($leaf -ceq 'interrupted-integration-test-support.ps1'){
     foreach($key in @($carrierPredicateReplacements.Values|ForEach-Object{$_}|Sort-Object -Unique)){
       $extent=$key.Substring($key.IndexOf(':')+1)
-      Assert-Ci ($candidate.Contains($extent)) "carrier AC2 replacement predicate anchor missing: $extent"
+      Assert-Ci ($candidate.Contains($extent)) "carrier replacement predicate anchor missing: $extent"
       Refuses-Coverage { Assert-CarrierProofCensus ($candidate.Replace($extent,'$null')) $baseline }
     }
-    Write-Output 'PASS AC2 historical bound replacements: exact function-owned process/EOF waits and owned-holder terminal cleanup retained; dropped replacement-key mutants refused'
+    Write-Output 'PASS historical predicate replacements: process/EOF waits, owned-holder terminal cleanup and exact dispatch A binding selectors retained; dropped replacement-key mutants refused'
   }
 }
 Write-Output 'PASS historical carrier baseline blobs: assertion/throw, predicate and mutant-table multisets retained in both suites and support; dropped-proof mutants refused'
