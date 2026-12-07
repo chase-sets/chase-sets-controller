@@ -36,7 +36,37 @@ $boundary = @'
 '@
 $anchor = '  # Recovery calls resolve the production Gate, with no arbitrary command.'
 $expected = Replace-One $expected $anchor ($boundary.Replace("`r`n", "`n") + "`n" + $anchor)
-Assert-True ($source -ceq $expected) 'full ordinary source, assertions, mutants and cleanup conserved with only hosted selector guards'
+$originalRecoveryBaseline = @'
+  Clear-Queue;$recoveryBarrier=Start-Attempt $o Gate -Hold;Wait-For {Test-Path $recoveryBarrier.Marker} 'recovery owner barrier'
+  $script:recoveryOwnerHash=Hash-File $owner
+'@
+$publishedRecoveryBaseline = @'
+  Clear-Queue
+  # Exercise the marker-before-publication window in the hosted recovery part.
+  $publicationDelay=if($hostedPart -ceq 'hosted-recovery'){@{TestDelayChildPublicationMilliseconds=4000}}else{@{}}
+  $recoveryBarrier=Start-Attempt $o Gate $publicationDelay -Hold
+  Wait-For {Test-Path -LiteralPath $recoveryBarrier.Marker} 'recovery owner barrier'
+  $wrapperId=[int]::Parse([IO.File]::ReadAllText($recoveryBarrier.Output+'.started'))
+  $wrapperStart=(Get-Process -Id $wrapperId).StartTime.ToUniversalTime().ToString('o')
+  $startedOwner=@{hash=$null}
+  Wait-For {
+    try {$bytes=[IO.File]::ReadAllBytes($owner)} catch [IO.IOException] {return $false}
+    $record=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String
+    if($record -isnot [System.Collections.IDictionary] -or
+      $record.pid -isnot [long] -or $record.pid -ne $wrapperId -or
+      $record.processStartUtc -isnot [string] -or $record.processStartUtc -cne $wrapperStart -or
+      $record.state -isnot [string] -or $record.state -cne 'started' -or
+      $record.childPid -isnot [long] -or $record.childPid -le 0 -or
+      $record.childProcessStartUtc -isnot [string] -or !$record.childProcessStartUtc){
+      return $false
+    }
+    $startedOwner.hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    return $true
+  } 'exact started recovery owner'
+  $script:recoveryOwnerHash=$startedOwner.hash
+'@
+$expected = Replace-One $expected ($originalRecoveryBaseline.Replace("`r`n", "`n")) ($publishedRecoveryBaseline.Replace("`r`n", "`n"))
+Assert-True ($source -ceq $expected) 'full ordinary source, assertions, mutants and cleanup conserved except hosted selector and recovery publication ordering'
 
 # End before the clock, source loading, temporary files or process fixtures.
 $prefix = $source.Substring(0, $source.IndexOf('$suiteClock ='))

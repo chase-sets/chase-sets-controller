@@ -509,8 +509,29 @@ fs.appendFileSync(process.env.FIFO_BODY,'body\n');
   }
   if ($hostedPart -ceq 'hosted-recovery') { $now = [DateTimeOffset]::UtcNow }
   # Recovery calls resolve the production Gate, with no arbitrary command.
-  Clear-Queue;$recoveryBarrier=Start-Attempt $o Gate -Hold;Wait-For {Test-Path $recoveryBarrier.Marker} 'recovery owner barrier'
-  $script:recoveryOwnerHash=Hash-File $owner
+  Clear-Queue
+  # Exercise the marker-before-publication window in the hosted recovery part.
+  $publicationDelay=if($hostedPart -ceq 'hosted-recovery'){@{TestDelayChildPublicationMilliseconds=4000}}else{@{}}
+  $recoveryBarrier=Start-Attempt $o Gate $publicationDelay -Hold
+  Wait-For {Test-Path -LiteralPath $recoveryBarrier.Marker} 'recovery owner barrier'
+  $wrapperId=[int]::Parse([IO.File]::ReadAllText($recoveryBarrier.Output+'.started'))
+  $wrapperStart=(Get-Process -Id $wrapperId).StartTime.ToUniversalTime().ToString('o')
+  $startedOwner=@{hash=$null}
+  Wait-For {
+    try {$bytes=[IO.File]::ReadAllBytes($owner)} catch [IO.IOException] {return $false}
+    $record=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String
+    if($record -isnot [System.Collections.IDictionary] -or
+      $record.pid -isnot [long] -or $record.pid -ne $wrapperId -or
+      $record.processStartUtc -isnot [string] -or $record.processStartUtc -cne $wrapperStart -or
+      $record.state -isnot [string] -or $record.state -cne 'started' -or
+      $record.childPid -isnot [long] -or $record.childPid -le 0 -or
+      $record.childProcessStartUtc -isnot [string] -or !$record.childProcessStartUtc){
+      return $false
+    }
+    $startedOwner.hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    return $true
+  } 'exact started recovery owner'
+  $script:recoveryOwnerHash=$startedOwner.hash
   $script:controllerOwner=Join-Path $runtime 'controller-verify-lock.d/owner.json'
   [void][IO.Directory]::CreateDirectory((Split-Path -Parent $script:controllerOwner));[IO.File]::WriteAllText($script:controllerOwner,'controller owner sentinel')
   $script:controllerOwnerHash=Hash-File $script:controllerOwner
