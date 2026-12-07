@@ -1179,6 +1179,7 @@ function Get-7963PostEntryWitness($Fixture) {
     # not proof of the raw process exit. The helper result is independent.
     $watchExit=if($receipt.state-ceq'exited'-and$receipt.exitCode-is[long]){$receipt.exitCode}else{'unknown'}
     $helperExit='unknown'
+    $helperRefusal='unavailable'
     $transcript=Read-7963FixtureReceipt $out
     if($transcript){
       $helpers=@(foreach($line in ($transcript -split '\r?\n')){
@@ -1190,7 +1191,16 @@ function Get-7963PostEntryWitness($Fixture) {
             $item['id'] -is [string] -and $item['id'] -ceq 'native-helper'){$item}
         }
       })
-      if($helpers.Count-eq1-and$helpers[0].exit_code-is[long]){$helperExit=$helpers[0].exit_code}
+      if($helpers.Count-eq1-and$helpers[0].exit_code-is[long]){
+        $helperExit=$helpers[0].exit_code
+        $helperOutput=$helpers[0].aggregated_output
+        if($helperExit-ne0-and$helperOutput-is[string]){
+          $helperRefusal=Get-7963LauncherRefusal $helperOutput
+          if($helperRefusal-ceq'unavailable'-and$helperOutput.Contains('OWED_REBASE_OWNER_UNAUTHORIZED: process cycle',[StringComparison]::Ordinal)){
+            $helperRefusal='OWED_REBASE_OWNER_PROCESS_CYCLE'
+          }
+        }
+      }
     }
     $childError=Read-7963FixtureReceipt $err
     $stages=@(if($childError){
@@ -1199,7 +1209,9 @@ function Get-7963PostEntryWitness($Fixture) {
       if($childError.Contains('synthetic continuation exit=',[StringComparison]::Ordinal)){'native-helper'}
     })
     $childStage=if($stages.Count-eq1){$stages[0]}elseif($stages.Count-gt1){'ambiguous'}else{'unknown'}
-    "watchdog=$($receipt.state) watchdogExit=$watchExit helperExit=$helperExit childStage=$childStage"
+    $summary="watchdog=$($receipt.state) watchdogExit=$watchExit helperExit=$helperExit childStage=$childStage"
+    if($helperRefusal-cne'unavailable'){$summary+=" helperRefusal=$helperRefusal"}
+    $summary
   } catch {return $unbound}
 }
 

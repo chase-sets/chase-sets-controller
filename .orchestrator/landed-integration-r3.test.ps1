@@ -469,7 +469,30 @@ function Test-8103ReusedParentEndsChain {
       function script:Get-DispatchProcessStartIdentity { $null }
       $denial=$null;try{Get-RebaseProcessChain}catch{$denial=$_.Exception.Message}
       if($denial-cne'OWED_REBASE_OWNER_UNAUTHORIZED: start unknown'){throw "synthetic unreadable self was not refused: $denial"}
-      Write-Output 'EVIDENCE 8103 reused-parent-ends-chain synthetic=true reusedParent=chain-ends-at-observer unreadableSelf=refused'
+      # The older parent remembers the current PID from before it was reused.
+      # Only the proven prefix may supply owner identities.
+      function script:Get-CimInstance($ClassName,$Filter,$ErrorAction) {
+        $next=if($Filter -ceq "ProcessId = $PID" -and $script:case -cne 'self'){2147482000}else{$PID}
+        [pscustomobject]@{ParentProcessId=$next}
+      }
+      function script:Get-DispatchProcessStartIdentity($ProcessId) {
+        if($ProcessId -ne $PID -and $script:case -cne 'equal'){return '2026-09-12T00:00:00Z'}
+        if($ProcessId -eq $PID){
+          $script:selfReads++
+          if($script:selfReads -gt 1 -and $script:case -ceq 'unreadable'){return $null}
+          if($script:selfReads -gt 1 -and $script:case -ceq 'changed'){return '2026-09-12T00:00:02Z'}
+        }
+        '2026-09-12T00:00:01Z'
+      }
+      $script:case='reused';$script:selfReads=0
+      $chain=@(Get-RebaseProcessChain)
+      if($chain.Count-ne2-or$chain[0].id-ne$PID-or$chain[1].id-ne2147482000-or$script:selfReads-ne2){throw 'synthetic repeated reused PID did not retain only the exact two-link prefix'}
+      foreach($case in @('self','equal','changed','unreadable')){
+        $script:case=$case;$script:selfReads=0
+        $denial=$null;try{Get-RebaseProcessChain}catch{$denial=$_.Exception.Message}
+        if($denial-cne'OWED_REBASE_OWNER_UNAUTHORIZED: process cycle'){throw "synthetic repeated PID $case not refused: $denial"}
+      }
+      Write-Output 'EVIDENCE 8103 reused-parent-ends-chain synthetic=true reusedParent=chain-ends-at-observer repeatedReuse=exact-prefix selfCycle=refused equalTime=refused changedIdentity=refused unreadableRepeat=refused unreadableSelf=refused'
     }
   } finally { Remove-Module $module; Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking }
 }
