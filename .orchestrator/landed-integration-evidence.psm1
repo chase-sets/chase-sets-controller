@@ -650,6 +650,24 @@ function Get-InterruptedIntegrationState([string]$Worktree) {
   }
 }
 
+function Set-InterruptedIntegrationProcessWitness($Exception,$Owner,[string]$Kind,[string]$Role,[int]$ParentId,$Observed) {
+  # Capture the decisive sample, not a new probe. Missing diagnostic data must
+  # not replace the original refusal or change what the guard authorizes.
+  try {
+    $Exception.Data['interrupted-integration-process/v1'] = [ordered]@{
+      kind = $Kind
+      role = $Role
+      launcherPid = [int]$Owner.launcherPid
+      childPid = [int]$Owner.childPid
+      parentPid = $ParentId
+      observedPid = [int]$Observed.ProcessId
+      launcherStartedAt = ([datetimeoffset]$Owner.launcherStartIdentity).ToUniversalTime().ToString('o')
+      childStartedAt = ([datetimeoffset]$Owner.childStartIdentity).ToUniversalTime().ToString('o')
+      observedStartedAt = ([datetimeoffset]$Observed.CreationDate).ToUniversalTime().ToString('o')
+    }
+  } catch {}
+}
+
 function Assert-InterruptedIntegrationTreeDead($Owner) {
   # Each root is decided by process identity from one inventory (#8103): no row
   # is dead; a row whose creation identity matches the recorded start is live;
@@ -672,7 +690,12 @@ function Assert-InterruptedIntegrationTreeDead($Owner) {
     if (-not $rows.Count) { continue }
     if ($rows.Count -ne 1 -or $null -eq $rows[0].CreationDate) { throw 'INTEGRATION_RESUME_PRIOR_OWNER: ambiguous root' }
     if ([Math]::Abs((([datetimeoffset]$rows[0].CreationDate).ToUniversalTime().Ticks) - ([datetimeoffset]$Owner."${role}StartIdentity").ToUniversalTime().Ticks) -lt 10) {
-      throw 'INTEGRATION_RESUME_PRIOR_OWNER: live root'
+      try {
+        throw 'INTEGRATION_RESUME_PRIOR_OWNER: live root'
+      } catch {
+        Set-InterruptedIntegrationProcessWitness $_.Exception $Owner 'live-root' $role $rows[0].ParentProcessId $rows[0]
+        throw
+      }
     }
     $reused[[int]$id] = [datetimeoffset]$rows[0].CreationDate
   }
@@ -685,7 +708,15 @@ function Assert-InterruptedIntegrationTreeDead($Owner) {
       if ($reused.ContainsKey($parent) -and $null -ne $child.CreationDate -and [datetimeoffset]$child.CreationDate -ge $reused[$parent]) { continue }
       $exact = @(Get-CimInstance Win32_Process -Filter "ProcessId = $($child.ProcessId)" -ErrorAction Stop)
       if ($exact.Count -ne 1 -or $null -eq $child.CreationDate -or $child.CreationDate -ne $exact[0].CreationDate) { throw 'INTEGRATION_RESUME_PRIOR_OWNER: ambiguous descendant' }
-      if ([datetimeoffset]$child.CreationDate -ge [datetimeoffset]$Owner.launcherStartIdentity) { throw 'INTEGRATION_RESUME_PRIOR_OWNER: possible descendant' }
+      if ([datetimeoffset]$child.CreationDate -ge [datetimeoffset]$Owner.launcherStartIdentity) {
+        $role = if ($parent -eq $Owner.launcherPid) { 'launcher' } elseif ($parent -eq $Owner.childPid) { 'child' } else { 'intermediate' }
+        try {
+          throw 'INTEGRATION_RESUME_PRIOR_OWNER: possible descendant'
+        } catch {
+          Set-InterruptedIntegrationProcessWitness $_.Exception $Owner 'possible-descendant' $role $parent $exact[0]
+          throw
+        }
+      }
       if ($seen.Add([int]$child.ProcessId)) { $queue.Enqueue([int]$child.ProcessId) }
     }
   }

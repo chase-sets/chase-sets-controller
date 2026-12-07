@@ -1571,7 +1571,19 @@ exit $LASTEXITCODE
     return [pscustomobject]@{watchdog=$w;finish=$finish;finishPath=(Join-Path $f.runtime "integration-resume-finish-$($w.launchId).json")}
   }
   function Successor9411($f,$Prior,[string]$Suffix,$Binding=$null) {
-    if($null-eq$Binding){$Binding=New-InterruptedIntegrationResume $f.obligation $f.runtime $Prior.label $Prior.launchId -Successor}
+    if($null-eq$Binding){
+      try {
+        $Binding=New-InterruptedIntegrationResume $f.obligation $f.runtime $Prior.label $Prior.launchId -Successor
+      } catch {
+        if($Carrier -ceq 'successor-publication'){
+          $processWitness=$_.Exception.Data['interrupted-integration-process/v1']
+          if($null -ne $processWitness){
+            [Console]::Error.WriteLine("PRIOR_OWNER_PROCESS_WITNESS phase=$Suffix $($processWitness|ConvertTo-Json -Compress)")
+          }
+        }
+        throw
+      }
+    }
     $f.cfg.phase='successor';$f.cfg.label="ordinary-9411-$Suffix";$f.cfg.prompt=Join-Path $f.runtime "$($f.cfg.label).prompt.txt"
     [IO.File]::WriteAllText($f.cfg.prompt,[IO.File]::ReadAllText((Join-Path $f.runtime "$($f.seedLabel).prompt.txt")))
     $f.cfg.resumePath=Join-Path $f.runtime "successor-$Suffix.json";Save9334 $f.cfg.resumePath $Binding;Save9334 $f.config $f.cfg
@@ -1954,6 +1966,16 @@ exit $LASTEXITCODE
       return
     }
     if ($Carrier -ceq 'successor-publication') {
+      # Paired negative: a registered launcher with the observer's exact live
+      # identity must still refuse and must not be labeled a descendant.
+      $observerStart=(Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')
+      $liveRootError=$null
+      try {
+        Assert-InterruptedIntegrationTreeDead @{launcherPid=$PID;childPid=[int]::MaxValue;launcherStartIdentity=$observerStart;childStartIdentity=$observerStart}
+      } catch { $liveRootError=$_.Exception }
+      Proof9334 ($null -ne $liveRootError -and $liveRootError.Message -ceq 'INTEGRATION_RESUME_PRIOR_OWNER: live root') 'exact registered live launcher refuses before successor admission'
+      $liveRootWitness=$liveRootError.Data['interrupted-integration-process/v1']
+      Proof9334 ($null -ne $liveRootWitness -and $liveRootWitness.kind -ceq 'live-root' -and $liveRootWitness.role -ceq 'launcher' -and $liveRootWitness.launcherPid -eq $PID -and $liveRootWitness.observedPid -eq $PID -and ([datetimeoffset]$liveRootWitness.launcherStartedAt) -eq ([datetimeoffset]$observerStart) -and [Math]::Abs(([datetimeoffset]$liveRootWitness.observedStartedAt).Ticks-([datetimeoffset]$observerStart).Ticks) -lt 10) 'failure witness preserves the exact registered live root identity'
       # AC3 single publication across launches, independent of the admission census:
       # a prior-launch publication appearing after admission refuses before any push.
       # Two successors per fixture stay inside the retained depth bound.
