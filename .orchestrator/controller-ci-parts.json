@@ -81,6 +81,17 @@
       }
     },
     {
+      "identity": "test:diagnostic-admission.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "cost-attribution", "weight": 1 },
+        { "name": "existing-admission", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["cost-attribution", "existing-admission"]
+      }
+    },
+    {
       "identity": "test:cleanup-orphan-worktree-dirs.test.ps1",
       "selector": "-Part",
       "parts": [

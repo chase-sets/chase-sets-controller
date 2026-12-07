@@ -112,12 +112,27 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1')
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
   $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
-  Assert-Ci (@($Manifest.items).Count-eq18-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += 'test:diagnostic-admission.test.ps1'
+  Assert-Ci (@($Manifest.items).Count-eq19-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
 Assert-Conservation $manifest
 function Refuses-Coverage([scriptblock]$Body){$refused=$false;try{&$Body}catch{$refused=$true};Assert-Ci $refused 'coverage bypass survived'}
+
+$diagnosticPath=Join-Path $PSScriptRoot 'diagnostic-admission.test.ps1'
+$diagnosticParts=@(Get-SuiteExpectedParts $diagnosticPath)
+Assert-Ci (($diagnosticParts -join ',') -ceq 'cost-attribution,existing-admission') 'diagnostic admission selector census changed'
+$diagnosticItem=$manifest.items|Where-Object identity -CEQ 'test:diagnostic-admission.test.ps1'
+foreach ($name in $diagnosticParts) {
+  Refuses-Coverage {
+    $omitted=($manifest | ConvertTo-Json -Depth 80 | ConvertFrom-Json -Depth 80)
+    $test=$omitted.items|Where-Object identity -CEQ $diagnosticItem.identity
+    $test.parts=@($test.parts|Where-Object name -CNE $name)
+    $test.ownership.parts=@($test.ownership.parts|Where-Object {$_ -cne $name})
+    Assert-Conservation $omitted
+  }
+}
 
 $codexPath=Join-Path $PSScriptRoot 'codex-launch-boundary.test.ps1'
 $codexItem=$manifest.items|Where-Object identity -eq 'test:codex-launch-boundary.test.ps1'
