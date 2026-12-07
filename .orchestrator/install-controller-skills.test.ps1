@@ -374,9 +374,31 @@ landing-preflight/v1
     childProcessStartUtc = '2020-01-01T00:00:00Z'; admissionRoot = $schema5Root
   }
   [void][IO.Directory]::CreateDirectory($nativeLock)
-  [IO.File]::WriteAllText($ownerPath, ($schema5Owner | ConvertTo-Json -Compress))
+  $schema5Raw = $schema5Owner | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($ownerPath, $schema5Raw)
   $reusedChild = Invoke-Installer 'controller-v1.4'
-  Assert-True ($reusedChild.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $nativeLock)) "schema-5 reused child owner is reclaimed and install proceeds: $($reusedChild.Output)"
+  if ($reusedChild.ExitCode -ne 0 -or (Test-Path -LiteralPath $nativeLock)) {
+    $witness = 'unavailable'
+    try {
+      $installLockModule = Import-Module (Join-Path $PSScriptRoot 'controller-install-lock.psm1') -Force -DisableNameChecking -PassThru
+      $witness = & $installLockModule {
+        param([string]$LockPath, [string]$ExpectedRaw)
+        $snapshot = Get-ControllerInstallOwnerSnapshot $LockPath
+        if ($null -eq $snapshot) { return '{"snapshot":false}' }
+        if (-not [string]::Equals($snapshot.Raw, $ExpectedRaw, [StringComparison]::Ordinal)) { return '{"snapshot":true,"sameBytes":false}' }
+        $record = $snapshot.Record
+        [ordered]@{
+          snapshot = $true
+          sameBytes = $true
+          shape = Test-ControllerInstallOwnerShape $record
+          wrapper = Get-ControllerInstallProcessIdentityState $record.pid $record.processStartUtc
+          child = Get-ControllerInstallProcessIdentityState $record.childPid $record.childProcessStartUtc
+          possibleOwnedChild = Test-ControllerInstallPossibleOwnedChild $record
+        } | ConvertTo-Json -Compress
+      } $nativeLock $schema5Raw
+    } catch {}
+    throw "FAIL: schema-5 reused child owner is reclaimed and install proceeds; post-refusal witness: $witness; installer: $($reusedChild.Output)"
+  }
   Assert-True ((Test-Path -LiteralPath $schema5Root) -and (Test-Path -LiteralPath (Join-Path $schema5Root 'sentinel.txt'))) 'schema-5 reused child preserves its admission root'
   Remove-Item -LiteralPath $schema5Root -Recurse -Force
   $installedHeadBeforeHeavy = Get-ContainerHead
