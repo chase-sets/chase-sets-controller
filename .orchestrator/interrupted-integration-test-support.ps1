@@ -87,6 +87,14 @@ function Write-7963FleetLoadObservation([string]$PairPath,[string]$Container) {
   } catch { [Console]::Out.WriteLine('OBSERVATION 7963 retained fleetLoad unavailable') }
 }
 
+function Get-7963LauncherRefusal([string]$Stderr) {
+  if($Stderr.Length-gt16384){return 'oversize'}
+  $codes=@([regex]::Matches($Stderr,'(?<![A-Z0-9_])(?:INTEGRATION_RESUME_(?:ADMISSION|BINDING|BYTES|CHILD|COMPLETION|GIT_UNKNOWN|NATIVE_PROOF|OPERATION|OWNER|PRIOR_OWNER|PROOF|PUBLICATION|REMOTE|ROUTE|SCOPE|SOURCE|STATE|SUCCESSOR)|ROUTING_PLACEMENT_(?:MISMATCH|UNSUPERVISED))(?=:)').Value|Sort-Object -Unique -CaseSensitive)
+  if($codes.Count-eq1){return $codes[0]}
+  if($codes.Count-gt1){return 'ambiguous'}
+  return 'unavailable'
+}
+
 function Test-7963ResumeCarrier([ValidateSet('dispatch','ownership','rebase','watchdog','retained','native-branch')][string]$Carrier, [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [ValidateSet('','7906','7927')][string]$Incident='', [switch]$NoHistoricalArchive) {
   if ($Part -in @('dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native')) { $Incident = '7906' }
   if ($Part -in @('dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native')) { $Incident = '7927' }
@@ -1036,6 +1044,12 @@ exit 0
       $entryState=Get-InterruptedIntegrationState $f.repo
       if($Carrier-ceq'watchdog'){$f.cfg.entryOnly=$true}
       $run=Launch $f
+      if($incident-ceq'7927'-and$Carrier-ceq'dispatch'){
+        $entryExists=Test-Path -LiteralPath $f.cfg.entry
+        if($run.exit-notin@(0,2)-or-not$entryExists){
+          [Console]::Error.WriteLine("7963 candidate launcher: exit=$($run.exit) entryExists=$entryExists launcherRefusal=$(Get-7963LauncherRefusal $run.stderr)")
+        }
+      }
       Proof ($run.exit-in@(0,2)-and(Test-Path -LiteralPath $f.cfg.entry)) "$incident candidate actual child entry exit=$($run.exit) raw=$($run.resultPath)"
       $gitEnvironmentNames=@('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES')
       Proof (@($gitEnvironmentNames|Where-Object{-not[string]::IsNullOrEmpty([string]$run.gitEnvironment[$_])}).Count-eq0) "$incident resume child launch strips redirected Git environment"

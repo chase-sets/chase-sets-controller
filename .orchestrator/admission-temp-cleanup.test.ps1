@@ -122,15 +122,25 @@ exit 0
 
   $relay=Join-Path $outer 'relay.ps1';$childIdentity=Join-Path $outer 'child.json'
   Set-Content -LiteralPath $relay -Value @'
-param($IdentityPath,$FixtureScript,$ReleasePath,$ReadyPath)
+param($IdentityPath,$FixtureScript,$ReleasePath,$ReadyPath,$StartPath)
+# The guard only owns descendants born after admission. Release also unblocks
+# the relay if admission failed before the parent could authorize the spawn.
+while(-not[IO.File]::Exists($StartPath)-and-not[IO.File]::Exists($ReleasePath)){Start-Sleep -Milliseconds 25}
+if([IO.File]::Exists($ReleasePath)){exit 0}
 $child=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-File',$FixtureScript,$ReleasePath,$ReadyPath) -RedirectStandardOutput "$IdentityPath.stdout.log" -RedirectStandardError "$IdentityPath.stderr.log" -WindowStyle Hidden -PassThru
-[ordered]@{pid=$child.Id;start=$child.StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress|Set-Content -LiteralPath $IdentityPath
+$identity=[ordered]@{pid=$child.Id;start=$child.StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress
+[IO.File]::WriteAllText("$IdentityPath.tmp",$identity)
+[IO.File]::Move("$IdentityPath.tmp",$IdentityPath)
 while(-not[IO.File]::Exists($ReleasePath)){Start-Sleep -Milliseconds 25}
 $child.WaitForExit()
 '@
-  $descendantRelease=Join-Path $outer 'descendant.release';$descendantReady=Join-Path $outer 'descendant.ready'
-  $rootProcess=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-File',$relay,$childIdentity,$fixtureScript,$descendantRelease,$descendantReady) -WindowStyle Hidden -PassThru;Wait-For{Test-Path -LiteralPath $childIdentity}'descendant identity'
-  $rootIdentity=Identity $rootProcess;$child=Get-Content -LiteralPath $childIdentity -Raw|ConvertFrom-Json -DateKind String;$descRoot=Join-Path $privateTemp 'chase-sets-heavy-admission-descendant';$descGuard=Start-AttachedGuard $rootIdentity $descRoot ('3'*32)
+  $descendantRelease=Join-Path $outer 'descendant.release';$descendantReady=Join-Path $outer 'descendant.ready';$descendantStart=Join-Path $outer 'descendant.start'
+  $rootProcess=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-File',$relay,$childIdentity,$fixtureScript,$descendantRelease,$descendantReady,$descendantStart) -WindowStyle Hidden -PassThru
+  $rootIdentity=Identity $rootProcess;$descRoot=Join-Path $privateTemp 'chase-sets-heavy-admission-descendant';$descGuard=Start-AttachedGuard $rootIdentity $descRoot ('3'*32)
+  Assert-True(-not(Test-Path -LiteralPath $childIdentity))'descendant identity published before admission'
+  [IO.File]::WriteAllText($descendantStart,'admitted')
+  Wait-For {Test-Path -LiteralPath $childIdentity} 'descendant identity'
+  $child=Get-Content -LiteralPath $childIdentity -Raw|ConvertFrom-Json -DateKind String
   Wait-For {Test-Path -LiteralPath $descendantReady} 'descendant ready'
   $childProcess=Get-Process -Id $child.pid -ErrorAction Stop;$observedChild=Identity $childProcess
   Assert-True($observedChild.start-ceq$child.start)'descendant identity moved before registration'
