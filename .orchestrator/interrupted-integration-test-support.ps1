@@ -1044,13 +1044,11 @@ exit 0
       $entryState=Get-InterruptedIntegrationState $f.repo
       if($Carrier-ceq'watchdog'){$f.cfg.entryOnly=$true}
       $run=Launch $f
-      if($incident-ceq'7927'-and$Carrier-ceq'dispatch'){
-        $entryExists=Test-Path -LiteralPath $f.cfg.entry
-        if($run.exit-notin@(0,2)-or-not$entryExists){
-          [Console]::Error.WriteLine("7963 candidate launcher: exit=$($run.exit) entryExists=$entryExists launcherRefusal=$(Get-7963LauncherRefusal $run.stderr)")
-        }
+      $entryExists=Test-Path -LiteralPath $f.cfg.entry
+      if($Carrier-ceq'dispatch'-and($run.exit-notin@(0,2)-or-not$entryExists)){
+        [Console]::Error.WriteLine("7963 candidate launcher: incident=$incident exit=$($run.exit) entryExists=$entryExists launcherRefusal=$(Get-7963LauncherRefusal $run.stderr)")
       }
-      Proof ($run.exit-in@(0,2)-and(Test-Path -LiteralPath $f.cfg.entry)) "$incident candidate actual child entry exit=$($run.exit) raw=$($run.resultPath)"
+      Proof ($run.exit-in@(0,2)-and$entryExists) "$incident candidate actual child entry exit=$($run.exit) raw=$($run.resultPath)"
       $gitEnvironmentNames=@('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES')
       Proof (@($gitEnvironmentNames|Where-Object{-not[string]::IsNullOrEmpty([string]$run.gitEnvironment[$_])}).Count-eq0) "$incident resume child launch strips redirected Git environment"
       $entryBefore=if(Test-Path -LiteralPath $f.cfg.entry){Get-RebaseHash ([IO.File]::ReadAllBytes($f.cfg.entry))}else{$null}
