@@ -59,7 +59,7 @@ function Install-CensusDeterministicBudgetMeter($Fixture,[int]$LatencyMs=0) {
       -not$source.Contains('[Diagnostics.Stopwatch]::new()')-and-not$source.Contains('$process.WaitForExit([int]$remaining)')) 'copied meter remains installed exactly once'
   } else {
   $metered=ConvertTo-DeterministicBudgetSubject $source
-  $anchor='function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {'
+  $anchor='function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $Budget, [string]$RosterSeat) {'
   Assert-CensusFixture ([regex]::Matches($metered,[regex]::Escape($anchor)).Count -eq 1) 'one metered census Git entry'
   $metered=$metered.Replace($anchor,$anchor+"`n    `$Budget.watch.Charge(1)")
   if($LatencyMs -gt 0){

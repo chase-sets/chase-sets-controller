@@ -147,8 +147,26 @@ function Test-AttachedProductCensus {
   Write-DispatchOwnershipRecord $owner.path $owner.record
   $before = [IO.File]::ReadAllText($owner.path)
 
+  # Model the retained Git admin roster without spawning hundreds of checkouts.
+  # Git itself enumerates these unrelated, locked registrations and the real seat.
+  $adminRoot = Invoke-CensusFixtureGit $fixture.main @('rev-parse','--path-format=absolute','--git-path','worktrees')
+  $head = Invoke-CensusFixtureGit $seat @('rev-parse','HEAD')
+  foreach ($i in 1..820) {
+    $admin = [IO.Directory]::CreateDirectory((Join-Path $adminRoot ('retained-{0:D4}' -f $i))).FullName
+    $target = Join-Path $fixture.parent ('retained-unrelated-worktree-{0:D4}/.git' -f $i)
+    [IO.File]::WriteAllText((Join-Path $admin 'gitdir'), $target + "`n")
+    [IO.File]::WriteAllText((Join-Path $admin 'HEAD'), $head + "`n")
+    [IO.File]::WriteAllText((Join-Path $admin 'commondir'), "../..`n")
+    [IO.File]::WriteAllText((Join-Path $admin 'locked'), "synthetic retained worktree`n")
+  }
+  $nativeRoster = Invoke-CensusFixtureGit $fixture.main @('worktree','list','--porcelain','-z')
+  $nul = [string][char]0
+  $boundary = $nul + $nul
+  $records = $nativeRoster.Split([string[]]@($boundary), [StringSplitOptions]::RemoveEmptyEntries)
+  $rosterCount = $records.Count
+  Assert-CensusFixture ($rosterCount -ge 822 -and $nativeRoster.Length -gt 131072) "native oversized roster: rows=$rosterCount chars=$($nativeRoster.Length)"
   $direct = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
-  Assert-CensusFixture ($direct.health.status -ceq 'ok') "linked-seat proof cannot resolve owner ($(Get-DispatchBlockingDiagnostics $direct))"
+  Assert-CensusFixture ($direct.health.status -ceq 'ok') "oversized native roster ($rosterCount rows) cannot resolve linked owner ($(Get-DispatchBlockingDiagnostics $direct))"
   $paced = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
   Assert-CensusFixture ($null -eq $paced.reason -and $paced.liveLanes.codex -eq 1) "real pacing counts one linked product owner (reason=$($paced.reason), count=$($paced.liveLanes.codex))"
   $unscoped = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets-controller'
@@ -167,22 +185,45 @@ function Test-AttachedProductCensus {
   $observed = Get-HandoffOwnership
   Assert-CensusFixture ($observed.activeLanes.Count -eq 1 -and $observed.activeLanes[0].launchId -ceq $owner.record.launchId) 'stock handoff retains the linked product owner'
   Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'both observations leave owner bytes unchanged'
+  Write-Output "CONTROL oversized native worktree roster PASS: rows=$rosterCount chars=$($nativeRoster.Length), pacing and handoff agree."
   $Repository = 'chase-sets/chase-sets-controller'
   try { [void](Get-HandoffOwnership); throw 'expected nonproduct handoff refusal' }
   catch { if ($_.Exception.Message -cnotmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:') { throw } }
   $Repository = 'chase-sets/chase-sets'
 
   & {
-    $readGit = ${function:Invoke-ProductCensusGit}
-    function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {
-      $result = & $readGit $Checkout $Arguments $Budget
-      if ($Arguments[0] -ceq 'worktree' -and $Arguments -ccontains '-z') {
-        $result.text = $result.text.Substring(0, $result.text.Length - 1)
-      }
-      return $result
+    $readRoster = ${function:Read-ProductCensusAttachedRoster}
+    function Read-ProductCensusAttachedRoster([IO.TextReader]$Reader, [string]$Worktree, $Budget) {
+      $text = $Reader.ReadToEnd()
+      $short = [IO.StringReader]::new($text.Substring(0, $text.Length - 1))
+      try { & $readRoster $short $Worktree $Budget } finally { $short.Dispose() }
     }
     $incomplete = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
     Assert-CensusFixture ($incomplete.health.status -ceq 'partial' -and $incomplete.activeLanes.Count -eq 0) 'truncated native roster cannot admit an attached owner'
+  }
+  $matching = @($records | Where-Object {
+    Test-DispatchSameCanonicalPath ($_.Split([char]0)[0].Substring(9)) $seat
+  })
+  Assert-CensusFixture ($matching.Count -eq 1) 'native roster contains only one exact linked seat'
+  $lockedRow = $matching[0] + $nul + 'locked '
+  $splitRow = $lockedRow.PadRight(4095, 'a') + $boundary
+  $split = [IO.StringReader]::new($splitRow)
+  try {
+    $proof = Read-ProductCensusAttachedRoster $split $seat @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000}
+    Assert-CensusFixture ($proof.head -ceq $head -and $proof.branch -ceq 'synthetic/attached') 'exact match with NUL boundary split across chunks'
+  } finally { $split.Dispose() }
+  foreach ($case in @(
+    @{ name='duplicate exact seat at EOF'; text=($nativeRoster + $matching[0] + $boundary); reason='git-roster' },
+    @{ name='malformed row after match'; text=($nativeRoster + 'unexpected' + $boundary); reason='git-roster' },
+    @{ name='prunable exact seat'; text=($matching[0] + $nul + 'prunable missing backlink' + $boundary); reason='git-roster' },
+    @{ name='oversized single row'; text=($lockedRow.PadRight(65537, 'a') + $boundary); reason='git-output-bound' }
+  )) {
+    $reader = [IO.StringReader]::new($case.text)
+    $refusal = $null
+    try { [void](Read-ProductCensusAttachedRoster $reader $seat @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000}) }
+    catch { $refusal = $_.Exception.Message }
+    finally { $reader.Dispose() }
+    Assert-CensusFixture ($refusal -ceq $case.reason) "roster refusal: $($case.name); got $refusal"
   }
   $platform = New-CensusFixtureOwner $fixture
   $mixed = Get-HandoffOwnership
