@@ -285,7 +285,8 @@ Test-Case 'checkpoint-store-hydration-does-not-redecode-envelope' {
   Assert ((Publish-DispatchHistoryCheckpoint $path $history).published) 'hydration seed failed'
   $envelope=Load-Envelope $path
   $row=$envelope.rows[0]
-  $envelope.rows[0]=[ordered]@{value=$row.value;byteLength=$row.byteLength;rawSha256=$row.rawSha256;raw=$row.raw;line=$row.line}
+  $reorderedValue=[ordered]@{meta=$row.value.meta;stamp=$row.value.stamp;kind=$row.value.kind}
+  $envelope.rows[0]=[ordered]@{value=$reorderedValue;byteLength=$row.byteLength;rawSha256=$row.rawSha256;raw=$row.raw;line=$row.line}
   Save-Envelope $path $envelope
   $expected=Load-Envelope $path
   $expected.rows[0].value=$history.rows[0].value

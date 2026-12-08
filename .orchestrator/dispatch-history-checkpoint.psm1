@@ -166,10 +166,14 @@ function Assert-CheckpointEnvelope {
     try {
       Assert-CheckpointJsonNames $rawDocument.RootElement
       $normalized = ConvertFrom-CheckpointProjectionJson $raw
-      $nodeOptions = [System.Text.Json.JsonDocumentOptions]::new(); $nodeOptions.MaxDepth = $script:CheckpointMaxDepth
-      $rawNode = [System.Text.Json.Nodes.JsonNode]::Parse((ConvertTo-CheckpointJson $normalized),$null,$nodeOptions)
-      $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($row.GetProperty('value').GetRawText(),$null,$nodeOptions)
-      if (-not [System.Text.Json.Nodes.JsonNode]::DeepEquals($rawNode,$valueNode)) { throw 'CHECKPOINT_VALUE_MISMATCH' }
+      $normalizedJson = ConvertTo-CheckpointJson $normalized
+      $storedJson = $row.GetProperty('value').GetRawText()
+      if (-not [string]::Equals($normalizedJson,$storedJson,[StringComparison]::Ordinal)) {
+        $nodeOptions = [System.Text.Json.JsonDocumentOptions]::new(); $nodeOptions.MaxDepth = $script:CheckpointMaxDepth
+        $rawNode = [System.Text.Json.Nodes.JsonNode]::Parse($normalizedJson,$null,$nodeOptions)
+        $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($storedJson,$null,$nodeOptions)
+        if (-not [System.Text.Json.Nodes.JsonNode]::DeepEquals($rawNode,$valueNode)) { throw 'CHECKPOINT_VALUE_MISMATCH' }
+      }
       if ($null -ne $ValidatedRows) {
         $hydrated = [System.Management.Automation.OrderedHashtable]::new(5)
         foreach ($property in $row.EnumerateObject()) {
