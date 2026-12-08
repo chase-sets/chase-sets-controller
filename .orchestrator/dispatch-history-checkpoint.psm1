@@ -98,7 +98,8 @@ function Copy-CheckpointFields {
 function Assert-CheckpointEnvelope {
   param([System.Text.Json.JsonElement]$Root,$Identity,[Collections.Generic.List[object]]$ValidatedRows,
     [Collections.Generic.List[string]]$ValidatedRowTokens,[Collections.Generic.List[string]]$PriorRowTokens)
-  Assert-CheckpointJsonNames $Root
+  # Exact required keys plus cardinality reject extra, missing and duplicate
+  # fields on the envelope, audit and row objects.
   Assert-CheckpointKeys $Root @('schemaVersion','sourcePath','sourceKey','reducerVersion','contractVersion',
     'complete','snapshotLength','snapshotLines','snapshotHash','cursor','rows','audit','partialTrailingRow')
   foreach ($field in @('schemaVersion','sourcePath','sourceKey','reducerVersion','contractVersion','snapshotHash')) {
@@ -171,8 +172,12 @@ function Assert-CheckpointEnvelope {
       Assert-CheckpointJsonNames $rawDocument.RootElement
       $normalized = ConvertFrom-CheckpointProjectionJson $raw
       $normalizedJson = ConvertTo-CheckpointJson $normalized
-      $storedJson = $row.GetProperty('value').GetRawText()
+      $storedValue = $row.GetProperty('value')
+      $storedJson = $storedValue.GetRawText()
       if (-not [string]::Equals($normalizedJson,$storedJson,[StringComparison]::Ordinal)) {
+        # Different bytes need independent name validation. Exact bytes
+        # already match the serialization of the duplicate-checked raw row.
+        Assert-CheckpointJsonNames $storedValue
         $nodeOptions = [System.Text.Json.JsonDocumentOptions]::new(); $nodeOptions.MaxDepth = $script:CheckpointMaxDepth
         $rawNode = [System.Text.Json.Nodes.JsonNode]::Parse($normalizedJson,$null,$nodeOptions)
         $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($storedJson,$null,$nodeOptions)

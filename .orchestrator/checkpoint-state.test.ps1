@@ -314,6 +314,14 @@ Test-Case 'checkpoint-store-hydration-does-not-redecode-envelope' {
   Assert ($read.checkpoint.rows.GetType() -eq [object[]] -and $read.checkpoint.audit.malformedLineNumbers.GetType() -eq [object[]] -and
     $read.checkpoint.rows[0].line -is [long] -and $read.checkpoint.rows[0].value.stamp -is [string]) 'hydration changed public value types'
   Assert ($decodes -eq 0) "validated checkpoint was deserialized again: $decodes"
+  $checkpointPath=Get-DispatchHistoryCheckpointPath $path
+  $valid=[IO.File]::ReadAllText($checkpointPath)
+  foreach($addition in @(',"fla\u0067":false',',"Flag":false')){
+    $mutant=$valid.Replace('"flag":false',('"flag":false'+$addition))
+    Assert ($mutant -cne $valid) 'nested stored-value duplicate control did not change the fixture'
+    [IO.File]::WriteAllText($checkpointPath,$mutant)
+    Assert-State $path 'invalid' 'CHECKPOINT_INVALID'
+  }
 }
 Test-Case 'checkpoint-store-publication-reuses-only-identical-observation' {
   $path=New-Path
