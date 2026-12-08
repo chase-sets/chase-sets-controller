@@ -127,6 +127,7 @@ function Invoke-CensusIntegration($Fixture) {
 }
 
 function Test-PlatformSeatProductIntegration {
+  Test-CensusHandoffMutantText
   $parent = Join-Path ([IO.Path]::GetTempPath()) ('synthetic-census-' + [guid]::NewGuid().ToString('N'))
   try {
     $f = New-CensusIntegrationFixture $parent
@@ -175,6 +176,30 @@ function Set-CensusSourceMutation($Fixture, [string]$File, [string]$Old, [string
   [IO.File]::WriteAllText($path,$source.Replace($Old,$New))
 }
 
+function Get-CensusHandoffMutantSite([string]$Mutant) {
+  foreach ($site in @('handoff-before','handoff-after')) {
+    if ([string]::Equals($Mutant,$site,[StringComparison]::OrdinalIgnoreCase)) { return $site }
+  }
+}
+
+function Test-CensusHandoffMutantRefusal([string]$Refusal,[string]$Site) {
+  $expected = "SYNTHETIC_CENSUS_SITE=$Site CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:platform-seat"
+  return [string]::Equals($Refusal,$expected,[StringComparison]::Ordinal)
+}
+
+function Test-CensusHandoffMutantText {
+  $lookalike = [char]0x00AD
+  Assert-CensusFixture ((Get-CensusHandoffMutantSite 'HANDOFF-BEFORE') -ceq 'handoff-before' -and
+    (Get-CensusHandoffMutantSite 'HANDOFF-AFTER') -ceq 'handoff-after' -and
+    -not (Get-CensusHandoffMutantSite "HANDOFF-${lookalike}BEFORE")) 'only exact case aliases select a literal handoff site'
+  $refusal = 'CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:platform-seat'
+  $exact = "SYNTHETIC_CENSUS_SITE=handoff-before $refusal"
+  Assert-CensusFixture ((Test-CensusHandoffMutantRefusal $exact 'handoff-before') -and
+    -not (Test-CensusHandoffMutantRefusal $exact 'handoff-after') -and
+    -not (Test-CensusHandoffMutantRefusal $refusal 'handoff-before') -and
+    -not (Test-CensusHandoffMutantRefusal ($exact.Replace('ACTIVE_WRITERS',"ACTIVE_${lookalike}WRITERS")) 'handoff-before')) 'handoff refusal is an ordinal exact stage and reason'
+}
+
 function Set-CensusHandoffOptInMutation($Fixture, [ValidateSet('initial','handoff-before','handoff-after','live-owner')][string]$Site) {
   $file = 'landed-integration-dispatch.ps1'
   # Disable product scope at exactly the chosen call in the copied subject.
@@ -197,6 +222,15 @@ function Set-CensusHandoffOptInMutation($Fixture, [ValidateSet('initial','handof
 }
 
 function Test-PlatformSeatRetainedIntegration([switch]$OtherBranch, [string]$Mutant='') {
+  $authSites = @{
+    'auth-branch-only' = @('if ($proof.proven) { continue }','if ($false) { continue }')
+    'auth-child' = @("`$(if(`$Prelaunch){'Prelaunch'}else{'Child'}) -ProductCensus", "`$(if(`$Prelaunch){'Prelaunch'}else{'Child'}) -ProductCensus:`$Prelaunch")
+    'auth-complete' = @('$owner = Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher -ProductCensus', '$owner = Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher')
+    'auth-complete-recheck' = @('[void](Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher -ProductCensus)', '[void](Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher)')
+  }
+  $handoffSite = Get-CensusHandoffMutantSite $Mutant
+  $authSite = $authSites.ContainsKey($Mutant)
+  Assert-CensusFixture (-not $Mutant -or $authSite -or $handoffSite) 'known retained census mutant'
   $parent = Join-Path ([IO.Path]::GetTempPath()) ('synthetic-census-' + [guid]::NewGuid().ToString('N'))
   try {
     $f = New-CensusIntegrationFixture $parent
@@ -222,14 +256,7 @@ function Test-PlatformSeatRetainedIntegration([switch]$OtherBranch, [string]$Mut
     [IO.File]::WriteAllText($owed,($obligation | ConvertTo-Json -Compress))
     $projection = Get-CensusFixtureProjection $f
     Assert-CensusFixture ($projection.health.status -ceq 'ok' -and $projection.activeLanes.Count -eq 0) 'retained native census is healthy'
-    $authSites = @{
-      'auth-branch-only' = @('if ($proof.proven) { continue }','if ($false) { continue }')
-      'auth-child' = @("`$(if(`$Prelaunch){'Prelaunch'}else{'Child'}) -ProductCensus", "`$(if(`$Prelaunch){'Prelaunch'}else{'Child'}) -ProductCensus:`$Prelaunch")
-      'auth-complete' = @('$owner = Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher -ProductCensus', '$owner = Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher')
-      'auth-complete-recheck' = @('[void](Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher -ProductCensus)', '[void](Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher)')
-    }
-    $handoffSite = if ($Mutant -in @('handoff-before','handoff-after')) { $Mutant.ToLowerInvariant() }
-    if ($authSites.ContainsKey($Mutant)) {
+    if ($authSite) {
       Set-CensusSourceMutation $f 'landed-integration-evidence.psm1' $authSites[$Mutant][0] $authSites[$Mutant][1]
     } elseif ($handoffSite) {
       Set-CensusHandoffOptInMutation $f $handoffSite
@@ -239,7 +266,7 @@ function Test-PlatformSeatRetainedIntegration([switch]$OtherBranch, [string]$Mut
       $refusal = $null
       try { $null = Invoke-CensusIntegration $f } catch { $refusal = $_.Exception.Message }
       $expectedRefusal = if ($handoffSite) {
-        $refusal -ceq "SYNTHETIC_CENSUS_SITE=$handoffSite CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:platform-seat"
+        Test-CensusHandoffMutantRefusal $refusal $handoffSite
       } else { [bool]$refusal }
       Assert-CensusFixture ($expectedRefusal -and (Test-Path $owed) -and
         [IO.File]::ReadAllText($f.history) -ceq $historyBefore -and
