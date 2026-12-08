@@ -166,7 +166,7 @@ function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $B
     # A producer can exit while an inherited pipe writer is still open.
     Wait-ProductCensusGitCaptures $captureReads $Budget
     $errCount = $errRead.GetAwaiter().GetResult()
-    if ($errCount -eq $stderr.Length) { throw 'git-output-bound' }
+    if ($null -eq $rosterRefusal -and $errCount -eq $stderr.Length) { throw 'git-output-bound' }
     if (-not $RosterSeat) {
       $outCount = $outRead.GetAwaiter().GetResult()
       if ($outCount -eq $stdout.Length) { throw 'git-output-bound' }

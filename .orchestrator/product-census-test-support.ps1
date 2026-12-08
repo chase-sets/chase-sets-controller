@@ -590,22 +590,32 @@ function Test-CensusGitStreamSettlement {
   Assert-CensusFixture ([regex]::Matches($source,[regex]::Escape($start)).Count -eq 1) 'one inert Git process substitution'
   . ([scriptblock]::Create($source.Replace($start,'$fixtureProcess')))
   $nul = [string][char]0
-  $fixtureProcess = [pscustomobject]@{
-    StandardOutput=[IO.StringReader]::new('junk' + $nul + $nul + ('x' * 9000))
-    StandardError=[IO.StringReader]::new(''); HasExited=$false; ExitCode=0; waits=0; disposed=$false
+  $malformed = 'junk' + $nul + $nul + ('x' * 9000)
+  $valid = "worktree $PSScriptRoot" + $nul + 'HEAD ' + ('a' * 40) + $nul + 'detached' + $nul + $nul
+  $fullError = 'x' * 65537
+  foreach ($case in @(
+    @{stdout=$malformed;stderr='';reason='git-roster'},
+    @{stdout=$malformed;stderr=$fullError;reason='git-roster'},
+    @{stdout=$valid;stderr=$fullError;reason='git-output-bound'}
+  )) {
+    $fixtureProcess = [pscustomobject]@{
+      StandardOutput=[IO.StringReader]::new($case.stdout); StandardError=[IO.StringReader]::new($case.stderr)
+      HasExited=$false; ExitCode=0; waits=0; disposed=$false
+    }
+    $fixtureProcess | Add-Member ScriptMethod WaitForExit {
+      param($remaining)
+      $this.waits++
+      $this.HasExited = $remaining -gt 0 -and $this.StandardOutput.Peek() -eq -1
+      return $this.HasExited
+    }
+    $fixtureProcess | Add-Member ScriptMethod Kill { throw 'fixture observed an abort before ordinary exit' }
+    $fixtureProcess | Add-Member ScriptMethod Dispose { $this.disposed=$true }
+    $refused = $null
+    try { [void](Invoke-ProductCensusGitCore $PSScriptRoot @('worktree','list','--porcelain','-z') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000} $PSScriptRoot) }
+    catch { $refused=$_.Exception.Message }
+    Assert-CensusFixture ($refused -ceq $case.reason -and $fixtureProcess.HasExited -and $fixtureProcess.waits -eq 1 -and $fixtureProcess.disposed) `
+      "settled roster refusal expected=$($case.reason) actual=$refused stderr=$($case.stderr.Length)"
   }
-  $fixtureProcess | Add-Member ScriptMethod WaitForExit {
-    param($remaining)
-    $this.waits++
-    $this.HasExited = $remaining -gt 0 -and $this.StandardOutput.Peek() -eq -1
-    return $this.HasExited
-  }
-  $fixtureProcess | Add-Member ScriptMethod Kill { throw 'fixture observed an abort before ordinary exit' }
-  $fixtureProcess | Add-Member ScriptMethod Dispose { $this.disposed=$true }
-  $refused = $null
-  try { [void](Invoke-ProductCensusGitCore $PSScriptRoot @('worktree','list','--porcelain','-z') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000} $PSScriptRoot) }
-  catch { $refused=$_.Exception.Message }
-  Assert-CensusFixture ($refused -ceq 'git-roster' -and $fixtureProcess.HasExited -and $fixtureProcess.waits -eq 1 -and $fixtureProcess.disposed) 'malformed roster drains and exits before refusal'
 
   $pending = [Threading.Tasks.TaskCompletionSource[bool]]::new()
   $refused = $null
