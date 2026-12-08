@@ -69,8 +69,30 @@ function Get-CheckpointInteger {
   return $number
 }
 
+function Copy-CheckpointFields {
+  param([System.Text.Json.JsonElement]$Element,[hashtable]$Materialized)
+  # The envelope validator owns shape and scalar checks. Preserve the stored
+  # field order and use already-normalized children instead of decoding them again.
+  $fields = [System.Management.Automation.OrderedHashtable]::new()
+  foreach ($property in $Element.EnumerateObject()) {
+    if ($Materialized.ContainsKey($property.Name)) {
+      $fields.Add($property.Name,$Materialized[$property.Name])
+      continue
+    }
+    $scalar = switch ($property.Value.ValueKind) {
+      String { $property.Value.GetString() }
+      Number { $property.Value.GetInt64() }
+      True { $true }
+      False { $false }
+      default { throw 'CHECKPOINT_HYDRATION_FIELD_INVALID' }
+    }
+    $fields.Add($property.Name,$scalar)
+  }
+  return $fields
+}
+
 function Assert-CheckpointEnvelope {
-  param([System.Text.Json.JsonElement]$Root,$Identity,[Collections.Generic.List[object]]$ValidatedValues,
+  param([System.Text.Json.JsonElement]$Root,$Identity,[Collections.Generic.List[object]]$ValidatedRows,
     [Collections.Generic.List[string]]$ValidatedRowTokens,[Collections.Generic.List[string]]$PriorRowTokens)
   Assert-CheckpointJsonNames $Root
   Assert-CheckpointKeys $Root @('schemaVersion','sourcePath','sourceKey','reducerVersion','contractVersion',
@@ -135,7 +157,7 @@ function Assert-CheckpointEnvelope {
     }
     # Only the same encoded row at the same ordinal can reuse this observation's
     # value check. Envelope, line, byte bounds and canonical prefix still apply.
-    if ($null -eq $ValidatedValues -and $null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count -and
+    if ($null -eq $ValidatedRows -and $null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count -and
         [string]::Equals($PriorRowTokens[$ordinal],$rowToken,[StringComparison]::Ordinal)) { continue }
     # Generic JSON equivalence checks the untrusted stored value against raw;
     # this is not a ledger read, line splitter, or dispatch reducer.
@@ -148,7 +170,9 @@ function Assert-CheckpointEnvelope {
       $rawNode = [System.Text.Json.Nodes.JsonNode]::Parse((ConvertTo-CheckpointJson $normalized),$null,$nodeOptions)
       $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($row.GetProperty('value').GetRawText(),$null,$nodeOptions)
       if (-not [System.Text.Json.Nodes.JsonNode]::DeepEquals($rawNode,$valueNode)) { throw 'CHECKPOINT_VALUE_MISMATCH' }
-      if ($null -ne $ValidatedValues) { $ValidatedValues.Add($normalized) }
+      if ($null -ne $ValidatedRows) {
+        $ValidatedRows.Add((Copy-CheckpointFields $row @{raw=$raw;rawSha256=$rawHash;line=$line;byteLength=$byteLength;value=$normalized}))
+      }
       if ($null -ne $ValidatedRowTokens) { $ValidatedRowTokens.Add($rowToken) }
     } finally { $rawDocument.Dispose() }
   }
@@ -192,15 +216,12 @@ function Read-CheckpointFile {
     if ($json.StartsWith([string][char]0xfeff,[StringComparison]::Ordinal)) { $json=$json.Substring(1) }
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($json,$options)
-    $validatedValues = [Collections.Generic.List[object]]::new()
-    $result.state = Assert-CheckpointEnvelope $document.RootElement $Identity $validatedValues $ValidatedRowTokens
+    $validatedRows = [Collections.Generic.List[object]]::new()
+    $root = $document.RootElement
+    $result.state = Assert-CheckpointEnvelope $root $Identity $validatedRows $ValidatedRowTokens
     if ($result.state -eq 'valid') {
-      $checkpoint = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth $script:CheckpointMaxDepth -ErrorAction Stop
-      if ($validatedValues.Count -ne $checkpoint.rows.Count) { throw 'CHECKPOINT_ROWS_INVALID' }
-      for ($i=0; $i -lt $validatedValues.Count; $i++) {
-        $checkpoint.rows[$i].value = $validatedValues[$i]
-      }
-      $result.checkpoint = $checkpoint
+      $audit = Copy-CheckpointFields ($root.GetProperty('audit')) @{malformedLineNumbers=[object[]]@()}
+      $result.checkpoint = Copy-CheckpointFields $root @{rows=$validatedRows.ToArray();audit=$audit}
       $result.reason = 'CHECKPOINT_STRUCTURALLY_VALID'
     } else { $result.reason = 'CHECKPOINT_SCHEMA_VERSION' }
   } catch [IO.FileNotFoundException] { $result.state='missing'; $result.reason='CHECKPOINT_MISSING'

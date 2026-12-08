@@ -277,6 +277,37 @@ Test-Case 'checkpoint-store-monotonic-and-equal-conflicts' {
   $versioned=New-Path;Assert ((Publish-DispatchHistoryCheckpoint $versioned (New-History (New-Path) 3) -ReducerVersion 'old/v1').published) 'version seed failed'
   Assert ((Publish-DispatchHistoryCheckpoint $versioned $low).reason -ceq 'CHECKPOINT_CURSOR_REGRESSION') 'version transition lowered cursor'
 }
+Test-Case 'checkpoint-store-hydration-does-not-redecode-envelope' {
+  $path=New-Path
+  $raw='{"kind":"dispatch","stamp":"2026-12-08T13:46:00Z","meta":{"one":[null],"empty":[],"flag":false}}'
+  [IO.File]::WriteAllText($path,$raw+"`n",[Text.UTF8Encoding]::new($false))
+  $history=Read-DispatchCountHistory -Path $path -RequireTerminated
+  Assert ((Publish-DispatchHistoryCheckpoint $path $history).published) 'hydration seed failed'
+  $envelope=Load-Envelope $path
+  $row=$envelope.rows[0]
+  $envelope.rows[0]=[ordered]@{value=$row.value;byteLength=$row.byteLength;rawSha256=$row.rawSha256;raw=$row.raw;line=$row.line}
+  Save-Envelope $path $envelope
+  $expected=Load-Envelope $path
+  $expected.rows[0].value=$history.rows[0].value
+  $global:CheckpointHydrationEnvelopeDecodes=0
+  $probe=Set-PSBreakpoint -Command ConvertFrom-Json -Action {
+    $nearest=Get-PSCallStack | Where-Object FunctionName -in @('Read-CheckpointFile','ConvertFrom-CheckpointProjectionJson') | Select-Object -First 1
+    if($nearest.FunctionName -ceq 'Read-CheckpointFile'){ $global:CheckpointHydrationEnvelopeDecodes++ }
+  }
+  try {
+    $read=Read-DispatchHistoryCheckpoint $path
+    $decodes=$global:CheckpointHydrationEnvelopeDecodes
+  } finally {
+    Remove-PSBreakpoint -Breakpoint $probe
+    Remove-Variable -Name CheckpointHydrationEnvelopeDecodes -Scope Global
+  }
+  Assert ($read.state -ceq 'valid' -and
+    (ConvertTo-Json -InputObject $read.checkpoint -Depth 20 -Compress) -ceq
+    (ConvertTo-Json -InputObject $expected -Depth 20 -Compress)) 'hydration changed checkpoint shape, order or normalized values'
+  Assert ($read.checkpoint.rows.GetType() -eq [object[]] -and $read.checkpoint.audit.malformedLineNumbers.GetType() -eq [object[]] -and
+    $read.checkpoint.rows[0].line -is [long] -and $read.checkpoint.rows[0].value.stamp -is [string]) 'hydration changed public value types'
+  Assert ($decodes -eq 0) "validated checkpoint was deserialized again: $decodes"
+}
 Test-Case 'checkpoint-store-publication-reuses-only-identical-observation' {
   $path=New-Path
   $prefix=New-History $path 2
