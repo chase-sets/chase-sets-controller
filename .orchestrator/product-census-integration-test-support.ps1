@@ -232,7 +232,10 @@ function Test-PlatformSeatRetainedIntegration([switch]$OtherBranch, [string]$Mut
       $historyBefore = [IO.File]::ReadAllText($f.history)
       $refusal = $null
       try { $null = Invoke-CensusIntegration $f } catch { $refusal = $_.Exception.Message }
-      Assert-CensusFixture ($refusal -and (Test-Path $owed) -and
+      $expectedRefusal = if ($Mutant -cin @('handoff-before','handoff-after')) {
+        $refusal -ceq 'CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:platform-seat'
+      } else { [bool]$refusal }
+      Assert-CensusFixture ($expectedRefusal -and (Test-Path $owed) -and
         [IO.File]::ReadAllText($f.history) -ceq $historyBefore -and
         @(Get-ChildItem $f.runtime -Filter 'integration-rebase-complete-*.json').Count -eq 0 -and
         @(Get-ChildItem $f.runtime -Filter 'dispatch-launch-*.json').Count -eq 1) "retained per-site mutant $Mutant preserves pending/history/platform-owner"
