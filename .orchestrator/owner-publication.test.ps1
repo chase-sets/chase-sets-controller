@@ -444,7 +444,7 @@ function Invoke-ReaderInventory {
     # install-controller-skills.ps1 reads the installed release record, not heavy
     # owner state; the test-file sites compare fixture-retained owner bytes.
     'install-controller-skills.ps1'=@(146)
-    'install-controller-skills.test.ps1'=@(234,251,256,287,393,414,428,854,855,860)
+    'install-controller-skills.test.ps1'=@(234,251,256,287,415,436,450,876,877,882)
     # Complete current-site table for the combined head.  These are fixture
     # observations of retained owner bytes, not production publication.
     'invoke-heavy-verifier.test.ps1'=@(426,746,1311,1358,1370,1419,1423,1434,1459,1541,1555,1766,2162,2242,2252,2266,2561,2566,2585,2591,2818,2825,2837,2840,2850,2861,2883,2888,2900,2905,2922,2936)
@@ -454,7 +454,7 @@ function Invoke-ReaderInventory {
     'lane-priority.test.ps1'=@(41)
     'invoke-fleet-exclusive-gate.test.ps1'=@(313,314)
     'landed-integration-dispatch.test.ps1'=@(572)
-    'interrupted-integration-test-support.ps1'=@(1006)
+    'interrupted-integration-test-support.ps1'=@(1014)
     'landed-integration-evidence-test-support.ps1'=@(245)
     'landed-integration-r3.test.ps1'=@(52)
     'lane-stall-watchdog.test.ps1'=@(566,612,615)
@@ -462,12 +462,14 @@ function Invoke-ReaderInventory {
     'product-census-budget.test.ps1'=@(397,456,510,549)
     # Source-conservation checker reads a synthetic ownership path for its
     # static contract; it is not a production owner publication reader.
-    'controller-ci-coverage.check.ps1'=@(156)
+    'controller-ci-coverage.check.ps1'=@(171)
     # Exact native-expression baselines in the battery boundary fixture, not
     # executed reads of a production owner record.
     'ledger-reader-battery-paths.test.ps1'=@(27,28)
-    # Disposable owner file stays untouched by the memory decoder control.
-    'ledger-reader-memory-value.test.ps1'=@(222)
+    # Synthetic claim/rollback and alias controls read only their fixture bytes.
+    'ledger-reader-install-paths.test.ps1'=@(143,145,149,152,159,160)
+    # The copied module source and disposable ordinary owner are fixture inputs.
+    'ledger-reader-memory-value.test.ps1'=@(111,275)
   }
   foreach($name in $fixtures.Keys) {
     $lines=(Read-Source $name)-split "`n"

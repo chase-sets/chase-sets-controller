@@ -116,6 +116,20 @@ function Merge-CiResults($Plan, [object[]]$Shards) {
   return ,(ConvertTo-CiRequiredResults $Plan @($results | Sort-Object identity))
 }
 
+function Get-CiShardTiming([object[]]$Shards) {
+  $boundMs = 300000
+  $violations = @(foreach ($part in $Shards) {
+    $elapsed = $part.elapsedMs
+    if (($elapsed -isnot [int] -and $elapsed -isnot [long] -and $elapsed -isnot [double] -and $elapsed -isnot [decimal]) -or
+      -not [double]::IsFinite([double]$elapsed) -or $elapsed -lt 0) {
+      @{shard=$part.shard;reason='missing-or-invalid'}
+    } elseif ($elapsed -gt $boundMs) {
+      @{shard=$part.shard;reason='over-budget'}
+    }
+  })
+  return @{measurement='actual-shard-wall/v1';boundMs=$boundMs;status=$(if ($violations.Count) { 'FAIL' } else { 'PASS' });violations=$violations}
+}
+
 if ($Mode -ceq 'Library') { return }
 if ($Mode -cin @('Plan','Shard')) {
   Assert-Ci ($env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $IsWindows) 'execution is restricted to fresh GitHub-hosted Windows runners'
@@ -167,9 +181,8 @@ if ($Mode -ceq 'Plan') {
   $executionItems = New-CiAssignments $inventory $Items $manifest $profile $ControllerRoot -ShardCount $shardCount
   $planShards = @(0..($shardCount-1) | ForEach-Object { $n=$_; @{shard=$n;estimatedMs=[long](($executionItems | Where-Object shard -EQ $n | Measure-Object estimatedMs -Sum).Sum)} })
   $sourceHead = Get-CiSourceHead $ControllerRoot $checkoutHead
-  # The workflow's explicit role input decides the bound: a candidate plan is
-  # bounded on any checkout and runner; only role=baseline (a comparison run)
-  # records the bound without enforcing it.
+  # Plan records the workflow role and scheduling estimates. Merge enforces
+  # the actual shard wall-time bound for both roles.
   $bound = Get-CiPlanBound $Role $planShards $executionItems $checkoutHead ([string]$env:GITHUB_SHA) 300000
   $plan = [ordered]@{ schemaVersion='controller-ci-plan/v1'; controllerHead=$sourceHead
     checkoutHead=$checkoutHead; productSha=$ProductSha; runnerHead=$env:GITHUB_SHA; inventory=$inventory; selected=$selected
@@ -192,6 +205,7 @@ if ($Mode -ceq 'Shard') {
   Assert-Ci ($checkoutHead -ceq $plan.checkoutHead -and $ProductSha -ceq $plan.productSha) 'plan checkout mismatch'
   $rows = [Collections.Generic.List[object]]::new()
   $start = [DateTime]::UtcNow
+  $shardClock = [Diagnostics.Stopwatch]::StartNew()
   $executionItems = if ($null -ne $plan.executionItems) { $plan.executionItems } else { $plan.selected }
   foreach ($item in @($executionItems | Where-Object shard -EQ $Shard)) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -220,12 +234,12 @@ if ($Mode -ceq 'Shard') {
     Write-Output "RESULT identity=$($row.identity) exitCode=$exitCode result=$result fleetLoad=none startedUtc=$started finishedUtc=$($row.finishedUtc) elapsedMs=$($row.elapsedMs)"
     Write-CiJson @{schemaVersion='controller-ci-shard/v1';controllerHead=$plan.controllerHead;checkoutHead=$checkoutHead
       productSha=$ProductSha;planSha256=$plan.planSha256;shard=$Shard;startedUtc=$start.ToString('o')
-      finishedUtc=[DateTime]::UtcNow.ToString('o');elapsedMs=([DateTime]::UtcNow-$start).TotalMilliseconds;results=@($rows)} (Join-Path $OutputDirectory 'shard.json')
+      finishedUtc=[DateTime]::UtcNow.ToString('o');elapsedMs=$shardClock.Elapsed.TotalMilliseconds;results=@($rows)} (Join-Path $OutputDirectory 'shard.json')
   }
   if ($rows.Count -eq 0) {
     Write-CiJson @{schemaVersion='controller-ci-shard/v1';controllerHead=$plan.controllerHead;checkoutHead=$checkoutHead
       productSha=$ProductSha;planSha256=$plan.planSha256;shard=$Shard;startedUtc=$start.ToString('o')
-      finishedUtc=[DateTime]::UtcNow.ToString('o');elapsedMs=0;results=@()} (Join-Path $OutputDirectory 'shard.json')
+      finishedUtc=[DateTime]::UtcNow.ToString('o');elapsedMs=$shardClock.Elapsed.TotalMilliseconds;results=@()} (Join-Path $OutputDirectory 'shard.json')
   }
   return
 }
@@ -234,12 +248,14 @@ $parts = @(Get-ChildItem -LiteralPath $OutputDirectory -Filter shard.json -Recur
   Get-Content -LiteralPath (dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $_.FullName) -Raw | ConvertFrom-Json -Depth 40 -DateKind String
 })
 $results = Merge-CiResults $plan $parts
+$timing = Get-CiShardTiming $parts
 $executionItems = if ($null -ne $plan.executionItems) { @($plan.executionItems) } else { @($plan.selected) }
 $localOnly = @($executionItems | Where-Object restriction | ForEach-Object { @{identity=$_.identity;reason=$_.restriction.reason} })
 $notHermetic = @($executionItems | Where-Object { $_.restriction.notHermetic } | ForEach-Object identity)
 $notRun = @($plan.inventory | Where-Object { $_.identity -cnotin @($plan.selected.identity) } | ForEach-Object identity)
 $outcome = if (@($results | Where-Object result -CEQ 'FAIL').Count) { 'FAIL' }
-  elseif ($localOnly.Count -or $notRun.Count -or @($results | Where-Object result -CEQ 'LOCAL_ONLY').Count) { 'INCOMPLETE_CI' } else { 'PASS' }
+  elseif ($localOnly.Count -or $notRun.Count -or @($results | Where-Object result -CEQ 'LOCAL_ONLY').Count) { 'INCOMPLETE_CI' }
+  elseif ($timing.status -ceq 'FAIL') { 'FAIL' } else { 'PASS' }
 $raw = @($results | ForEach-Object { "RESULT identity=$($_.identity) exitCode=$($_.exitCode) result=$($_.result) fleetLoad=none startedUtc=$($_.startedUtc) finishedUtc=$($_.finishedUtc) elapsedMs=$($_.elapsedMs)" }) -join "`n"
 $rawPath = Join-Path $OutputDirectory 'controller-ci.log'
 [IO.File]::WriteAllText($rawPath,$raw + "`n",[Text.UTF8Encoding]::new($false))
@@ -253,8 +269,11 @@ $record = [ordered]@{schemaVersion='controller-battery-result/v1';controllerHead
     byteLength=(Get-Item $rawPath).Length;sha256=(Get-FileHash $rawPath -Algorithm SHA256).Hash.ToLowerInvariant()}
   ci=@{checkoutHead=$plan.checkoutHead;productSha=$plan.productSha;runnerHead=$plan.runnerHead;runId=$env:GITHUB_RUN_ID;planSha256=$plan.planSha256
     localOnly=$localOnly;notHermetic=$notHermetic;shards=@($parts | Select-Object shard,startedUtc,finishedUtc,elapsedMs)
-    planning=$plan.planning;executionResults=@($parts | ForEach-Object { $_.results })} }
+    planning=$plan.planning;timing=$timing;executionResults=@($parts | ForEach-Object { $_.results })} }
 if ($outcome -cne 'PASS') { $record.failureCode="CI_$outcome" }
 Write-CiJson $record (Join-Path $OutputDirectory 'final.json')
+foreach ($violation in $timing.violations) {
+  Write-Output "CI_SHARD_TIMING shard=$($violation.shard) reason=$($violation.reason) boundMs=$($timing.boundMs)"
+}
 Write-Output "BATTERY_RESULT outcome=$outcome required=$($plan.inventory.Count) results=$($results.Count) localOnly=$($localOnly.Count)"
 if ($outcome -cne 'PASS') { exit 1 }

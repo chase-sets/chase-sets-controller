@@ -123,6 +123,30 @@ function Set-ArchivedOrchestrationLogMutexName([string]$Runtime) {
   return $name
 }
 
+function Get-7962ReplayDiagnostic([int]$ExitCode,[string]$Output,[Nullable[bool]]$HashEqual) {
+  $status='unavailable';$reason='unavailable'
+  if($Output.Length-le16384){
+    try{
+      $result=ConvertFrom-Json -InputObject $Output -AsHashtable -Depth 12 -ErrorAction Stop
+      if($result.schemaVersion-ceq'landed-integration-dispatch-result/v1'-and
+          $result.targets-is[array]-and$result.targets.Count-eq1-and$result.targetCount-eq1-and
+          $result.targets[0]-is[System.Collections.IDictionary]){
+        $target=$result.targets[0]
+        $status=if($target.action-is[string]-and$target.action-cin@('EXITED_START_MISMATCH','RETAINED_START_PENDING','RETAINED_STARTED')){$target.action}else{'other'}
+        $reason=switch -CaseSensitive ($(if($target.reason-is[string]){$target.reason}else{''})){
+          {$_-cin@('exited','reused','live','unknown','possible-descendant')}{$_;break}
+          'retained observation time'{'observation-time';break}
+          'retained observation mismatch'{'observation-mismatch';break}
+          'author reconciliation and fresh admission required; no integration result'{'reconciliation-required';break}
+          default{'other'}
+        }
+      }
+    }catch{}
+  }
+  $equality=if($null-eq$HashEqual){'unreadable'}else{$HashEqual.ToString().ToLowerInvariant()}
+  return "exit=$ExitCode status=$status reason=$reason hashEqual=$equality"
+}
+
 # Executed by the existing R3 carrier, focused or inside the canonical battery.
 function Test-7962NativeControls([string]$RepositoryRoot=(Split-Path -Parent $PSScriptRoot),[ValidateSet('','three-native-source','three-native-boundaries','three-native-retained','three-native-watchdog')][string]$Part='') {
   $caseRoot=Join-Path $fixtureRoot 'synthetic-7962';New-Item -ItemType Directory $caseRoot|Out-Null
@@ -136,7 +160,17 @@ function Test-7962NativeControls([string]$RepositoryRoot=(Split-Path -Parent $PS
   function N([string]$Repo,[string[]]$A){$v=@(& git -C $Repo @A 2>&1);if($LASTEXITCODE-ne0){throw "Git $LASTEXITCODE $A $v"};return ($v-join"`n").Trim()}
   function J([string]$Path,$Value){[IO.File]::WriteAllText($Path,(ConvertTo-Json -InputObject $Value -Depth 30 -Compress),[Text.UTF8Encoding]::new($false))}
   function Get-SyntheticIdentity([string]$Text){return ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text)))).ToLowerInvariant()}
-  function Check($Condition,[string]$Name){if(-not$Condition){throw "7962 $Name"}}
+  function Check($Condition,[string]$Name){
+    if(-not$Condition){
+      if($Name-ceq'double replay changed terminal'){
+        # Read the same text representation the unchanged replay assertion compares.
+        $hashEqual=$null
+        try{$hashEqual=(Get-SyntheticIdentity ([IO.File]::ReadAllText($observationPath)))-ceq(Get-SyntheticIdentity $first)}catch{}
+        $Name+=": $(Get-7962ReplayDiagnostic $r.exit $r.stdout $hashEqual)"
+      }
+      throw "7962 $Name"
+    }
+  }
   $nativeHandles=[Collections.Generic.List[object]]::new()
   function Control([string]$Name,[scriptblock]$Body){
     try{& $Body;Write-Output "CONTROL 7962/$Name native assertions satisfied"}

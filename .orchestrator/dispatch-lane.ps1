@@ -1468,7 +1468,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'AgentPools work project could not be identified' }
         $controllerLane = $controllerMarker.Count -gt 0
       }
-      $agentPoolsWork = Start-AgentPoolsLaneWork $launchId $controllerLane $Harness $Model $Effort $stdoutPath $runtimeRoot $ownershipRecord
+      $agentPoolsWork = Start-AgentPoolsLaneWork $launchId $controllerLane $Harness $Model $Effort $stdoutPath $runtimeRoot $ownershipRecord -Row $Row -Label $Label
       Wait-AgentPoolsLaneRoot $agentPoolsWork $process
     } catch {
       Write-Warning "AgentPools declaration observation failed (launch $launchId); continuing the lane." -WarningAction Continue

@@ -2,7 +2,7 @@
 param(
   [ValidateSet('', 'bypass-fifo', 'skip-absent-head', 'renumber-on-retry', 'prune-live', 'never-expire', 'reset-without-authority', 'quarantine-early', 'ignore-marker', 'rename-completes', 'controller-bypass-fifo', 'controller-command-link')][string]$Mutant = '',
   [string]$GuardRevision = '',
-  [ValidateSet('all','order','lifecycle','authority','recovery','isolation','controller','hosted-controller','hosted-main')][string]$Part = 'all',
+  [ValidateSet('all','order','lifecycle','authority','recovery','isolation','controller','hosted-controller','hosted-product','hosted-recovery')][string]$Part = 'all',
   # Bound for each fixture step (driver start, one guarded attempt). A loaded
   # host can spend most of a minute inside one cold guard process.
   [ValidateRange(10,1800)][int]$FixtureTimeoutSeconds = 300,
@@ -15,10 +15,16 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'suite-parts.ps1')
 $skipControllerOrder = $false
+$hostedPart = $null
 if ($Part -like 'hosted-*') {
-  Assert-SuiteSelection $Part @('hosted-controller','hosted-main') $PSBoundParameters @('Mutant','GuardRevision','MutantMatrix','MatrixMutants','MatrixThrottle')
-  $skipControllerOrder = $Part -ceq 'hosted-main'
-  $Part = if ($skipControllerOrder) { 'all' } else { 'controller' }
+  Assert-SuiteSelection $Part @('hosted-controller','hosted-product','hosted-recovery') $PSBoundParameters @('Mutant','GuardRevision','MutantMatrix','MatrixMutants','MatrixThrottle')
+  $hostedPart = $Part
+  $skipControllerOrder = $hostedPart -ceq 'hosted-product'
+  $Part = switch -CaseSensitive ($hostedPart) {
+    'hosted-controller' { 'controller' }
+    'hosted-recovery' { 'recovery' }
+    default { 'all' }
+  }
 }
 $suiteClock = [Diagnostics.Stopwatch]::StartNew()
 $repo = Split-Path -Parent $PSScriptRoot
@@ -497,9 +503,35 @@ fs.appendFileSync(process.env.FIFO_BODY,'body\n');
   Write-Output 'PASS AC4 controller battery/precursor ignore invalid product queue'
   }
   if($Part-eq'isolation'){Write-Output 'PASS FIFO isolation behavioral cases';return}
+  if ($hostedPart -ceq 'hosted-product') {
+    Write-Output "PASS FIFO hosted product and isolation cases wall=$([int]$suiteClock.Elapsed.TotalSeconds)s"
+    return
+  }
+  if ($hostedPart -ceq 'hosted-recovery') { $now = [DateTimeOffset]::UtcNow }
   # Recovery calls resolve the production Gate, with no arbitrary command.
-  Clear-Queue;$recoveryBarrier=Start-Attempt $o Gate -Hold;Wait-For {Test-Path $recoveryBarrier.Marker} 'recovery owner barrier'
-  $script:recoveryOwnerHash=Hash-File $owner
+  Clear-Queue
+  # Exercise the marker-before-publication window in the hosted recovery part.
+  $publicationDelay=if($hostedPart -ceq 'hosted-recovery'){@{TestDelayChildPublicationMilliseconds=4000}}else{@{}}
+  $recoveryBarrier=Start-Attempt $o Gate $publicationDelay -Hold
+  Wait-For {Test-Path -LiteralPath $recoveryBarrier.Marker} 'recovery owner barrier'
+  $wrapperId=[int]::Parse([IO.File]::ReadAllText($recoveryBarrier.Output+'.started'))
+  $wrapperStart=(Get-Process -Id $wrapperId).StartTime.ToUniversalTime().ToString('o')
+  $startedOwner=@{hash=$null}
+  Wait-For {
+    try {$bytes=[IO.File]::ReadAllBytes($owner)} catch [IO.IOException] {return $false}
+    $record=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String
+    if($record -isnot [System.Collections.IDictionary] -or
+      $record.pid -isnot [long] -or $record.pid -ne $wrapperId -or
+      $record.processStartUtc -isnot [string] -or $record.processStartUtc -cne $wrapperStart -or
+      $record.state -isnot [string] -or $record.state -cne 'started' -or
+      $record.childPid -isnot [long] -or $record.childPid -le 0 -or
+      $record.childProcessStartUtc -isnot [string] -or !$record.childProcessStartUtc){
+      return $false
+    }
+    $startedOwner.hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    return $true
+  } 'exact started recovery owner'
+  $script:recoveryOwnerHash=$startedOwner.hash
   $script:controllerOwner=Join-Path $runtime 'controller-verify-lock.d/owner.json'
   [void][IO.Directory]::CreateDirectory((Split-Path -Parent $script:controllerOwner));[IO.File]::WriteAllText($script:controllerOwner,'controller owner sentinel')
   $script:controllerOwnerHash=Hash-File $script:controllerOwner

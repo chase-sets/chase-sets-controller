@@ -16,9 +16,45 @@ function New-WorkAdvice {
     inputs=@{forecastStaleAfter='2026-12-04T20:41:00Z'}
     providers=@{
       codex=@{advice=@{mode='burn';source='guidance';from='2026-12-04T19:00:00Z';until='2026-12-04T21:00:00Z';ceilingUnitsPerHour=47.6};costs=@()}
-      claude=@{advice=@{mode='pace';source='natural';pendingUnknown=0;spareUnitsPerHour=1}
-        costs=@(@{project='chase-sets';kind='product-lane';model='claude-opus';effort='high';unitsPerHour=1;samples=2;fitsInSpare=1})}
+      claude=@{advice=@{mode='pace';source='natural';pendingUnknown=1;pendingUnestimated=0;spareUnitsPerHour=2;conservativeSpareUnitsPerHour=1}
+        costs=@(@{project='chase-sets';kind='product-lane';model='claude-opus';effort='high';unitsPerHour=1;samples=2;fitsInSpare=2;fitsInConservativeSpare=1})}
     }
+  }
+}
+
+function Test-LiveAdviceOrigin {
+  . $reducer -Library
+  $saved = $env:AGENT_POOLS_URL
+  $script:getRequests = [Collections.Generic.List[object]]::new()
+  function Invoke-WebRequest {
+    [CmdletBinding()]
+    param($Uri,$TimeoutSec,[switch]$NoProxy,$MaximumRedirection)
+    $script:getRequests.Add(@{uri=$Uri;timeout=$TimeoutSec;noProxy=[bool]$NoProxy;redirects=$MaximumRedirection})
+    [pscustomobject]@{Content=('{"format":"work-advice/v1"}')}
+  }
+  try {
+    foreach ($case in @(
+      @{setting=$null; origin='https://ms-a2-1.tail1b83c7.ts.net:8443'},
+      @{setting='https://pool.example.invalid:9443/'; origin='https://pool.example.invalid:9443'},
+      @{setting='http://pool.example.invalid:9443'},
+      @{setting='https://user@pool.example.invalid:9443'},
+      @{setting='https://pool.example.invalid:9443/elsewhere'},
+      @{setting='https://pool.example.invalid:9443/?query'}
+    )) {
+      $env:AGENT_POOLS_URL = $case.setting
+      $script:getRequests.Clear()
+      $result = Read-PacingAdvice ''
+      if ($case.origin) {
+        if ($result.reason -or $result.snapshot.format -cne 'work-advice/v1' -or
+            $script:getRequests.Count -ne 1 -or $script:getRequests[0].uri -cne "$($case.origin)/api/work" -or
+            $script:getRequests[0].timeout -ne 3 -or -not $script:getRequests[0].noProxy -or
+            $script:getRequests[0].redirects -ne 0) { throw 'GET must use the resolved, bounded HTTPS work endpoint' }
+      } elseif ($result.reason -cne 'WORK_ADVICE_UNREACHABLE' -or $script:getRequests.Count) {
+        throw 'invalid Agent Pools origin must fail pacing closed before transport'
+      }
+    }
+  } finally {
+    $env:AGENT_POOLS_URL = $saved
   }
 }
 
@@ -56,7 +92,7 @@ function Assert-Decision {
 function Test-LiveCensusBounds {
   param([string]$Name, [bool]$RemoveDeadline)
   $dir = [IO.Directory]::CreateDirectory((Join-Path $root $Name)).FullName
-  foreach ($name in 'routing-data.ps1','agentpools-work-advice.ps1','dispatch-ledger-reader.psm1') {
+  foreach ($name in 'routing-data.ps1','agentpools-work-advice.ps1','agentpools-endpoint.ps1','dispatch-ledger-reader.psm1') {
     [IO.File]::Copy((Join-Path $PSScriptRoot $name), (Join-Path $dir $name))
   }
   $source = [IO.File]::ReadAllText($reducer)
@@ -68,8 +104,8 @@ function Test-LiveCensusBounds {
   [IO.File]::WriteAllText((Join-Path $dir 'capacity-pacing.ps1'), $source)
   [IO.File]::WriteAllText((Join-Path $dir 'dispatch-ownership.ps1'), @'
 function Get-LiveDispatchOwnership {
-  param([string]$RuntimeRoot, [string]$TempRoot, [string]$ContainerRoot, [int]$MaxRecords=64, [int]$DeadlineMs=5000)
-  if ($DeadlineMs -ne 60000 -or $MaxRecords -ne 64 -or $PSBoundParameters.ContainsKey('MaxRecords')) { throw 'wrong bounds' }
+  param([string]$RuntimeRoot, [string]$TempRoot, [string]$ContainerRoot, [int]$MaxRecords=64, [int]$DeadlineMs=5000, [switch]$IncludeAttachedProduct)
+  if ($DeadlineMs -ne 60000 -or $MaxRecords -ne 64 -or $PSBoundParameters.ContainsKey('MaxRecords') -or $IncludeAttachedProduct) { throw 'wrong bounds or scope' }
   [pscustomobject]@{activeLanes=@([ordered]@{family='sol'});health=[ordered]@{status='ok'}}
 }
 '@)
@@ -79,7 +115,126 @@ function Get-LiveDispatchOwnership {
   }
 }
 
+function Test-AttachedProductCensus {
+  . $reducer -Library
+  . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
+  . (Join-Path $PSScriptRoot 'product-census-test-support.ps1')
+  $fixture = New-CensusFixture (Join-Path $root 'attached product')
+  $origin = 'https://github.com/chase-sets/chase-sets.git'
+  [void](Invoke-CensusFixtureGit $fixture.main @('remote','add','origin',$origin))
+  $onlyPlatform = New-CensusFixtureOwner $fixture
+  Invoke-DeterministicBudget -Probe {
+    $readGit = ${function:Invoke-ProductCensusGit}
+    function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {
+      $Budget.watch.Charge(335)
+      & $readGit $Checkout $Arguments $Budget
+    }
+    foreach ($includeAttached in @($false, $true)) {
+      $platformOnly = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container `
+        -ProductCensus -IncludeAttachedProduct:$includeAttached
+      Assert-CensusFixture ($platformOnly.health.status -ceq 'ok' -and $platformOnly.activeLanes.Count -eq 0 -and
+        @($platformOnly.health.diagnostics | Where-Object code -CEQ 'worktree-outside-product-repository').Count -eq 1) `
+        "platform-only proof fits the shared deadline (include attached=$includeAttached; $(Get-DispatchBlockingDiagnostics $platformOnly))"
+    }
+  }
+  [IO.File]::Delete($onlyPlatform.path)
+  $seat = Join-Path $fixture.parent 'attached-seat'
+  [void](Invoke-CensusFixtureGit $fixture.main @('worktree','add','-q','-b','synthetic/attached',$seat,'HEAD'))
+  $owner = New-CensusFixtureOwner $fixture $seat
+  $owner.record | Add-Member -NotePropertyMembers @{
+    policyGeneration=1L; registryAuthorityDigest=('a'*64); family='sol'; slot='codex.primary'; usedLastKnownGood=$false
+  }
+  Write-DispatchOwnershipRecord $owner.path $owner.record
+  $before = [IO.File]::ReadAllText($owner.path)
+
+  $direct = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
+  Assert-CensusFixture ($direct.health.status -ceq 'ok') "linked-seat proof cannot resolve owner ($(Get-DispatchBlockingDiagnostics $direct))"
+  $paced = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+  Assert-CensusFixture ($null -eq $paced.reason -and $paced.liveLanes.codex -eq 1) "real pacing counts one linked product owner (reason=$($paced.reason), count=$($paced.liveLanes.codex))"
+  $unscoped = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets-controller'
+  Assert-CensusFixture ($unscoped.reason -ceq 'CENSUS_UNHEALTHY') 'nonproduct pacing stays strict'
+
+  # Execute the stock handoff observation, without running the orchestration
+  # entry point or connecting to a provider.
+  $tokens = $null; $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'landed-integration-dispatch.ps1'), [ref]$tokens, [ref]$errors)
+  $definitions = @($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -ceq 'Get-HandoffOwnership'}, $false))
+  Assert-CensusFixture ($errors.Count -eq 0 -and $definitions.Count -eq 1) 'unique stock handoff observation'
+  . ([scriptblock]::Create($definitions[0].Extent.Text))
+  $Repository = 'chase-sets/chase-sets'; $RuntimeRoot = $fixture.runtime; $ContainerRoot = $fixture.container
+  $observed = Get-HandoffOwnership
+  Assert-CensusFixture ($observed.activeLanes.Count -eq 1 -and $observed.activeLanes[0].launchId -ceq $owner.record.launchId) 'stock handoff retains the linked product owner'
+  Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'both observations leave owner bytes unchanged'
+  $Repository = 'chase-sets/chase-sets-controller'
+  try { [void](Get-HandoffOwnership); throw 'expected nonproduct handoff refusal' }
+  catch { if ($_.Exception.Message -cnotmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:') { throw } }
+  $Repository = 'chase-sets/chase-sets'
+
+  & {
+    $readGit = ${function:Invoke-ProductCensusGit}
+    function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {
+      $result = & $readGit $Checkout $Arguments $Budget
+      if ($Arguments[0] -ceq 'worktree' -and $Arguments -ccontains '-z') {
+        $result.text = $result.text.Substring(0, $result.text.Length - 1)
+      }
+      return $result
+    }
+    $incomplete = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
+    Assert-CensusFixture ($incomplete.health.status -ceq 'partial' -and $incomplete.activeLanes.Count -eq 0) 'truncated native roster cannot admit an attached owner'
+  }
+  $platform = New-CensusFixtureOwner $fixture
+  $mixed = Get-HandoffOwnership
+  Assert-CensusFixture ($mixed.activeLanes.Count -eq 1 -and $mixed.activeLanes[0].launchId -ceq $owner.record.launchId -and
+    @($mixed.health.diagnostics | Where-Object code -CEQ 'worktree-outside-product-repository').Count -eq 1) 'handoff still excludes proven platform owners'
+  [IO.File]::Delete($platform.path)
+
+  $gitFile = Join-Path $seat '.git'
+  $gitBytes = [IO.File]::ReadAllBytes($gitFile)
+  $gitAttributes = [IO.File]::GetAttributes($gitFile)
+  [IO.File]::SetAttributes($gitFile, [IO.FileAttributes]::Normal)
+  try {
+    [IO.File]::WriteAllBytes($gitFile, [IO.File]::ReadAllBytes((Join-Path $fixture.product '.git')))
+    $misbound = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+    Assert-CensusFixture ($misbound.reason -ceq 'CENSUS_UNHEALTHY') 'a seat pointing at a different linked admin is not admitted'
+  } finally {
+    [IO.File]::WriteAllBytes($gitFile, $gitBytes)
+    [IO.File]::SetAttributes($gitFile, $gitAttributes)
+  }
+  [void](Invoke-CensusFixtureGit $fixture.main @('remote','set-url','origin','https://example.invalid/not-product.git'))
+  $wrongAnchor = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+  Assert-CensusFixture ($wrongAnchor.reason -ceq 'CENSUS_UNHEALTHY') 'a wrong anchor cannot admit an attached owner'
+  [void](Invoke-CensusFixtureGit $fixture.main @('remote','set-url','origin',$origin))
+  [IO.File]::Delete($owner.path)
+  $lookalike = Join-Path $fixture.parent 'separate-clone'
+  [void](Invoke-CensusFixtureGit $fixture.parent @('clone','-q',$fixture.main,$lookalike))
+  [void](Invoke-CensusFixtureGit $lookalike @('remote','set-url','origin',$origin))
+  [void](New-CensusFixtureOwner $fixture $lookalike)
+  $notLinked = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+  Assert-CensusFixture ($notLinked.reason -ceq 'CENSUS_UNHEALTHY') 'same origin without native membership is not a product owner'
+  try { [void](Get-HandoffOwnership); throw 'expected handoff refusal' }
+  catch { if ($_.Exception.Message -cnotmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:') { throw } }
+  $script:cases += 1
+}
+
 try {
+  Test-LiveAdviceOrigin
+  # The fixture owns its Git repositories and must not inherit harness-provided
+  # config injection. The actual census still refuses such an environment.
+  $savedGitConfig = @{}
+  try {
+    foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {
+      if ($key -notmatch '^GIT_CONFIG_') { continue }
+      $savedGitConfig[$key] = [Environment]::GetEnvironmentVariable($key)
+      Remove-Item -LiteralPath "Env:$key"
+    }
+    Test-AttachedProductCensus
+  } finally {
+    foreach ($key in $savedGitConfig.Keys) {
+      [Environment]::SetEnvironmentVariable($key, $savedGitConfig[$key])
+    }
+  }
   $fixture = New-RoutingDataFixture -Root (Join-Path $root 'state') -NowUtc $now -Families @(
     @{name='sol';provider='codex';current='gpt-6.2-sol';historical=@('gpt-old')},
     @{name='opus';provider='claude';current='claude-opus';historical=@()}
@@ -105,19 +260,33 @@ try {
   $null = Assert-Decision 'controller burn' {
     $argsForRun.CandidateProject='chase-sets-controller'; $argsForRun.CandidateKind='controller-lane'
   } WORK_ADVICE_BURN 1
-  $null = Assert-Decision 'pace exact fit' { $argsForRun.CandidateModel='claude-opus' } WORK_ADVICE_PACE_FITS 0 1
+  $null = Assert-Decision 'pace exact fit after accounting for unpriced work' {
+    $argsForRun.CandidateModel='claude-opus'
+  } WORK_ADVICE_PACE_FITS 0 1
   $null = Assert-Decision 'pace with null fit' {
-    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.costs[0].fitsInSpare=$null
+    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.costs[0].fitsInConservativeSpare=$null
   } WORK_ADVICE_COST_UNKNOWN
+  $null = Assert-Decision 'pace with unestimated work and no conservative spare' {
+    $argsForRun.CandidateModel='claude-opus'
+    $advice.providers.claude.advice.pendingUnestimated=1
+    $advice.providers.claude.advice.conservativeSpareUnitsPerHour=$null
+    $advice.providers.claude.costs[0].fitsInConservativeSpare=$null
+  } WORK_ADVICE_UNKNOWN
   $null = Assert-Decision 'duplicate mode cannot turn idle into burn' {} WORK_ADVICE_INVALID -RawAdvice {
     param($Json)
     $Json.Replace('"mode":"burn"','"mode":"idle","mo\u0064e":"burn"')
+  }
+  $null = Assert-Decision 'duplicate conservative spare cannot turn no-fit into fit' {
+    $argsForRun.CandidateModel='claude-opus'
+  } WORK_ADVICE_INVALID -RawAdvice {
+    param($Json)
+    $Json.Replace('"conservativeSpareUnitsPerHour":1','"conservativeSpareUnitsPerHour":0,"conservativeSpareUnitsPerHou\u0072":1')
   }
   $null = Assert-Decision 'pace wrong cost cohort' {
     $argsForRun.CandidateModel='claude-opus'; $argsForRun.CandidateEffort='medium'
   } WORK_ADVICE_COST_UNKNOWN
   $null = Assert-Decision 'pace insufficient spare' {
-    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.advice.spareUnitsPerHour=0.01
+    $argsForRun.CandidateModel='claude-opus'; $advice.providers.claude.advice.conservativeSpareUnitsPerHour=0.01
   } WORK_ADVICE_NO_SPARE
   $null = Assert-Decision 'idle' { $advice.providers.codex.advice.mode='idle' } WORK_ADVICE_IDLE
   $null = Assert-Decision 'unknown' { $advice.providers.codex.advice.mode='unknown' } WORK_ADVICE_UNKNOWN
@@ -139,10 +308,10 @@ try {
   if ($live.reason -or $live.liveLanes.codex -ne 1) { throw 'native census shape or bounds regressed' }
   $mutant = Test-LiveCensusBounds 'live-census-mutant' $true
   if ($mutant.reason -cne 'CENSUS_UNAVAILABLE') { throw 'census deadline mutant survived' }
-  "Capacity pacing: $script:cases canonical caller cases passed, with exact replays; live census bounds and mutant passed."
+  "Capacity pacing: $script:cases canonical caller cases passed, with exact replays; live HTTPS origin and census controls passed."
 } finally {
   $resolved = [IO.Path]::GetFullPath($root)
   if ((Split-Path -Parent $resolved).TrimEnd('\','/') -cne ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\','/') -or
       (Split-Path -Leaf $resolved) -notlike 'capacity-pacing-test-*') { throw 'unsafe capacity-pacing cleanup target' }
-  [IO.Directory]::Delete($resolved, $true)
+  Remove-Item -LiteralPath $resolved -Recurse -Force
 }

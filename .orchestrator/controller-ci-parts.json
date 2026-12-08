@@ -9,7 +9,8 @@
         { "name": "refusal-foundation", "weight": 1 },
         { "name": "refusal-harness", "weight": 1 },
         { "name": "dispatch-incident-a-route", "weight": 1 },
-        { "name": "dispatch-incident-a-binding", "weight": 1 },
+        { "name": "dispatch-incident-a-binding-structure", "weight": 1 },
+        { "name": "dispatch-incident-a-binding-mutants", "weight": 1 },
         { "name": "dispatch-incident-a-source-native", "weight": 1 },
         { "name": "dispatch-incident-b-route-baseline", "weight": 1 },
         { "name": "dispatch-incident-b-route-matrix", "weight": 1 },
@@ -28,7 +29,7 @@
         { "name": "native-branch-resume", "weight": 1 }
       ],
       "ownership": {
-        "parts": ["dispatch-foundation", "controller-review", "refusal-foundation", "refusal-harness", "dispatch-incident-a-route", "dispatch-incident-a-binding", "dispatch-incident-a-source-native", "dispatch-incident-b-route-baseline", "dispatch-incident-b-route-matrix", "dispatch-incident-b-binding-structure", "dispatch-incident-b-binding-mutants", "dispatch-incident-b-source-binding", "dispatch-incident-b-source-remote", "dispatch-incident-b-native", "dispatch-guard-pid", "dispatch-guard-omission", "dispatch-guard-reuse", "dispatch-guard-arm", "dispatch-guard-timed", "dispatch-guard-regression", "native-branch-scope", "native-branch-resume"]
+        "parts": ["dispatch-foundation", "controller-review", "refusal-foundation", "refusal-harness", "dispatch-incident-a-route", "dispatch-incident-a-binding-structure", "dispatch-incident-a-binding-mutants", "dispatch-incident-a-source-native", "dispatch-incident-b-route-baseline", "dispatch-incident-b-route-matrix", "dispatch-incident-b-binding-structure", "dispatch-incident-b-binding-mutants", "dispatch-incident-b-source-binding", "dispatch-incident-b-source-remote", "dispatch-incident-b-native", "dispatch-guard-pid", "dispatch-guard-omission", "dispatch-guard-reuse", "dispatch-guard-arm", "dispatch-guard-timed", "dispatch-guard-regression", "native-branch-scope", "native-branch-resume"]
       }
     },
     {
@@ -77,6 +78,17 @@
       ],
       "ownership": {
         "parts": ["watchdog-foundation", "watchdog-capacity", "watchdog-policy-ac", "watchdog-policy-protected", "watchdog-policy-consumed", "watchdog-policy-unlinked", "watchdog-policy-authentication", "watchdog-policy-scalars", "watchdog-policy-joins", "watchdog-policy-legacy", "watchdog-policy-pos", "watchdog-policy-mutants-admission", "watchdog-policy-mutants-lineage", "watchdog-policy-mutants-envelope", "watchdog-policy-mutants-history", "watchdog-policy-mutants-binding", "watchdog-policy-mutants-joins", "watchdog-host-hold-cases", "watchdog-host-hold-mutants", "watchdog-historical", "watchdog-ordinary", "watchdog-successor", "watchdog-no-escalation"]
+      }
+    },
+    {
+      "identity": "test:diagnostic-admission.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "cost-attribution", "weight": 1 },
+        { "name": "existing-admission", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["cost-attribution", "existing-admission"]
       }
     },
     {
@@ -565,9 +577,10 @@
       "selector": "-Part",
       "parts": [
         { "name": "hosted-controller", "weight": 1 },
-        { "name": "hosted-main", "weight": 3 }
+        { "name": "hosted-product", "weight": 2 },
+        { "name": "hosted-recovery", "weight": 1 }
       ],
-      "ownership": { "parts": ["hosted-controller", "hosted-main"] }
+      "ownership": { "parts": ["hosted-controller", "hosted-product", "hosted-recovery"] }
     },
     {
       "identity": "test:heavy-slot.test.ps1",
