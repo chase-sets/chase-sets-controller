@@ -139,19 +139,32 @@ function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $B
   # inside this metered wait (#8594). The caller's own Git keeps its trace.
   foreach ($name in @($start.Environment.Keys)) { if ($name -like 'GIT_TRACE2*') { [void]$start.Environment.Remove($name) } }
   $process = [Diagnostics.Process]::Start($start)
+  $standardOut = $null; $standardErr = $null
   try {
-    # ReadBlockAsync stops at EOF or the fixed bound. Excess output cannot grow
-    # memory or become proof; a blocked pipe is covered by the same deadline.
+    $standardOut = $process.StandardOutput; $standardErr = $process.StandardError
     $stderr = [char[]]::new(65537)
-    $errRead = $process.StandardError.ReadBlockAsync($stderr,0,$stderr.Length)
+    $errRead = $standardErr.ReadBlockAsync($stderr,0,$stderr.Length)
+    $rosterRefusal = $null
     if ($RosterSeat) {
-      $proof = Read-ProductCensusAttachedRoster $process.StandardOutput $RosterSeat $Budget
+      $captureReads = @($errRead); $captureBounds = @($stderr.Length)
+      try { $proof = Read-ProductCensusAttachedRoster $standardOut $RosterSeat $Budget }
+      catch {
+        if ($_.Exception.Message -cnotin @('git-roster','git-output-bound')) { throw }
+        $rosterRefusal = $_
+        # A grammar refusal is already final. Drain to EOF under the same
+        # deadline before waiting for Git to exit; don't abandon a live writer.
+        $discard = [char[]]::new(4096)
+        while ((Read-ProductCensusGitChunk $standardOut $discard $Budget) -gt 0) {}
+      }
     } else {
       $stdout = [char[]]::new(65537)
-      $outRead = $process.StandardOutput.ReadBlockAsync($stdout,0,$stdout.Length)
+      $outRead = $standardOut.ReadBlockAsync($stdout,0,$stdout.Length)
+      $captureReads = @($outRead,$errRead); $captureBounds = @($stdout.Length,$stderr.Length)
     }
     $remaining = [Math]::Max(0, $Budget.deadline - $Budget.watch.ElapsedMilliseconds)
     if (-not $process.WaitForExit([int]$remaining)) { throw 'git-deadline' }
+    # A producer can exit while an inherited pipe writer is still open.
+    Wait-ProductCensusGitCaptures $captureReads $Budget
     $errCount = $errRead.GetAwaiter().GetResult()
     if ($errCount -eq $stderr.Length) { throw 'git-output-bound' }
     if (-not $RosterSeat) {
@@ -159,12 +172,20 @@ function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $B
       if ($outCount -eq $stdout.Length) { throw 'git-output-bound' }
     }
     if ($Budget.watch.ElapsedMilliseconds -ge $Budget.deadline) { throw 'git-deadline' }
+    if ($null -ne $rosterRefusal) { throw $rosterRefusal }
     if ($RosterSeat) { return [pscustomobject]@{ exitCode=$process.ExitCode; proof=$proof } }
     return [pscustomobject]@{ exitCode=$process.ExitCode; text=[string]::new($stdout,0,$outCount).TrimEnd("`r","`n") }
   } finally {
     if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+    if ($null -ne $standardOut) { $standardOut.Dispose() }
+    if ($null -ne $standardErr) { $standardErr.Dispose() }
     $process.Dispose()
   }
+}
+
+function Wait-ProductCensusGitCaptures([Threading.Tasks.Task[]]$Reads, $Budget) {
+  $remaining = $Budget.deadline - $Budget.watch.ElapsedMilliseconds
+  if ($remaining -le 0 -or -not [Threading.Tasks.Task]::WaitAll($Reads,[int]$remaining)) { throw 'git-deadline' }
 }
 
 function Resolve-ProductCensusGitPath([string]$Checkout, [string]$Path) {
@@ -185,6 +206,14 @@ function Get-ProductCensusRepository([string]$Checkout, $Budget) {
   }
 }
 
+function Read-ProductCensusGitChunk([IO.TextReader]$Reader, [char[]]$Chars, $Budget) {
+  $remaining = $Budget.deadline - $Budget.watch.ElapsedMilliseconds
+  if ($remaining -le 0) { throw 'git-deadline' }
+  $read = $Reader.ReadBlockAsync($Chars, 0, $Chars.Length)
+  if (-not $read.Wait([int]$remaining)) { throw 'git-deadline' }
+  return $read.GetAwaiter().GetResult()
+}
+
 function Read-ProductCensusAttachedRoster([IO.TextReader]$Reader, [string]$Worktree, $Budget) {
   # Retain only a bounded record and the exact match. Still consume and validate
   # the complete NUL-delimited snapshot so a later duplicate or torn row refuses.
@@ -195,11 +224,7 @@ function Read-ProductCensusAttachedRoster([IO.TextReader]$Reader, [string]$Workt
   $proof = $null
   $sawRecord = $false
   while ($true) {
-    $remaining = $Budget.deadline - $Budget.watch.ElapsedMilliseconds
-    if ($remaining -le 0) { throw 'git-deadline' }
-    $read = $Reader.ReadBlockAsync($chars, 0, $chars.Length)
-    if (-not $read.Wait([int]$remaining)) { throw 'git-deadline' }
-    $count = $read.GetAwaiter().GetResult()
+    $count = Read-ProductCensusGitChunk $Reader $chars $Budget
     if ($count -eq 0) { break }
     $chunk = $carry + [string]::new($chars, 0, $count)
     $offset = 0

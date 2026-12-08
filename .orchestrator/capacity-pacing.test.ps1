@@ -151,8 +151,10 @@ function Test-AttachedProductCensus {
   # Git itself enumerates these unrelated, locked registrations and the real seat.
   $adminRoot = Invoke-CensusFixtureGit $fixture.main @('rev-parse','--path-format=absolute','--git-path','worktrees')
   $head = Invoke-CensusFixtureGit $seat @('rev-parse','HEAD')
+  $retained = [Collections.Generic.List[string]]::new()
   foreach ($i in 1..820) {
     $admin = [IO.Directory]::CreateDirectory((Join-Path $adminRoot ('retained-{0:D4}' -f $i))).FullName
+    $retained.Add($admin)
     $target = Join-Path $fixture.parent ('retained-unrelated-worktree-{0:D4}/.git' -f $i)
     [IO.File]::WriteAllText((Join-Path $admin 'gitdir'), $target + "`n")
     [IO.File]::WriteAllText((Join-Path $admin 'HEAD'), $head + "`n")
@@ -224,6 +226,12 @@ function Test-AttachedProductCensus {
     catch { $refusal = $_.Exception.Message }
     finally { $reader.Dispose() }
     Assert-CensusFixture ($refusal -ceq $case.reason) "roster refusal: $($case.name); got $refusal"
+  }
+  # Restore the source fixture's small topology for the independent mixed
+  # housekeeper proof. Both real large-roster consumers ran above.
+  foreach ($admin in $retained) {
+    foreach ($file in @('gitdir','HEAD','commondir','locked')) { [IO.File]::Delete((Join-Path $admin $file)) }
+    [IO.Directory]::Delete($admin)
   }
   $platform = New-CensusFixtureOwner $fixture
   $mixed = Get-HandoffOwnership

@@ -45,6 +45,7 @@ Invoke-DeterministicBudget {
   Test-CensusGitOutputBound
   Test-CensusGitWaitSchedule
 }
+Test-CensusGitStreamSettlement
 }
 # The census part allocates no ownership root; return before one exists.
 if ($ProductCensusOnly -or $Part -ceq 'portable-census') { return }
