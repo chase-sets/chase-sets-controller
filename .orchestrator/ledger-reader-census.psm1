@@ -1001,13 +1001,20 @@ function ConvertFrom-LedgerMemoryText {
     $unit=$logger[0]
     $locks=@($unit.calls | Where-Object { $_.GetCommandName() -ceq 'Invoke-WithOrchestrationLogLock' })
     $borrowers=@($unit.calls | Where-Object { (CommandName $_ $unit) -ceq 'find-dispatchledgerrecordedlanding' })
-    $pathAssignments=@($unit.assignments | Where-Object {
+    $loggerPathBindings=@($unit.assignments | Where-Object {
       $_.Left -is [Management.Automation.Language.VariableExpressionAst] -and ($_.Left.VariablePath.UserPath -split ':')[-1] -in @('target','targetParent')
     } | Sort-Object { $_.Extent.StartOffset })
     $lockImports=@($unit.ast.EndBlock.Statements | Where-Object {
       $_.Extent.Text -ceq 'Import-Module (Join-Path $PSScriptRoot "orchestration-log-lock.psm1") -Force -DisableNameChecking'
     })
-    if ($locks.Count -eq 1 -and $borrowers.Count -eq 1 -and $pathAssignments.Count -eq 2 -and $lockImports.Count -eq 1 -and
+    $otherImports=@($unit.calls | Where-Object {
+      (CommandName $_ $unit) -in @('import-module','ipmo','remove-module','rmo','new-module','nmo','import-pssession') -and
+      -not $guardImportCalls.Contains($_) -and $_.Parent -notin $lockImports
+    })
+    $knownReviewImport=$otherImports.Count -eq 0 -or ($otherImports.Count -eq 1 -and
+      $otherImports[0].Parent.Parent -eq $unit.ast.EndBlock -and
+      $otherImports[0].Extent.Text -ceq 'Import-Module (Join-Path $PSScriptRoot "review-head-contract.psm1") -Force -DisableNameChecking')
+    if ($locks.Count -eq 1 -and $borrowers.Count -eq 1 -and $loggerPathBindings.Count -eq 2 -and $lockImports.Count -eq 1 -and $knownReviewImport -and
         $valueGuardImports.ContainsKey($unit.path) -and -not $aliasRebindings.ContainsKey($unit.path) -and (TerminalUnitTrap $unit)) {
       $lock=$locks[0];$borrow=$borrowers[0];$elements=$lock.CommandElements;$body=$elements[-1]
       if ($lock.Parent -is [Management.Automation.Language.PipelineAst] -and $lock.Parent.Parent -eq $unit.ast.EndBlock -and
@@ -1016,10 +1023,10 @@ function ConvertFrom-LedgerMemoryText {
           $elements.Count -eq 7 -and $body -is [Management.Automation.Language.ScriptBlockExpressionAst] -and
           (($elements[0..5] | ForEach-Object { $_.Extent.Text }) -join ' ') -ceq 'Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body' -and
           $lockImports[0].Extent.EndOffset -lt $lock.Extent.StartOffset -and $valueGuardImports[$unit.path] -lt $lock.Extent.StartOffset -and
-          $pathAssignments[0].Parent -eq $unit.ast.EndBlock -and $pathAssignments[1].Parent -eq $unit.ast.EndBlock -and
-          $pathAssignments[1].Extent.EndOffset -lt $lock.Extent.StartOffset -and
-          $pathAssignments[0].Extent.Text -ceq '$target = if ($OutFile) { $OutFile } else { Join-Path $PSScriptRoot "$Log-log.jsonl" }' -and
-          $pathAssignments[1].Extent.Text -ceq '$targetParent = Split-Path -Parent ([IO.Path]::GetFullPath($target))') {
+          $loggerPathBindings[0].Parent -eq $unit.ast.EndBlock -and $loggerPathBindings[1].Parent -eq $unit.ast.EndBlock -and
+          $loggerPathBindings[1].Extent.EndOffset -lt $lock.Extent.StartOffset -and
+          $loggerPathBindings[0].Extent.Text -ceq '$target = if ($OutFile) { $OutFile } else { Join-Path $PSScriptRoot "$Log-log.jsonl" }' -and
+          $loggerPathBindings[1].Extent.Text -ceq '$targetParent = Split-Path -Parent ([IO.Path]::GetFullPath($target))') {
         $statements=$body.ScriptBlock.EndBlock.Statements
         if ($statements.Count -ge 3 -and $statements[-3].Extent.Text -ceq '$landed = $Kind -ceq ''landed''' -and
             $statements[-2].Extent.Text -ceq '$stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target)) -ReadBeforeAppend:$landed' -and

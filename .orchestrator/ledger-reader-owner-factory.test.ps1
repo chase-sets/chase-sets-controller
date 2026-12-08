@@ -136,9 +136,9 @@ try {
   $suffixStart=$lockCall[0].Extent.Text.IndexOf('  $landed = $Kind',[StringComparison]::Ordinal)
   Check ($suffixStart -gt 0) 'actual lookup is in the writer lock tail'
   $boundary=@($loggerAst.EndBlock.Statements | Where-Object {
-    $_.Extent.Text -cmatch '^(Import-Module .*?(?:dispatch-ledger-reader|orchestration-log-lock)\.psm1|\$(?:target|targetParent) = )'
+    $_.Extent.Text -cmatch '^(Import-Module .*?(?:dispatch-ledger-reader|orchestration-log-lock|review-head-contract)\.psm1|\$(?:target|targetParent) = )'
   } | ForEach-Object { $_.Extent.Text })
-  Check ($boundary.Count -eq 4) 'real logger import and target bindings'
+  Check ($boundary.Count -eq 5) 'real logger import and target bindings'
   $header=$lockCall[0].Extent.Text.Substring(0,$lockCall[0].Extent.Text.IndexOf('{')+1)
   $logger=($boundary -join "`n")+"`n"+$header+"`n"+$lockCall[0].Extent.Text.Substring($suffixStart)
   [IO.File]::WriteAllText((Join-Path $root $loggerPath),$logger)
@@ -155,6 +155,7 @@ try {
     noLock=$logger.Replace($lockCallText,('& {'+$lockCallText.Substring($header.Length)))
     wrongRoot=$logger.Replace('-Root $targetParent','-Root $otherParent')
     wrongImport=$logger.Replace('orchestration-log-lock.psm1','other.psm1')
+    importShadow=$logger.Replace($boundary[1],($boundary[1]+"`n"+'Import-Module $replacement -Force'))
     removedReaderImport=$logger.Replace($boundary[0],'# missing reader import')
     changedTarget=$logger.Replace('if ($OutFile) { $OutFile }','if ($OutFile) { $Other }')
   }
