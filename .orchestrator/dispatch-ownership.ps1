@@ -225,7 +225,7 @@ function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoo
     if ($backlink -isnot [IO.FileInfo] -or $backlink.Length -le 0 -or $backlink.Length -gt 16384 -or
         ($backlink.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
     $bytes = [byte[]]::new(16385)
-    $stream = [IO.File]::OpenRead($backlink.FullName)
+    $stream = [IO.File]::OpenRead((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $backlink.FullName))
     try {
       $count = 0
       while ($count -lt $bytes.Length) {

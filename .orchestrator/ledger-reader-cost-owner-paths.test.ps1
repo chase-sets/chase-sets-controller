@@ -11,7 +11,7 @@ try {
   $import="Import-Module (Join-Path `$PSScriptRoot 'dispatch-ledger-reader.psm1') -DisableNameChecking"
   $sources=[ordered]@{
     'cost-harvest.ps1'=@{paths=@('$Ledger','$Path','$Ledger');bindings='$Ledger=$Path=$ProbePath'}
-    'dispatch-ownership.ps1'=@{paths=@('$RecordPath','$headNamePath','$file','$TranscriptPath');bindings='$RecordPath=$headNamePath=$file=$TranscriptPath=$ProbePath'}
+    'dispatch-ownership.ps1'=@{paths=@('$backlink.FullName','$RecordPath','$headNamePath','$file','$TranscriptPath');bindings='$RecordPath=$headNamePath=$file=$TranscriptPath=$ProbePath;$backlink=[pscustomobject]@{FullName=$ProbePath}'}
     'landed-integration-consume.ps1'=@{paths=@('$acceptPath','$path.FullName');bindings='$acceptPath=$ProbePath;$path=[pscustomobject]@{FullName=$ProbePath}'}
   }
   $payload='{"evidence":"non-dispatch","value":12}'
@@ -30,7 +30,7 @@ try {
     $reads=@($ast.FindAll({param($node)
       ($node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Get-Content') -or
       ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
-        (($node.Expression.Extent.Text -ceq '[IO.File]' -and ($node.Member.Value -ceq 'ReadAllText' -or
+        (($node.Expression.Extent.Text -ceq '[IO.File]' -and ($node.Member.Value -cin @('ReadAllText','OpenRead') -or
           ($node.Member.Value -ceq 'Open' -and $node.Arguments[1].Extent.Text -ceq '[IO.FileMode]::Open'))) -or
          ($node.Expression.Extent.Text -ceq '[System.IO.FileStream]' -and $node.Member.Value -ceq 'new')))
     },$true))
@@ -42,7 +42,7 @@ try {
       $preamble='param([string]$ProbePath)'+"`n"+$import+"`n"+$sources[$name].bindings+"`n"
       [IO.File]::WriteAllText($probe,$preamble+$read.Extent.Text)
       $result=& $probe $positive
-      $isStream=$read -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $read.Member.Value -cin @('Open','new')
+      $isStream=$read -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $read.Member.Value -cin @('Open','OpenRead','new')
       if($isStream) {
         try {
           Check ($result -is [IO.FileStream] -and $result.CanRead -and -not $result.CanWrite) "read-only native stream $name/$index"
@@ -88,7 +88,8 @@ try {
         $get[1].Extent.Text -notmatch 'ErrorAction') 'cost content error policies preserved'
     }
     if($name -ceq 'dispatch-ownership.ps1') {
-      Check ($reads[0].Arguments.Count -eq 2 -and $reads[0].Arguments[1].Extent.Text -ceq '[Text.Encoding]::UTF8') 'explicit ownership UTF8 overload preserved'
+      Check ($reads[0].Member.Value -ceq 'OpenRead' -and $reads[0].Arguments.Count -eq 1) 'attached Git backlink read-only overload preserved'
+      Check ($reads[1].Arguments.Count -eq 2 -and $reads[1].Arguments[1].Extent.Text -ceq '[Text.Encoding]::UTF8') 'explicit ownership UTF8 overload preserved'
       $stream=$reads[-1]
       Check ($stream.Arguments.Count -eq 4 -and $stream.Arguments[1].Extent.Text -ceq '[IO.FileMode]::Open' -and
         $stream.Arguments[2].Extent.Text -ceq '[IO.FileAccess]::Read' -and
@@ -101,8 +102,8 @@ try {
       $writer=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
         $node.Expression.Extent.Text -ceq '[IO.File]' -and $node.Member.Value -ceq 'Open'},$true))
       Check ($writer.Count -eq 2 -and
-        $writer[0].Extent.Text -ceq '[IO.File]::Open($acceptPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)' -and
-        $writer[1].Extent.Text -ceq '[IO.File]::Open($ackPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)') 'both consumer create-only writers unchanged'
+        $writer[0].Extent.Text -ceq '[IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $acceptPath),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)' -and
+        $writer[1].Extent.Text -ceq '[IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $ackPath),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)') 'both consumer create-only writers retain their exact non-dispatch guards'
     }
   }
   Write-Output "PASS ledger-reader-cost-owner-paths checks=$script:checks native=$total aliases=7 guardRemoval=RED unresolvedHandlesAndCommands=UNKNOWN"
