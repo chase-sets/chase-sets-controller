@@ -18,8 +18,10 @@ function New-AdviceFixture {
         "source": "guidance",
         "from": "2026-12-04T20:26:12.07Z",
         "until": "2026-12-04T21:00:00Z",
-        "spareUnitsPerHour": 2.25,
-        "pendingUnknown": 0
+        "spareUnitsPerHour": 3.5,
+        "conservativeSpareUnitsPerHour": 2.25,
+        "pendingUnknown": 1,
+        "pendingUnestimated": 0
       },
       "costs": [{
         "project": "chase-sets",
@@ -28,7 +30,8 @@ function New-AdviceFixture {
         "effort": "high",
         "unitsPerHour": 2.25,
         "samples": 4,
-        "fitsInSpare": 1
+        "fitsInSpare": 1,
+        "fitsInConservativeSpare": 1
       }]
     }
   }
@@ -61,7 +64,8 @@ Assert-AdviceCase 'rolling natural pace' {
   $a.source = 'natural'; $a.from = $null; $a.until = $null
 } WORK_ADVICE_PACE_FITS $true
 Assert-AdviceCase 'burn has no measured cost prerequisite' {
-  $a.mode = 'burn'; $a.ceilingUnitsPerHour = 47.6; $a.spareUnitsPerHour = $null; $a.pendingUnknown = 2; $p.costs = @()
+  $a.mode = 'burn'; $a.ceilingUnitsPerHour = 47.6; $a.conservativeSpareUnitsPerHour = $null
+  $a.pendingUnknown = 2; $a.pendingUnestimated = 2; $p.costs = @()
 } WORK_ADVICE_BURN $true
 Assert-AdviceCase 'burn with missing ceiling' { $a.mode = 'burn' } WORK_ADVICE_INVALID
 Assert-AdviceCase 'burn with non-scalar ceiling' {
@@ -95,13 +99,22 @@ Assert-AdviceCase 'generation skew does not activate future guidance' {
   $a.from = $snapshot.generatedAt
 } WORK_ADVICE_STALE
 Assert-AdviceCase 'non-scalar source' { $a.source = @('guidance') } WORK_ADVICE_INVALID
-Assert-AdviceCase 'non-scalar spare' { $a.spareUnitsPerHour = @(2.25) } WORK_ADVICE_UNKNOWN
-Assert-AdviceCase 'negative spare' { $a.spareUnitsPerHour = -1 } WORK_ADVICE_NO_SPARE
-Assert-AdviceCase 'zero spare' { $a.spareUnitsPerHour = 0 } WORK_ADVICE_NO_SPARE
-Assert-AdviceCase 'insufficient spare' { $a.spareUnitsPerHour = 2.24 } WORK_ADVICE_NO_SPARE
-Assert-AdviceCase 'producer does not fit' { $c.fitsInSpare = 0 } WORK_ADVICE_NO_SPARE
-Assert-AdviceCase 'unpriced pending work' { $a.pendingUnknown = 1 } WORK_ADVICE_PENDING_UNKNOWN
-Assert-AdviceCase 'non-scalar pending count' { $a.pendingUnknown = @(0) } WORK_ADVICE_PENDING_UNKNOWN
+Assert-AdviceCase 'non-scalar conservative spare' { $a.conservativeSpareUnitsPerHour = @(2.25) } WORK_ADVICE_INVALID
+Assert-AdviceCase 'non-finite conservative spare' { $a.conservativeSpareUnitsPerHour = [double]::PositiveInfinity } WORK_ADVICE_INVALID
+Assert-AdviceCase 'nominal-only advice is not admitted' { $a.Remove('conservativeSpareUnitsPerHour') } WORK_ADVICE_INVALID
+Assert-AdviceCase 'unestimated pending work leaves conservative spare unknown' {
+  $a.conservativeSpareUnitsPerHour = $null; $a.pendingUnestimated = 1; $c.fitsInConservativeSpare = $null
+} WORK_ADVICE_UNKNOWN
+Assert-AdviceCase 'no measurement leaves conservative spare unknown' {
+  $a.conservativeSpareUnitsPerHour = $null; $a.pendingUnknown = 0; $p.costs = @()
+} WORK_ADVICE_UNKNOWN
+Assert-AdviceCase 'negative conservative spare' { $a.conservativeSpareUnitsPerHour = -1 } WORK_ADVICE_NO_SPARE
+Assert-AdviceCase 'zero conservative spare' { $a.conservativeSpareUnitsPerHour = 0 } WORK_ADVICE_NO_SPARE
+Assert-AdviceCase 'conservative spare cannot cover the exact cost' { $a.conservativeSpareUnitsPerHour = 2.24 } WORK_ADVICE_NO_SPARE
+Assert-AdviceCase 'nominal fit cannot override conservative no-fit' { $c.fitsInConservativeSpare = 0 } WORK_ADVICE_NO_SPARE
+Assert-AdviceCase 'nominal fields cannot veto valid conservative advice' {
+  $a.spareUnitsPerHour = -1; $c.fitsInSpare = 0
+} WORK_ADVICE_PACE_FITS $true
 Assert-AdviceCase 'wrong project' { $c.project = 'other' } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'wrong kind' {} WORK_ADVICE_COST_UNKNOWN -Kind 'controller-lane'
 Assert-AdviceCase 'non-ordinally identical model' {
@@ -113,10 +126,10 @@ Assert-AdviceCase 'cost object is not an array' { $p.costs = $c } WORK_ADVICE_CO
 Assert-AdviceCase 'no costs' { $p.costs = @() } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'duplicate exact cohort' { $p.costs = @($c, $c) } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'cost is not a number' { $c.unitsPerHour = '2.25' } WORK_ADVICE_COST_UNKNOWN
-Assert-AdviceCase 'non-scalar fit' { $c.fitsInSpare = @(1) } WORK_ADVICE_COST_UNKNOWN
-Assert-AdviceCase 'null producer fit' { $c.fitsInSpare = $null } WORK_ADVICE_COST_UNKNOWN
-Assert-AdviceCase 'missing producer fit' { $c.Remove('fitsInSpare') } WORK_ADVICE_COST_UNKNOWN
-Assert-AdviceCase 'negative fit' { $c.fitsInSpare = -1 } WORK_ADVICE_COST_UNKNOWN
+Assert-AdviceCase 'non-scalar conservative fit' { $c.fitsInConservativeSpare = @(1) } WORK_ADVICE_COST_UNKNOWN
+Assert-AdviceCase 'null conservative fit' { $c.fitsInConservativeSpare = $null } WORK_ADVICE_COST_UNKNOWN
+Assert-AdviceCase 'missing conservative fit cannot use nominal fit' { $c.Remove('fitsInConservativeSpare') } WORK_ADVICE_COST_UNKNOWN
+Assert-AdviceCase 'negative conservative fit' { $c.fitsInConservativeSpare = -1 } WORK_ADVICE_COST_UNKNOWN
 Assert-AdviceCase 'unmeasured cohort' { $c.samples = 0 } WORK_ADVICE_COST_UNKNOWN
 
 "AgentPools candidate advice: $script:count cases passed."

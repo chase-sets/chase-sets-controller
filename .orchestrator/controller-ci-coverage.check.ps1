@@ -1379,6 +1379,11 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
     $event='{"type":"item.completed","item":{"type":"command_execution","id":"native-helper","exit_code":128,"aggregated_output":"private command output"}}'
     [IO.File]::WriteAllText($outPath,$event)
     Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=128 childStage=native-helper') 'nested helper result not separated from wrapper exit'
+    $cycleEvent=$event.Replace('private command output','OWED_REBASE_OWNER_UNAUTHORIZED: process cycle; private command output')
+    [IO.File]::WriteAllText($outPath,$cycleEvent)
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=128 childStage=native-helper helperRefusal=OWED_REBASE_OWNER_PROCESS_CYCLE') 'typed helper cycle reason missing or raw output leaked'
+    [IO.File]::WriteAllText($outPath,$cycleEvent.Replace('"exit_code":128','"exit_code":0'))
+    Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=exited watchdogExit=1 helperExit=0 childStage=native-helper') 'successful helper incorrectly attributed a refusal'
     $watchJson=$watch|ConvertTo-Json -Compress
     [IO.File]::WriteAllText($watchPath,"[$watchJson]")
     Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq$unbound) 'singleton root array is not a watchdog record'
@@ -1400,7 +1405,7 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
     }
     $watch.state='running'
     [IO.File]::WriteAllText($watchPath,($watch|ConvertTo-Json -Compress))
-    [IO.File]::WriteAllText($outPath,("$event`n$event"))
+    [IO.File]::WriteAllText($outPath,("$cycleEvent`n$cycleEvent"))
     Assert-Ci ((Get-7963PostEntryWitness $fixture)-ceq'watchdog=running watchdogExit=unknown helperExit=unknown childStage=native-helper') 'nonterminal watchdog or duplicate helper cannot provide an exit'
     $atCap='synthetic stage failed'.PadRight(16384,'x')
     [IO.File]::WriteAllText($errPath,$atCap)

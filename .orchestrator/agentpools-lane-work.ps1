@@ -41,11 +41,24 @@ function Get-AgentPoolsLaneRootSid([string]$Provider, [string]$Path) {
 function Send-AgentPoolsLaneWork($Body, [string]$Phase) {
   try {
     $origin = Get-AgentPoolsOrigin
-    $response = Invoke-WebRequest -Uri "$origin/api/work" -Method Post -NoProxy `
-      -Headers @{Origin=$origin} -ContentType 'application/json' `
-      -Body (ConvertTo-Json -InputObject $Body -Compress -Depth 4) -MaximumRedirection 0 `
-      -ConnectionTimeoutSeconds 2 -OperationTimeoutSeconds 2 -ErrorAction Stop
-    if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $true }
+    $payload = $Body
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+      $response = Invoke-WebRequest -Uri "$origin/api/work" -Method Post -NoProxy -SkipHttpErrorCheck `
+        -Headers @{Origin=$origin} -ContentType 'application/json' `
+        -Body (ConvertTo-Json -InputObject $payload -Compress -Depth 4) -MaximumRedirection 0 `
+        -ConnectionTimeoutSeconds 2 -OperationTimeoutSeconds 2 -ErrorAction Stop
+      if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $true }
+      if ($attempt -ne 0 -or $response.StatusCode -ne 400) { break }
+      # A rollback build rejects the new fields before persisting the request.
+      # Retry once with the same ID and baseline fields only on its exact refusal.
+      $content = [string]$response.Content
+      if ($content.Length -gt 256 -or $content -cnotmatch '\A\s*\{\s*"error"\s*:\s*"unknown field (row|label)"\s*\}\s*\z' -or
+          -not $payload.Contains($Matches[1])) { break }
+      $payload = [ordered]@{}
+      foreach ($entry in $Body.GetEnumerator()) {
+        if ($entry.Key -cnotin @('row','label')) { $payload[$entry.Key] = $entry.Value }
+      }
+    }
   } catch {
     # The endpoint is informational. Never echo its response or exception body.
   }
@@ -85,13 +98,17 @@ function Get-AgentPoolsEndReceiptLine([string]$Binding, [string]$Project) {
 }
 
 function Start-AgentPoolsLaneWork([string]$Id, [bool]$Controller, [string]$Provider, [string]$Model,
-    [string]$Effort, [string]$Path, [string]$RuntimeRoot, $Owner) {
+    [string]$Effort, [string]$Path, [string]$RuntimeRoot, $Owner, [int]$Row, [string]$Label) {
   $project = if ($Controller) { 'chase-sets-controller' } else { 'chase-sets' }
   $body = [ordered]@{
     id=$Id
     project=$project; kind=(Get-AgentPoolsWorkKind $project)
     provider=$Provider; model=$Model; effort=$Effort
   }
+  if ($Row -ge 1 -and $Row -le 15) { $body.row = $Row.ToString([Globalization.CultureInfo]::InvariantCulture) }
+  # Dispatcher labels may be longer than the wire limit. Keep the launch's
+  # stable ID as the display fallback instead of truncating its label.
+  if ($Label -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z') { $body.label = $Label }
   $root = Get-AgentPoolsLaneRootSid $Provider $Path
   if ($root) { $body.rootSid = $root }
   $receipt = $null
@@ -173,10 +190,13 @@ function Complete-AgentPoolsLaneWork($Work) {
     Write-Warning "AgentPools root session unavailable (launch $($Work.body.id)); usage remains unattributed." -WarningAction Continue
   }
   # Full identity makes terminal retry safe when the preceding HTTP result
-  # was lost. If start never arrived, a terminal-only upsert has no duration.
+  # was lost. A terminal-only upsert has no duration, so keep routing metadata
+  # on start/root writes and preserve the terminal request budget.
   $end = [ordered]@{id=$Work.body.id;ended=$true}
   if (-not $Work.accepted -or ($root -and -not $Work.rootAccepted)) {
-    foreach ($entry in $Work.body.GetEnumerator()) { $end[$entry.Key] = $entry.Value }
+    foreach ($entry in $Work.body.GetEnumerator()) {
+      if ($entry.Key -cnotin @('row','label')) { $end[$entry.Key] = $entry.Value }
+    }
   }
   Send-AgentPoolsLaneEnd $Work.receipt $end 2
 }
