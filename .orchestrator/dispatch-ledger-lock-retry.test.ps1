@@ -7,7 +7,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Mutant -and $Scenario -ceq 'writer-caller-acknowledgement') {
+# ValidateSet can accept linguistically equivalent spellings that would select no case.
+$canonicalScenario = foreach ($name in @('all', 'transient', 'exhausted', 'non-sharing', 'writer-caller-acknowledgement')) {
+  if ([StringComparer]::OrdinalIgnoreCase.Equals($name, $Scenario)) { $name; break }
+}
+if (-not $canonicalScenario) { throw 'Unknown dispatch ledger sharing scenario.' }
+$Scenario = $canonicalScenario
+$writerOnly = $Scenario -ceq 'writer-caller-acknowledgement'
+if ($Mutant -and $writerOnly) {
   throw 'The writer acknowledgement scenario requires real sharing retries.'
 }
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
@@ -53,7 +60,7 @@ try {
   }
   Write-TestFile $module $source
   $logger = Join-Path $scripts 'log-event.ps1'
-  if (-not $Mutant -and $Scenario -in @('all', 'writer-caller-acknowledgement')) {
+  if (-not $Mutant -and ($writerOnly -or $Scenario -ceq 'all')) {
     # Invoke the real logger as a script, with the caller's default error preference.
     $ledger = Join-Path $root 'writer-acknowledgement-dispatch-log.jsonl'
     Write-TestFile $ledger "{`"kind`":`"dispatch`",`"issue`":1}`n"
@@ -78,7 +85,8 @@ try {
           Assert-Retry ($errors.Contains('ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED')) 'direct deploy-verified did not exhaust genuine sharing retries'
           $handle.Dispose(); $handle = $null
           Assert-Retry ([Linq.Enumerable]::SequenceEqual[byte]($prefix, [IO.File]::ReadAllBytes($ledger))) 'direct writer changed ledger bytes on refusal'
-          Assert-Retry ($code -ne 0 -and [string]::IsNullOrWhiteSpace($output)) "writer acknowledged refusal: exit=$code outputChars=$($output.Length) ledgerUnchanged=true"
+          $outputBytes = (Get-Item -LiteralPath $stdout).Length
+          Assert-Retry ($code -ne 0 -and $outputBytes -eq 0) "writer acknowledged refusal: exit=$code outputBytes=$outputBytes ledgerUnchanged=true"
           Write-Output "PASS direct writer exhausted exit=$code outputBytes=0 unchanged=true"
         } else {
           Assert-Retry ($code -eq 0 -and [string]::IsNullOrWhiteSpace($errors)) 'unblocked direct writer did not complete cleanly'
@@ -87,7 +95,7 @@ try {
           $row = $lines[-1] | ConvertFrom-Json -DateKind String
           Assert-Retry ($lines.Count -eq 2 -and $row.kind -ceq 'deploy-verified' -and $row.pr -eq 2 -and
             $row.note -ceq 'synthetic deploy proof' -and
-            [string]::Equals($lines[-1], $output.TrimEnd("`r", "`n"), [StringComparison]::Ordinal) -and
+            [string]::Equals($lines[-1] + [Environment]::NewLine, $output, [StringComparison]::Ordinal) -and
             [Linq.Enumerable]::SequenceEqual[byte]($prefix, [byte[]]($bytes[0..($prefix.Length-1)]))) 'direct acknowledgement did not match the single durable append'
           Write-Output 'PASS direct writer recovered persisted=1 outputMatchesDurableRow=true prefixUnchanged=true'
         }
@@ -100,7 +108,7 @@ try {
       }
     }
   }
-  if ($Scenario -ceq 'writer-caller-acknowledgement') { return }
+  if ($writerOnly) { return }
   $source = [IO.File]::ReadAllText($logger)
   $needle = '$bytes = [Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)'
   Assert-Retry ($source.Contains($needle)) 'logger observation seam absent'
