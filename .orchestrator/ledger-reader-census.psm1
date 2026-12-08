@@ -115,6 +115,9 @@ function Get-LedgerReaderCensus {
     if ($errors.Count) { return '' }
     return (@($tokens | Where-Object { $_.Kind -notin @('NewLine','Comment','EndOfInput') } | ForEach-Object { "$($_.Kind):$($_.Text)" }) -join "`n")
   }
+  function NormalizedSourceDigest([string]$Source) {
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Source.Replace("`r`n","`n"))))
+  }
   function ReaderPath($Node) {
     if ($Node -isnot [Management.Automation.Language.CommandAst]) { return $Node }
     $elements=$Node.CommandElements
@@ -763,6 +766,7 @@ function Open-OrchestrationLogAppendStream {
   $nonDispatchStreamValid=$false
   $streamNameLookup=$null
   $nativeMemoryBytesValid=$false
+  $landedExported=$false
   $guardImports=@{}
   $guardImportCalls=[Collections.Generic.HashSet[Management.Automation.Language.CommandAst]]::new()
   $valueGuardImports=@{}
@@ -823,6 +827,7 @@ function Assert-NonDispatchLedgerPath {
       if (@($values | Where-Object { $_ -isnot [Management.Automation.Language.StringConstantExpressionAst] }).Count -eq 0 -and 'Get-NonDispatchLedgerPath' -cin @($values | ForEach-Object Value)) { $valueExported=$true }
       if (@($values | Where-Object { $_ -isnot [Management.Automation.Language.StringConstantExpressionAst] }).Count -eq 0 -and 'Get-NonDispatchLedgerStream' -cin @($values | ForEach-Object Value)) { $streamExported=$true }
       if (@($values | Where-Object { $_ -isnot [Management.Automation.Language.StringConstantExpressionAst] }).Count -eq 0 -and 'Get-LedgerMemoryBytes' -cin @($values | ForEach-Object Value)) { $memoryExported=$true }
+      if (@($values | Where-Object { $_ -isnot [Management.Automation.Language.StringConstantExpressionAst] }).Count -eq 0 -and 'Find-DispatchLedgerRecordedLanding' -cin @($values | ForEach-Object Value)) { $landedExported=$true }
     }
     $nonDispatchGuardValid=$nonDispatchGuardValid -and $exported
   }
@@ -977,6 +982,50 @@ function ConvertFrom-LedgerMemoryText {
             [void]$guardImportCalls.Add($call)
             if (-not $valueGuardImports.ContainsKey($unit.path)) { $valueGuardImports[$unit.path]=$statement.Extent.EndOffset }
           }
+        }
+      }
+    }
+  }
+  # A typed borrower in the owner module does not prove any caller. Bind the
+  # logger's exact transaction tail to its selected path and tracked lock
+  # module. Neither the API name nor -Log dispatch makes -OutFile canonical.
+  $lockedLandedCall=$null
+  $lockDefinitions=@(foreach ($name in $functions.Keys) {
+    if (($name -split '[:\\]')[-1] -ieq 'Invoke-WithOrchestrationLogLock') { $functions[$name] }
+  })
+  $logger=@($units | Where-Object path -CEQ '.orchestrator/log-event.ps1')
+  if ($landedBorrowOpen -and $landedExported -and $appendFactoryOpen -and $lockDefinitions.Count -eq 1 -and
+      $lockDefinitions[0].unit.path -ceq '.orchestrator/orchestration-log-lock.psm1' -and
+      (NormalizedSourceDigest $lockDefinitions[0].unit.source) -ceq '8B722624A1DD0E799A872EEFFC09D9938AC0535C0FBD953D04CA2C73C3ED4D3E' -and
+      $logger.Count -eq 1) {
+    $unit=$logger[0]
+    $locks=@($unit.calls | Where-Object { $_.GetCommandName() -ceq 'Invoke-WithOrchestrationLogLock' })
+    $borrowers=@($unit.calls | Where-Object { (CommandName $_ $unit) -ceq 'find-dispatchledgerrecordedlanding' })
+    $pathAssignments=@($unit.assignments | Where-Object {
+      $_.Left -is [Management.Automation.Language.VariableExpressionAst] -and ($_.Left.VariablePath.UserPath -split ':')[-1] -in @('target','targetParent')
+    } | Sort-Object { $_.Extent.StartOffset })
+    $lockImports=@($unit.ast.EndBlock.Statements | Where-Object {
+      $_.Extent.Text -ceq 'Import-Module (Join-Path $PSScriptRoot "orchestration-log-lock.psm1") -Force -DisableNameChecking'
+    })
+    if ($locks.Count -eq 1 -and $borrowers.Count -eq 1 -and $pathAssignments.Count -eq 2 -and $lockImports.Count -eq 1 -and
+        $valueGuardImports.ContainsKey($unit.path) -and -not $aliasRebindings.ContainsKey($unit.path) -and (TerminalUnitTrap $unit)) {
+      $lock=$locks[0];$borrow=$borrowers[0];$elements=$lock.CommandElements;$body=$elements[-1]
+      if ($lock.Parent -is [Management.Automation.Language.PipelineAst] -and $lock.Parent.Parent -eq $unit.ast.EndBlock -and
+          -not $lock.Parent.Background -and $lock.Parent.PipelineElements.Count -eq 1 -and -not $lock.Redirections.Count -and
+          $lock.InvocationOperator -eq [Management.Automation.Language.TokenKind]::Unknown -and
+          $elements.Count -eq 7 -and $body -is [Management.Automation.Language.ScriptBlockExpressionAst] -and
+          (($elements[0..5] | ForEach-Object { $_.Extent.Text }) -join ' ') -ceq 'Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body' -and
+          $lockImports[0].Extent.EndOffset -lt $lock.Extent.StartOffset -and $valueGuardImports[$unit.path] -lt $lock.Extent.StartOffset -and
+          $pathAssignments[0].Parent -eq $unit.ast.EndBlock -and $pathAssignments[1].Parent -eq $unit.ast.EndBlock -and
+          $pathAssignments[1].Extent.EndOffset -lt $lock.Extent.StartOffset -and
+          $pathAssignments[0].Extent.Text -ceq '$target = if ($OutFile) { $OutFile } else { Join-Path $PSScriptRoot "$Log-log.jsonl" }' -and
+          $pathAssignments[1].Extent.Text -ceq '$targetParent = Split-Path -Parent ([IO.Path]::GetFullPath($target))') {
+        $statements=$body.ScriptBlock.EndBlock.Statements
+        if ($statements.Count -ge 3 -and $statements[-3].Extent.Text -ceq '$landed = $Kind -ceq ''landed''' -and
+            $statements[-2].Extent.Text -ceq '$stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target)) -ReadBeforeAppend:$landed' -and
+            (NormalizedSourceDigest $statements[-1].Extent.Text) -ceq 'BD8D85DEDFE111F85510AE744583184EFAB56ED6D3BF6B484645327F45D68763' -and
+            $borrow.Extent.StartOffset -gt $statements[-1].Extent.StartOffset -and $borrow.Extent.EndOffset -lt $statements[-1].Extent.EndOffset) {
+          $lockedLandedCall=$borrow
         }
       }
     }
@@ -1223,6 +1272,12 @@ function ConvertFrom-LedgerMemoryText {
         $owner=($null -ne $factoryOpen -and $node -eq $factoryOpen) -or $node -in $lockedFactoryOpens -or $appendOwner
       } elseif ($node -is [Management.Automation.Language.CommandAst]) {
         $name=CommandName $node $unit
+        if ($name -ceq 'find-dispatchledgerrecordedlanding') {
+          $bound=$null -ne $lockedLandedCall -and $node -eq $lockedLandedCall
+          $rows.Add([pscustomobject]@{path=$unit.path;line=$node.Extent.StartLineNumber;family=$name;role='path-forwarder'
+            authority=$(if ($bound) {'canonical-or-explicit-append-target'} else {'indeterminate'});owner=$bound;test=$unit.test;handled=$bound})
+          continue
+        }
         if ($name -in $contentNames) { $family='Get-Content';$role='reader' }
         elseif ($name -eq 'new-object' -and $node.Extent.Text -match '(?i)(System\.)?(IO\.)?(FileStream|StreamReader)') { $family=$Matches[3];$role='reader' }
         elseif ($name -match '^read-dispatch(ledger(snapshot|lines|bytes)|counthistory)$|^read-exactheadreviewhistory$') { $family='owner-api';$role='reader';$owner=$true }

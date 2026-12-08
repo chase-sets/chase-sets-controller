@@ -129,6 +129,53 @@ try {
   }
   $c=Get-LedgerReaderCensus -Root $root -SourceOverride @{'other.psm1'=$borrowedSource}
   Check (@($c.violations|Where-Object {$_.path -ceq 'other.psm1' -and $_.family -ceq 'StreamReader' -and -not $_.owner -and -not $_.handled}).Count -eq 1) 'borrowed handle outside owner module remains unresolved'
+  $loggerPath='.orchestrator/log-event.ps1'
+  $loggerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $PSScriptRoot) $loggerPath),[ref]$null,[ref]$null)
+  $lockCall=@($loggerAst.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('Invoke-WithOrchestrationLogLock ',[StringComparison]::Ordinal) })
+  Check ($lockCall.Count -eq 1) 'actual logger has one top-level writer lock'
+  $suffixStart=$lockCall[0].Extent.Text.IndexOf('  $landed = $Kind',[StringComparison]::Ordinal)
+  Check ($suffixStart -gt 0) 'actual lookup is in the writer lock tail'
+  $boundary=@($loggerAst.EndBlock.Statements | Where-Object {
+    $_.Extent.Text -cmatch '^(Import-Module .*?(?:dispatch-ledger-reader|orchestration-log-lock)\.psm1|\$(?:target|targetParent) = )'
+  } | ForEach-Object { $_.Extent.Text })
+  Check ($boundary.Count -eq 4) 'real logger import and target bindings'
+  $header=$lockCall[0].Extent.Text.Substring(0,$lockCall[0].Extent.Text.IndexOf('{')+1)
+  $logger=($boundary -join "`n")+"`n"+$header+"`n"+$lockCall[0].Extent.Text.Substring($suffixStart)
+  [IO.File]::WriteAllText((Join-Path $root $loggerPath),$logger)
+  & git -C $root add -- $loggerPath
+  if($LASTEXITCODE){throw 'logger fixture track failed'}
+  $moduleSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1'))
+  $lockSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'orchestration-log-lock.psm1'))
+  $lookup='dispatch-ledger-reader\Find-DispatchLedgerRecordedLanding $stream'
+  $lockCallText=$logger.Substring($logger.IndexOf($header,[StringComparison]::Ordinal))
+  $loggerCases=[ordered]@{
+    canonical=$logger
+    rebound=$logger.Replace("    if (`$landed) {","    `$stream = `$otherStream`n    if (`$landed) {")
+    wrongHandle=$logger.Replace($lookup,'dispatch-ledger-reader\Find-DispatchLedgerRecordedLanding $otherStream')
+    noLock=$logger.Replace($lockCallText,('& {'+$lockCallText.Substring($header.Length)))
+    wrongRoot=$logger.Replace('-Root $targetParent','-Root $otherParent')
+    wrongImport=$logger.Replace('orchestration-log-lock.psm1','other.psm1')
+    removedReaderImport=$logger.Replace($boundary[0],'# missing reader import')
+    changedTarget=$logger.Replace('if ($OutFile) { $OutFile }','if ($OutFile) { $Other }')
+  }
+  foreach($name in $loggerCases.Keys) {
+    $scan=Get-LedgerReaderCensus -Root $root -SourceOverride @{$path=$moduleSource;$appendPath=$lockSource;$loggerPath=$loggerCases[$name]}
+    $calls=@($scan.rows | Where-Object { $_.path -ceq $loggerPath -and $_.family -ceq 'find-dispatchledgerrecordedlanding' })
+    Check ($calls.Count -eq 1) "borrowed call inventoried: $name"
+    if($name -ceq 'canonical'){
+      Check ($calls[0].owner -and $calls[0].handled -and $calls[0].authority -ceq 'canonical-or-explicit-append-target') 'locked borrow has handle, not canonical path-only, authority'
+    }else{
+      Check ($loggerCases[$name] -cne $logger -and -not $calls[0].owner -and -not $calls[0].handled) "unsafe borrowed call remains unresolved: $name"
+    }
+  }
+  $unexported=$moduleSource.Replace(',Find-DispatchLedgerRecordedLanding','')
+  $changedLock=$lockSource.Replace('& $Body','$null = $Body')
+  Check ($unexported -cne $moduleSource -and $changedLock -cne $lockSource) 'dependency mutants are anchored'
+  foreach($overrides in @(@{$path=$unexported;$appendPath=$lockSource},@{$path=$moduleSource;$appendPath=$changedLock})) {
+    $scan=Get-LedgerReaderCensus -Root $root -SourceOverride $overrides
+    $calls=@($scan.violations | Where-Object { $_.path -ceq $loggerPath -and $_.family -ceq 'find-dispatchledgerrecordedlanding' })
+    Check ($calls.Count -eq 1 -and -not $calls[0].owner -and -not $calls[0].handled) 'bound call cannot borrow a changed lock body or missing export'
+  }
   # Execute only the extracted real factory against a private synthetic ledger.
   $ledger=Join-Path $root 'dispatch-log.jsonl'
   [IO.File]::WriteAllText($ledger,"one`n")
