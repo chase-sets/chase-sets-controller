@@ -189,6 +189,11 @@ function Set-CensusHandoffOptInMutation($Fixture, [ValidateSet('initial','handof
     'live-owner' { '$current=Get-HandoffOwnership' }
   }
   Set-CensusSourceMutation $Fixture $file $call "$call -SyntheticNoProductCensus"
+  if ($Site -cin @('handoff-before','handoff-after')) {
+    $refusal = 'throw "CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=$(Get-DispatchBlockingDiagnostics $ownership)"'
+    $tagged = $refusal.Replace('throw "', ('throw "SYNTHETIC_CENSUS_SITE={0} ' -f $Site))
+    Set-CensusSourceMutation $Fixture $file $refusal ('if($SyntheticNoProductCensus){' + $tagged + '}; ' + $refusal)
+  }
 }
 
 function Test-PlatformSeatRetainedIntegration([switch]$OtherBranch, [string]$Mutant='') {
@@ -223,17 +228,18 @@ function Test-PlatformSeatRetainedIntegration([switch]$OtherBranch, [string]$Mut
       'auth-complete' = @('$owner = Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher -ProductCensus', '$owner = Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher')
       'auth-complete-recheck' = @('[void](Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher -ProductCensus)', '[void](Get-RebaseAuthenticatedOwner $Obligation $Runtime $RecordPath Launcher)')
     }
+    $handoffSite = if ($Mutant -in @('handoff-before','handoff-after')) { $Mutant.ToLowerInvariant() }
     if ($authSites.ContainsKey($Mutant)) {
       Set-CensusSourceMutation $f 'landed-integration-evidence.psm1' $authSites[$Mutant][0] $authSites[$Mutant][1]
-    } elseif ($Mutant -in @('handoff-before','handoff-after')) {
-      Set-CensusHandoffOptInMutation $f $Mutant
+    } elseif ($handoffSite) {
+      Set-CensusHandoffOptInMutation $f $handoffSite
     }
     if ($Mutant) {
       $historyBefore = [IO.File]::ReadAllText($f.history)
       $refusal = $null
       try { $null = Invoke-CensusIntegration $f } catch { $refusal = $_.Exception.Message }
-      $expectedRefusal = if ($Mutant -cin @('handoff-before','handoff-after')) {
-        $refusal -ceq 'CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:platform-seat'
+      $expectedRefusal = if ($handoffSite) {
+        $refusal -ceq "SYNTHETIC_CENSUS_SITE=$handoffSite CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:platform-seat"
       } else { [bool]$refusal }
       Assert-CensusFixture ($expectedRefusal -and (Test-Path $owed) -and
         [IO.File]::ReadAllText($f.history) -ceq $historyBefore -and
