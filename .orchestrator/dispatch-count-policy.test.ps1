@@ -124,6 +124,18 @@ Case 'F1-canonical-non-authority-rows' {
     Assert-Policy ((Query).state -ceq 'UNKNOWN') "ambiguous history still refuses: $bad"
   }
 }
+Case 'F1-complete-prefix-with-torn-tail-is-not-authority' {
+  . $query -Library -RuntimeRoot $runtime
+  Seed 15
+  $complete=dispatch-ledger-reader\Read-DispatchCountHistory -Path $historyPath
+  $positive=Get-DispatchCountDecision $complete 908527 open clear
+  Assert-Policy ($positive.state -ceq 'DUE' -and $positive.dispatchCount -eq 15) 'complete positive did not reach the decision boundary'
+  [IO.File]::AppendAllText($historyPath,'{"kind":"landed","issue":908527')
+  $prefix=dispatch-ledger-reader\Read-DispatchCountHistory -Path $historyPath
+  Assert-Policy ($prefix.complete -and $prefix.partialTrailingRow -and $prefix.audit.parsedRows -eq 15) 'fixture did not capture a complete prefix with a torn tail'
+  $refused=Get-DispatchCountDecision $prefix 908527 open clear
+  Assert-Policy ($refused.state -ceq 'UNKNOWN' -and $refused.action -ceq 'NONE' -and $null -eq $refused.dispatchCount) "torn tail reached count authority: $($refused.state)/$($refused.action)"
+}
 }
 if (-not $RegressionOnly -or $RegressionOnly -ceq 'F2') {
 Case 'F2-query-and-writer-parse-outside-synthetic-lock' {

@@ -19,7 +19,8 @@ function Test-DispatchCountInteger($Value) {
 function Get-DispatchCountDecision($History, $Issue, [string]$CandidateState, [string]$Authority) {
   $result = [ordered]@{schemaVersion='dispatch-count-query/v1';issue=$Issue;state='UNKNOWN';action='NONE'
     reason='HISTORY_INVALID';dispatchCount=$null;decision=$null;finalReceiptIdentity=$null;applicationId=$null;requiresOrdinaryAdmission=$true}
-  if (-not (Test-DispatchCountInteger $Issue) -or $History.complete -isnot [bool] -or -not $History.complete) {
+  if (-not (Test-DispatchCountInteger $Issue) -or $History.complete -isnot [bool] -or -not $History.complete -or
+      $History.partialTrailingRow -isnot [bool] -or $History.partialTrailingRow) {
     return [pscustomobject]$result
   }
   $count=0; $landed=$false; $decision=$null; $finalIdentity=$null

@@ -19,6 +19,9 @@ function Test-DispatchLedgerConsumerCompatibility {
     [IO.File]::WriteAllLines($modulePath,$baselineSource,[Text.UTF8Encoding]::new($false))
     $baseline=Import-Module $modulePath -Force -PassThru -DisableNameChecking
     $before=& $baseline {param($p) Read-ExactHeadReviewHistory -Path $p} $path
+    # The old reader predates the tail flag. Only adapt this known LF-terminated fixture.
+    if (-not $text.EndsWith("`n", [StringComparison]::Ordinal)) { throw 'compatibility fixture is not LF-terminated' }
+    $before | Add-Member -NotePropertyName partialTrailingRow -NotePropertyValue $false
     Import-Module (Join-Path $RuntimeRoot 'review-head-contract.psm1') -Force -DisableNameChecking
     Import-Module (Join-Path $RuntimeRoot 'dispatch-ledger-reader.psm1') -Force -DisableNameChecking
     $exact=Read-ExactHeadReviewHistory -Path $path
