@@ -79,7 +79,6 @@ try {
         Assert-Retry ($writer.WaitForExit(90000)) "direct $phase writer exceeded bounded wait"
         $code = $writer.ExitCode
         $writer.Dispose(); $writer = $null
-        $output = [IO.File]::ReadAllText($stdout)
         $errors = [IO.File]::ReadAllText($stderr)
         if ($phase -ceq 'exhausted') {
           Assert-Retry ($errors.Contains('ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED')) 'direct deploy-verified did not exhaust genuine sharing retries'
@@ -93,9 +92,10 @@ try {
           $lines = [IO.File]::ReadAllLines($ledger)
           $bytes = [IO.File]::ReadAllBytes($ledger)
           $row = $lines[-1] | ConvertFrom-Json -DateKind String
+          $expectedOutput = [Text.UTF8Encoding]::new($false).GetBytes($lines[-1] + [Environment]::NewLine)
           Assert-Retry ($lines.Count -eq 2 -and $row.kind -ceq 'deploy-verified' -and $row.pr -eq 2 -and
             $row.note -ceq 'synthetic deploy proof' -and
-            [string]::Equals($lines[-1] + [Environment]::NewLine, $output, [StringComparison]::Ordinal) -and
+            [Linq.Enumerable]::SequenceEqual[byte]($expectedOutput, [IO.File]::ReadAllBytes($stdout)) -and
             [Linq.Enumerable]::SequenceEqual[byte]($prefix, [byte[]]($bytes[0..($prefix.Length-1)]))) 'direct acknowledgement did not match the single durable append'
           Write-Output 'PASS direct writer recovered persisted=1 outputMatchesDurableRow=true prefixUnchanged=true'
         }
