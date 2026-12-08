@@ -246,7 +246,13 @@ Test-Case 'checkpoint-store-invalid-and-identity-discard' {
     Assert-State $path 'invalid' 'CHECKPOINT_INVALID'
     Assert ((Publish-DispatchHistoryCheckpoint $path $history).published) 'invalid projection did not permit rebuild'
   }
-  foreach($bad in @('{broken',($valid.Replace('"complete":true','"complete":true,"complete":true')),($valid.Replace('"complete":true','"complete":true,"Complete":true')))){
+  foreach($bad in @(
+    '{broken',
+    ($valid.Replace('"complete":true','"complete":true,"complete":true')),
+    ($valid.Replace('"complete":true','"complete":true,"Complete":true')),
+    ($valid.Replace('"raw":','"ra\u00adw":')),
+    ($valid.Replace('"cursor":','"extraCursor":'))
+  )){
     [IO.File]::WriteAllText((Get-DispatchHistoryCheckpointPath $path),$bad)
     Assert-State $path 'invalid' 'CHECKPOINT_INVALID'
   }

@@ -37,9 +37,13 @@ function Get-DispatchHistoryCheckpointPath {
 function Assert-CheckpointKeys {
   param([System.Text.Json.JsonElement]$Element,[string[]]$Keys)
   if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'CHECKPOINT_OBJECT_REQUIRED' }
-  $names = @($Element.EnumerateObject() | ForEach-Object Name)
-  if ($names.Count -ne $Keys.Count) { throw 'CHECKPOINT_FIELDS_INVALID' }
-  foreach ($key in $Keys) { if ($key -cnotin $names) { throw 'CHECKPOINT_FIELDS_INVALID' } }
+  $count = 0
+  foreach ($property in $Element.EnumerateObject()) { $count++ }
+  if ($count -ne $Keys.Count) { throw 'CHECKPOINT_FIELDS_INVALID' }
+  $value = [System.Text.Json.JsonElement]::new()
+  foreach ($key in $Keys) {
+    if (-not $Element.TryGetProperty($key,[ref]$value)) { throw 'CHECKPOINT_FIELDS_INVALID' }
+  }
 }
 
 function Assert-CheckpointJsonNames {
