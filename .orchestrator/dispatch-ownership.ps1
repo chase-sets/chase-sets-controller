@@ -1664,7 +1664,12 @@ function Get-LiveDispatchOwnership(
         $containerResolved,
         [StringComparison]::OrdinalIgnoreCase
       )) {
-      if ($IncludeAttachedProduct) {
+      # A selected snapshot already owns Git identity. A seat it cannot
+      # identify cannot pass the attached proof; leave the Platform budget
+      # untouched. A positive snapshot still needs the full linked-seat proof.
+      if ($IncludeAttachedProduct -and (-not $useGitSnapshot -or
+          (-not $gitSnapshotFailed -and $gitSnapshot.ContainsKey($canonicalWorktree) -and
+          $gitSnapshot[$canonicalWorktree].status -ceq 'ok'))) {
         $attachedProduct = Get-AttachedProductCensusProof $canonicalWorktree $containerResolved $productBudget
       }
       if ($null -eq $attachedProduct) {

@@ -122,6 +122,22 @@ function Test-AttachedProductCensus {
   $fixture = New-CensusFixture (Join-Path $root 'attached product')
   $origin = 'https://github.com/chase-sets/chase-sets.git'
   [void](Invoke-CensusFixtureGit $fixture.main @('remote','add','origin',$origin))
+  $onlyPlatform = New-CensusFixtureOwner $fixture
+  Invoke-DeterministicBudget -Probe {
+    $readGit = ${function:Invoke-ProductCensusGit}
+    function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {
+      $Budget.watch.Charge(335)
+      & $readGit $Checkout $Arguments $Budget
+    }
+    foreach ($includeAttached in @($false, $true)) {
+      $platformOnly = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container `
+        -ProductCensus -IncludeAttachedProduct:$includeAttached
+      Assert-CensusFixture ($platformOnly.health.status -ceq 'ok' -and $platformOnly.activeLanes.Count -eq 0 -and
+        @($platformOnly.health.diagnostics | Where-Object code -CEQ 'worktree-outside-product-repository').Count -eq 1) `
+        "platform-only proof fits the shared deadline (include attached=$includeAttached; $(Get-DispatchBlockingDiagnostics $platformOnly))"
+    }
+  }
+  [IO.File]::Delete($onlyPlatform.path)
   $seat = Join-Path $fixture.parent 'attached-seat'
   [void](Invoke-CensusFixtureGit $fixture.main @('worktree','add','-q','-b','synthetic/attached',$seat,'HEAD'))
   $owner = New-CensusFixtureOwner $fixture $seat
@@ -151,6 +167,10 @@ function Test-AttachedProductCensus {
   $observed = Get-HandoffOwnership
   Assert-CensusFixture ($observed.activeLanes.Count -eq 1 -and $observed.activeLanes[0].launchId -ceq $owner.record.launchId) 'stock handoff retains the linked product owner'
   Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'both observations leave owner bytes unchanged'
+  $Repository = 'chase-sets/chase-sets-controller'
+  try { [void](Get-HandoffOwnership); throw 'expected nonproduct handoff refusal' }
+  catch { if ($_.Exception.Message -cnotmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:') { throw } }
+  $Repository = 'chase-sets/chase-sets'
 
   & {
     $readGit = ${function:Invoke-ProductCensusGit}
