@@ -304,6 +304,7 @@ function Test-F15AcknowledgementOnlyReconciliation{
   $obligation=New-SyntheticObligation $target $landedPr $landedHead $pr;$obligation.worktree=$obligation.worktree.ToUpperInvariant()
   Assert-True (-not[string]::Equals([string]$obligation.worktree,[string]$target.path,[StringComparison]::Ordinal)-and(Test-ConsumerSamePathForControl ([string]$obligation.worktree) ([string]$target.path))) 'F15 synthetic worktree spelling did not differ only in case'
   $owedPath=Join-Path $runtime "integration-owed-$pr-$($landedHead.Substring(0,12)).json";[IO.File]::WriteAllText($owedPath,($obligation|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false));$history=Join-Path $runtime 'history.jsonl'
+  [IO.File]::WriteAllText($history,'',[Text.UTF8Encoding]::new($false))
   & $consumer -Branch $target.branch -Worktree $target.path -RuntimeRoot $runtime -HistoryPath $history -NoPush|Out-Null
   $ackPath=@(Get-ChildItem -LiteralPath $runtime -Filter "integration-owed-ack-v2-$landedPr-$landedHead-$pr-*.json" -File)[0].FullName;$ack=Get-Content -LiteralPath $ackPath -Raw|ConvertFrom-Json -DateKind String
   Assert-True ($ack.schemaVersion-ceq'landed-integration-owed-ack/v2'-and[string]$ack.newBase-ceq[string]$obligation.newBase-and[string]$ack.worktree-ceq[string]$obligation.worktree-and[string]$ack.obligationIdentity-ceq(Get-SyntheticIdentity $obligation)) 'F15 consumer did not preserve the exact obligation serialization in v2'

@@ -1188,9 +1188,15 @@ $carrierBaselineBlobs=@{
   'lane-stall-watchdog.test.ps1'='fd0d28b18f1d5af3d17d6ee34442744696cb59e3'
   'interrupted-integration-test-support.ps1'='371e2aa2dcbdeb34b5568878c96811eea4ba99b1'
 }
+# Additional foundation assertions for torn STOP, torn duplicate and sealed duplicate replay.
+$watchdogHistoryProofKeys=@(
+  'proof:3f8173f345170e3f1d234aeffdd717406113d041bbfa4f034c359181cef2808a'
+  'proof:b4a94cf052c691a8be0775bdfa95ddeb9ba400ba4e0905a5e1cc5886f4c69225'
+  'proof:af988a71a101d9c6f7c7ae58ac4ec06d31b00345f0815c3ad91601a56928915f'
+)
 $carrierOwnerCounts=@{
   rebase=@{'rebase-foundation'=23;'rebase-historical'=1;'rebase-ordinary-live'=1;'rebase-ordinary-retry'=1;'rebase-successor'=1;'rebase-publication'=1;'rebase-amend'=1}
-  watchdog=@{'watchdog-foundation'=166;'watchdog-capacity'=5;'watchdog-historical'=1;'watchdog-ordinary'=1;'watchdog-successor'=1;'watchdog-no-escalation'=25
+  watchdog=@{'watchdog-foundation'=169;'watchdog-capacity'=5;'watchdog-historical'=1;'watchdog-ordinary'=1;'watchdog-successor'=1;'watchdog-no-escalation'=25
     'watchdog-host-hold-cases'=52;'watchdog-host-hold-mutants'=12
     'watchdog-policy-ac'=12;'watchdog-policy-protected'=1;'watchdog-policy-consumed'=2;'watchdog-policy-unlinked'=6
     'watchdog-policy-authentication'=32;'watchdog-policy-scalars'=13;'watchdog-policy-joins'=7;'watchdog-policy-legacy'=1
@@ -1262,6 +1268,9 @@ foreach($leaf in $carrierBaselineBlobs.Keys){
   if($leaf -cne 'interrupted-integration-test-support.ps1'){
     $suite=if($leaf -ceq 'rebase-integration.test.ps1'){'rebase'}else{'watchdog'}
     $expectedOwners=Get-HistoricalSuitePartOwners $suite $baseline
+    if($suite -ceq 'watchdog'){
+      foreach($key in $watchdogHistoryProofKeys){$expectedOwners.Add($key,'watchdog-foundation')}
+    }
     $owners=Get-HistoricalSuitePartOwners $suite $candidate
     $entries=@($owners.GetEnumerator())
     $parts=Get-SuiteExpectedParts (Join-Path $PSScriptRoot $leaf)
@@ -1270,6 +1279,11 @@ foreach($leaf in $carrierBaselineBlobs.Keys){
     foreach($part in $parts){Assert-Ci (@($entries|Where-Object Value -ceq $part).Count -eq $carrierOwnerCounts[$suite][$part]) "historical suite owner census changed: $part"}
     Refuses-Coverage { Assert-CarrierOwnerMap $entries[1..($entries.Count-1)] $expectedOwners $parts }
     Refuses-Coverage { Assert-CarrierOwnerMap (@($entries[0])+@($entries[0])+@($entries[2..($entries.Count-1)])) $expectedOwners $parts }
+    if($suite -ceq 'watchdog'){
+      foreach($key in $watchdogHistoryProofKeys){
+        Refuses-Coverage { Assert-CarrierOwnerMap @($entries|Where-Object Key -CNE $key) $expectedOwners $parts }
+      }
+    }
     if($suite -ceq 'watchdog'){Assert-Ci (@($entries|Where-Object Key -clike 'mutant:*').Count -eq 42) 'watchdog policy and host-hold mutant ownership census changed'}
     Write-Output "PASS $suite SuitePartOwners: keys=$($owners.Count); baseline ownership retained; dropped-key and duplicated-key mutants refused"
   }
@@ -1432,15 +1446,30 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
 }
 Write-Output 'PASS fixture-owned post-entry evidence distinguishes inventory, staging and helper failures without raw output; unavailable or unbound evidence stays unknown'
 
+function Assert-LargeHistoryBinding($Manifest,[string]$Identity,[string]$ExpectedSelectors) {
+  $items=@($Manifest.items|Where-Object identity -CEQ $Identity)
+  Assert-Ci ($items.Count -eq 1) "large history parent missing or duplicated: $Identity"
+  $item=$items[0]
+  Assert-Ci ($item.selector -ceq '-Part') "large history selector flag changed: $Identity"
+  Assert-Ci ((@($item.parts.name|Sort-Object) -join ',') -ceq $ExpectedSelectors) "large history part census changed: $Identity"
+  Assert-Ci ((@($item.ownership.parts|Sort-Object) -join ',') -ceq $ExpectedSelectors) "large history ownership census changed: $Identity"
+}
+
 foreach ($entry in @(
   @{name='dispatch-history-large.test.ps1'; selectors='claim,exact-head,owner,query'},
   @{name='checkpoint-large.test.ps1'; selectors='claim,first-append,second-append'}
 )) {
   $identity='test:'+$entry.name
-  $item=$manifest.items|Where-Object identity -CEQ $identity
   $selectors=@(Get-SuiteExpectedParts (Join-Path $PSScriptRoot $entry.name)|Sort-Object)
   Assert-Ci (($selectors -join ',') -ceq $entry.selectors) "large history selector census changed: $identity"
-  Assert-Ci ((@($item.parts.name|Sort-Object) -join ',') -ceq $entry.selectors) "large history part census changed: $identity"
+  Assert-LargeHistoryBinding $manifest $identity $entry.selectors
+  Refuses-Coverage {
+    $mutant=$manifest|ConvertTo-Json -Depth 80|ConvertFrom-Json -Depth 80
+    $test=$mutant.items|Where-Object identity -CEQ $identity
+    $test.ownership=$null
+    $test.selector='-Arm'
+    Assert-LargeHistoryBinding $mutant $identity $entry.selectors
+  }
   Refuses-Coverage {
     $omitted=$manifest|ConvertTo-Json -Depth 80|ConvertFrom-Json -Depth 80
     $omitted.items=@($omitted.items|Where-Object identity -CNE $identity)

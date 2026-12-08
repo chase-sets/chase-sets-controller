@@ -1092,6 +1092,14 @@
           ]
         },
         {
+          "offset": 444,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "  [IO.File]::WriteAllText((Join-Path $consumerRuntime 'history.jsonl'),'', [Text.UTF8Encoding]::new($false))"
+          ]
+        },
+        {
           "offset": 597,
           "remove": 1,
           "original": [
