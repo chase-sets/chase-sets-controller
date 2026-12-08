@@ -1146,7 +1146,8 @@ function Find-RecordedLanding([IO.FileStream]$Stream,[int]$Number,[string]$Head)
   } finally { $reader.Dispose() }
 }
 
-Invoke-WithOrchestrationLogLock -Root $targetParent -Body {
+# Escalate the lock helper's errors before the script can acknowledge an append.
+Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
   if (-not (Test-Path -LiteralPath $targetParent -PathType Container)) {
     throw "log target parent does not exist: $targetParent"
   }

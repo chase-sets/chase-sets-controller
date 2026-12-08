@@ -2,11 +2,14 @@
 param(
   [string]$Revision = '',
   [ValidateSet('', 'no-retry')][string]$Mutant = '',
-  [ValidateSet('all', 'transient', 'exhausted', 'non-sharing')][string]$Scenario = 'all',
+  [ValidateSet('all', 'transient', 'exhausted', 'non-sharing', 'writer-caller-acknowledgement')][string]$Scenario = 'all',
   [string]$EvidenceRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Mutant -and $Scenario -ceq 'writer-caller-acknowledgement') {
+  throw 'The writer acknowledgement scenario requires real sharing retries.'
+}
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('synthetic-8604-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
@@ -50,6 +53,54 @@ try {
   }
   Write-TestFile $module $source
   $logger = Join-Path $scripts 'log-event.ps1'
+  if (-not $Mutant -and $Scenario -in @('all', 'writer-caller-acknowledgement')) {
+    # Invoke the real logger as a script, with the caller's default error preference.
+    $ledger = Join-Path $root 'writer-acknowledgement-dispatch-log.jsonl'
+    Write-TestFile $ledger "{`"kind`":`"dispatch`",`"issue`":1}`n"
+    $prefix = [IO.File]::ReadAllBytes($ledger)
+    $command = "& '$($logger.Replace("'","''"))' -Log dispatch -Kind deploy-verified -Pr 2 -Note 'synthetic deploy proof' -OutFile '$($ledger.Replace("'","''"))' -NoBoard"
+    $handle = $null
+    $writer = $null
+    try {
+      $handle = [IO.File]::Open($ledger, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+      foreach ($phase in @('exhausted', 'recovered')) {
+        $stdout = Join-Path $EvidenceRoot "writer-$phase.out.log"
+        $stderr = Join-Path $EvidenceRoot "writer-$phase.err.log"
+        $writer = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru `
+          -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', ('"' + $command + '"')) `
+          -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        Assert-Retry ($writer.WaitForExit(90000)) "direct $phase writer exceeded bounded wait"
+        $code = $writer.ExitCode
+        $writer.Dispose(); $writer = $null
+        $output = [IO.File]::ReadAllText($stdout)
+        $errors = [IO.File]::ReadAllText($stderr)
+        if ($phase -ceq 'exhausted') {
+          Assert-Retry ($errors.Contains('ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED')) 'direct deploy-verified did not exhaust genuine sharing retries'
+          $handle.Dispose(); $handle = $null
+          Assert-Retry ([Linq.Enumerable]::SequenceEqual[byte]($prefix, [IO.File]::ReadAllBytes($ledger))) 'direct writer changed ledger bytes on refusal'
+          Assert-Retry ($code -ne 0 -and [string]::IsNullOrWhiteSpace($output)) "writer acknowledged refusal: exit=$code outputChars=$($output.Length) ledgerUnchanged=true"
+          Write-Output "PASS direct writer exhausted exit=$code outputBytes=0 unchanged=true"
+        } else {
+          Assert-Retry ($code -eq 0 -and [string]::IsNullOrWhiteSpace($errors)) 'unblocked direct writer did not complete cleanly'
+          $lines = [IO.File]::ReadAllLines($ledger)
+          $bytes = [IO.File]::ReadAllBytes($ledger)
+          $row = $lines[-1] | ConvertFrom-Json -DateKind String
+          Assert-Retry ($lines.Count -eq 2 -and $row.kind -ceq 'deploy-verified' -and $row.pr -eq 2 -and
+            $row.note -ceq 'synthetic deploy proof' -and
+            [string]::Equals($lines[-1], $output.TrimEnd("`r", "`n"), [StringComparison]::Ordinal) -and
+            [Linq.Enumerable]::SequenceEqual[byte]($prefix, [byte[]]($bytes[0..($prefix.Length-1)]))) 'direct acknowledgement did not match the single durable append'
+          Write-Output 'PASS direct writer recovered persisted=1 outputMatchesDurableRow=true prefixUnchanged=true'
+        }
+      }
+    } finally {
+      if ($handle) { $handle.Dispose() }
+      if ($writer) {
+        if (-not $writer.HasExited -and -not $writer.WaitForExit(45000)) { $writer.Kill($true); $writer.WaitForExit() }
+        $writer.Dispose()
+      }
+    }
+  }
+  if ($Scenario -ceq 'writer-caller-acknowledgement') { return }
   $source = [IO.File]::ReadAllText($logger)
   $needle = '$bytes = [Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)'
   Assert-Retry ($source.Contains($needle)) 'logger observation seam absent'
