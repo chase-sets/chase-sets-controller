@@ -99,8 +99,8 @@ function Get-RebaseProcessChain {
     $seen.Add($id,$start)
     $chain.Add([pscustomobject]@{id=$id;start=$start})
     $id = [int]$rows[0].ParentProcessId
-    # A parent may have exited. It cannot be used as authority beyond this point.
-    if ($id -gt 0 -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { break }
+    # An unseen parent may have exited. A repeated PID must pass the identity check above.
+    if ($id -gt 0 -and -not $seen.ContainsKey($id) -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { break }
   }
   return @($chain)
 }

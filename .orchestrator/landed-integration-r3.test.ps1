@@ -475,11 +475,16 @@ function Test-8103ReusedParentEndsChain {
         $next=if($Filter -ceq "ProcessId = $PID" -and $script:case -cne 'self'){2147482000}else{$PID}
         [pscustomobject]@{ParentProcessId=$next}
       }
+      function script:Get-Process($Id,$ErrorAction) {
+        if (($script:case -ceq 'vanished' -and $Id -eq $PID) -or
+            ($script:case -ceq 'unseen-exited' -and $Id -eq 2147482000)) { return }
+        [pscustomobject]@{Id=$Id}
+      }
       function script:Get-DispatchProcessStartIdentity($ProcessId) {
         if($ProcessId -ne $PID -and $script:case -cne 'equal'){return '2026-09-12T00:00:00Z'}
         if($ProcessId -eq $PID){
           $script:selfReads++
-          if($script:selfReads -gt 1 -and $script:case -ceq 'unreadable'){return $null}
+          if($script:selfReads -gt 1 -and $script:case -cin @('unreadable','vanished')){return $null}
           if($script:selfReads -gt 1 -and $script:case -ceq 'changed'){return '2026-09-12T00:00:02Z'}
         }
         '2026-09-12T00:00:01Z'
@@ -487,12 +492,20 @@ function Test-8103ReusedParentEndsChain {
       $script:case='reused';$script:selfReads=0
       $chain=@(Get-RebaseProcessChain)
       if($chain.Count-ne2-or$chain[0].id-ne$PID-or$chain[1].id-ne2147482000-or$script:selfReads-ne2){throw 'synthetic repeated reused PID did not retain only the exact two-link prefix'}
-      foreach($case in @('self','equal','changed','unreadable')){
+      foreach($case in @('self','equal','changed','unreadable','vanished')){
         $script:case=$case;$script:selfReads=0
         $denial=$null;try{Get-RebaseProcessChain}catch{$denial=$_.Exception.Message}
         if($denial-cne'OWED_REBASE_OWNER_UNAUTHORIZED: process cycle'){throw "synthetic repeated PID $case not refused: $denial"}
       }
-      Write-Output 'EVIDENCE 8103 reused-parent-ends-chain synthetic=true reusedParent=chain-ends-at-observer repeatedReuse=exact-prefix selfCycle=refused equalTime=refused changedIdentity=refused unreadableRepeat=refused unreadableSelf=refused'
+      $script:selfReads=0
+      $denial=$null
+      try { Get-RebaseAuthenticatedOwner @{branch='synthetic/repeated-pid'} 'synthetic-unit-runtime' '' Child }
+      catch { $denial=$_.Exception.Message }
+      if($denial-cne'OWED_REBASE_OWNER_UNAUTHORIZED: process cycle'){throw "synthetic disappeared repeat reached child authentication: $denial"}
+      $script:case='unseen-exited';$script:selfReads=0
+      $chain=@(Get-RebaseProcessChain)
+      if($chain.Count-ne1-or$chain[0].id-ne$PID){throw 'synthetic unseen exited parent did not stop at the observer'}
+      Write-Output 'EVIDENCE 8103 reused-parent-ends-chain synthetic=true reusedParent=chain-ends-at-observer repeatedReuse=exact-prefix selfCycle=refused equalTime=refused changedIdentity=refused unreadableRepeat=refused vanishedRepeat=refused childAuth=refused unseenExited=prefix unreadableSelf=refused'
     }
   } finally { Remove-Module $module; Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking }
 }
