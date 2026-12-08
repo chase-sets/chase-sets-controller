@@ -46,7 +46,7 @@ $script:MutantEdits = @{
   'module-dir-selector' = @(New-LockEdit 'orchestration-log-lock.psm1' $script:Selector '  if ($canonical -ceq $PSScriptRoot.TrimEnd(''\'', ''/'').ToLowerInvariant()) { return "Global\ChaseSetsOrchLog" } # MUTANT module-dir-selector')
   'leaf-selector' = @(New-LockEdit 'orchestration-log-lock.psm1' $script:Selector '  if ([IO.Path]::GetFileName($canonical) -ceq ''.orchestrator'') { return "Global\ChaseSetsOrchLog" } # MUTANT leaf-selector')
   'root-from-scriptroot' = @(
-    New-LockEdit 'log-event.ps1' 'Invoke-WithOrchestrationLogLock -Root $targetParent -Body {' 'Invoke-WithOrchestrationLogLock -Root $PSScriptRoot -Body { # MUTANT root-from-scriptroot'
+    New-LockEdit 'log-event.ps1' 'Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {' 'Invoke-WithOrchestrationLogLock -Root $PSScriptRoot -ErrorAction Stop -Body { # MUTANT root-from-scriptroot'
     New-LockEdit 'cost-harvest.ps1' 'Invoke-WithOrchestrationLogLock -Root $ledgerRoot -Body {' 'Invoke-WithOrchestrationLogLock -Root $PSScriptRoot -Body { # MUTANT root-from-scriptroot'
   )
   # Resolves a relative ledger against the process directory instead of the

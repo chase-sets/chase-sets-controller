@@ -123,6 +123,10 @@ function Invoke-ProductCensusEvaluation([scriptblock]$Evaluate, [int]$DeadlineMs
 }
 
 function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budget) {
+  Invoke-ProductCensusGitCore $Checkout $Arguments $Budget
+}
+
+function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $Budget, [string]$RosterSeat) {
   if ($Budget.watch.ElapsedMilliseconds -ge $Budget.deadline) { throw 'git-deadline' }
   foreach ($name in [Environment]::GetEnvironmentVariables().Keys) {
     if ([string]$name -match '^(GIT_DIR|GIT_COMMON_DIR|GIT_CONFIG_.*)$') { throw 'git-environment' }
@@ -136,22 +140,53 @@ function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budge
   # inside this metered wait (#8594). The caller's own Git keeps its trace.
   foreach ($name in @($start.Environment.Keys)) { if ($name -like 'GIT_TRACE2*') { [void]$start.Environment.Remove($name) } }
   $process = [Diagnostics.Process]::Start($start)
+  $standardOut = $null; $standardErr = $null
   try {
-    # ReadBlockAsync stops at EOF or the fixed bound. Excess output cannot grow
-    # memory or become proof; a blocked pipe is covered by the same deadline.
-    $stdout = [char[]]::new(65537); $stderr = [char[]]::new(65537)
-    $outRead = $process.StandardOutput.ReadBlockAsync($stdout,0,$stdout.Length)
-    $errRead = $process.StandardError.ReadBlockAsync($stderr,0,$stderr.Length)
+    $standardOut = $process.StandardOutput; $standardErr = $process.StandardError
+    $stderr = [char[]]::new(65537)
+    $errRead = $standardErr.ReadBlockAsync($stderr,0,$stderr.Length)
+    $rosterRefusal = $null
+    if ($RosterSeat) {
+      $captureReads = @($errRead); $captureBounds = @($stderr.Length)
+      try { $proof = Read-ProductCensusAttachedRoster $standardOut $RosterSeat $Budget }
+      catch {
+        if ($_.Exception.Message -cnotin @('git-roster','git-output-bound')) { throw }
+        $rosterRefusal = $_
+        # A grammar refusal is already final. Drain to EOF under the same
+        # deadline before waiting for Git to exit; don't abandon a live writer.
+        $discard = [char[]]::new(4096)
+        while ((Read-ProductCensusGitChunk $standardOut $discard $Budget) -gt 0) {}
+      }
+    } else {
+      $stdout = [char[]]::new(65537)
+      $outRead = $standardOut.ReadBlockAsync($stdout,0,$stdout.Length)
+      $captureReads = @($outRead,$errRead); $captureBounds = @($stdout.Length,$stderr.Length)
+    }
     $remaining = [Math]::Max(0, $Budget.deadline - $Budget.watch.ElapsedMilliseconds)
     if (-not $process.WaitForExit([int]$remaining)) { throw 'git-deadline' }
-    $outCount = $outRead.GetAwaiter().GetResult(); $errCount = $errRead.GetAwaiter().GetResult()
-    if ($outCount -eq $stdout.Length -or $errCount -eq $stderr.Length) { throw 'git-output-bound' }
+    # A producer can exit while an inherited pipe writer is still open.
+    Wait-ProductCensusGitCaptures $captureReads $Budget
+    $errCount = $errRead.GetAwaiter().GetResult()
+    if ($null -eq $rosterRefusal -and $errCount -eq $stderr.Length) { throw 'git-output-bound' }
+    if (-not $RosterSeat) {
+      $outCount = $outRead.GetAwaiter().GetResult()
+      if ($outCount -eq $stdout.Length) { throw 'git-output-bound' }
+    }
     if ($Budget.watch.ElapsedMilliseconds -ge $Budget.deadline) { throw 'git-deadline' }
+    if ($null -ne $rosterRefusal) { throw $rosterRefusal }
+    if ($RosterSeat) { return [pscustomobject]@{ exitCode=$process.ExitCode; proof=$proof } }
     return [pscustomobject]@{ exitCode=$process.ExitCode; text=[string]::new($stdout,0,$outCount).TrimEnd("`r","`n") }
   } finally {
     if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+    if ($null -ne $standardOut) { $standardOut.Dispose() }
+    if ($null -ne $standardErr) { $standardErr.Dispose() }
     $process.Dispose()
   }
+}
+
+function Wait-ProductCensusGitCaptures([Threading.Tasks.Task[]]$Reads, $Budget) {
+  $remaining = $Budget.deadline - $Budget.watch.ElapsedMilliseconds
+  if ($remaining -le 0 -or -not [Threading.Tasks.Task]::WaitAll($Reads,[int]$remaining)) { throw 'git-deadline' }
 }
 
 function Resolve-ProductCensusGitPath([string]$Checkout, [string]$Path) {
@@ -172,6 +207,59 @@ function Get-ProductCensusRepository([string]$Checkout, $Budget) {
   }
 }
 
+function Read-ProductCensusGitChunk([IO.TextReader]$Reader, [char[]]$Chars, $Budget) {
+  $remaining = $Budget.deadline - $Budget.watch.ElapsedMilliseconds
+  if ($remaining -le 0) { throw 'git-deadline' }
+  $read = $Reader.ReadBlockAsync($Chars, 0, $Chars.Length)
+  if (-not $read.Wait([int]$remaining)) { throw 'git-deadline' }
+  return $read.GetAwaiter().GetResult()
+}
+
+function Read-ProductCensusAttachedRoster([IO.TextReader]$Reader, [string]$Worktree, $Budget) {
+  # Retain only a bounded record and the exact match. Still consume and validate
+  # the complete NUL-delimited snapshot so a later duplicate or torn row refuses.
+  $chars = [char[]]::new(4096)
+  $separator = [string][char]0
+  $boundary = $separator + $separator
+  $carry = ''
+  $proof = $null
+  $sawRecord = $false
+  while ($true) {
+    $count = Read-ProductCensusGitChunk $Reader $chars $Budget
+    if ($count -eq 0) { break }
+    $chunk = $carry + [string]::new($chars, 0, $count)
+    $offset = 0
+    while (($end = $chunk.IndexOf($boundary, $offset, [StringComparison]::Ordinal)) -ge 0) {
+      if ($end - $offset -gt 65536) { throw 'git-output-bound' }
+      $row = $chunk.Substring($offset, $end - $offset)
+      $offset = $end + $boundary.Length
+      $sawRecord = $true
+      $fields = $row.Split([char]0)
+      if ($fields.Count -lt 3 -or $fields[0] -cnotmatch '^worktree (.+)$') { throw 'git-roster' }
+      $registered = $Matches[1]
+      if (-not [IO.Path]::IsPathFullyQualified($registered) -or $fields[1] -cnotmatch '^HEAD ([a-f0-9]{40})$') { throw 'git-roster' }
+      $head = $Matches[1]
+      $branch = if ($fields[2] -cmatch '^branch refs/heads/(\S+)$') { $Matches[1] }
+        elseif ($fields[2] -cne 'detached') { throw 'git-roster' } else { '' }
+      $prunable = $false
+      $locked = $false
+      foreach ($marker in @($fields | Select-Object -Skip 3)) {
+        if (-not $prunable -and $marker -cmatch '\Aprunable(?: [\s\S]+)?\z') { $prunable = $true }
+        elseif (-not $locked -and $marker -cmatch '\Alocked(?: [\s\S]+)?\z') { $locked = $true }
+        else { throw 'git-roster' }
+      }
+      if (-not (Test-DispatchSameCanonicalPath $registered $Worktree)) { continue }
+      if ($null -ne $proof -or $prunable) { throw 'git-roster' }
+      $proof = [pscustomobject]@{ head=$head; branch=$branch }
+    }
+    $carry = $chunk.Substring($offset)
+    if ($carry.Length -gt 65536 -and ($carry.Length -ne 65537 -or
+        -not $carry.EndsWith($separator, [StringComparison]::Ordinal))) { throw 'git-output-bound' }
+  }
+  if (-not $sawRecord -or $carry.Length) { throw 'git-roster' }
+  return $proof
+}
+
 function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoot, $Budget) {
   try {
     if (Test-Path Env:GIT_WORK_TREE) { throw 'git-environment' }
@@ -183,32 +271,9 @@ function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoo
     if ($origin.exitCode -ne 0 -or $origin.text -notmatch '\A(?:https://github\.com/|git@github\.com:)chase-sets/chase-sets(?:\.git)?\z') {
       return $null
     }
-    $roster = Invoke-ProductCensusGit $main @('worktree','list','--porcelain','-z') $Budget
-    $separator = [string][char]0
-    $boundary = $separator + $separator
-    if ($roster.exitCode -ne 0 -or -not $roster.text.EndsWith($boundary, [StringComparison]::Ordinal)) { return $null }
-    $rows = $roster.text.Substring(0, $roster.text.Length - 2).Split([string[]]@($boundary), [StringSplitOptions]::None)
-    $proof = $null
-    foreach ($row in $rows) {
-      $fields = $row.Split([char]0)
-      if ($fields.Count -lt 3 -or $fields[0] -cnotmatch '^worktree (.+)$') { return $null }
-      $registered = $Matches[1]
-      if (-not [IO.Path]::IsPathFullyQualified($registered) -or $fields[1] -cnotmatch '^HEAD ([a-f0-9]{40})$') { return $null }
-      $head = $Matches[1]
-      $branch = if ($fields[2] -cmatch '^branch refs/heads/(\S+)$') { $Matches[1] }
-        elseif ($fields[2] -cne 'detached') { return $null } else { '' }
-      $prunable = $false
-      $locked = $false
-      foreach ($marker in @($fields | Select-Object -Skip 3)) {
-        if (-not $prunable -and $marker -cmatch '\Aprunable(?: [\s\S]+)?\z') { $prunable = $true }
-        elseif (-not $locked -and $marker -cmatch '\Alocked(?: [\s\S]+)?\z') { $locked = $true }
-        else { return $null }
-      }
-      if (-not (Test-DispatchSameCanonicalPath $registered $Worktree)) { continue }
-      if ($null -ne $proof -or $prunable) { return $null }
-      $proof = [pscustomobject]@{ head=$head; branch=$branch }
-    }
-    if ($null -eq $proof) { return $null }
+    $roster = Invoke-ProductCensusGitCore $main @('worktree','list','--porcelain','-z') $Budget $Worktree
+    $proof = $roster.proof
+    if ($roster.exitCode -ne 0 -or $null -eq $proof) { return $null }
     $seat = Get-ProductCensusRepository $Worktree $Budget
     if (-not (Test-DispatchSameCanonicalPath $seat.topLevel $Worktree) -or
         -not (Test-DispatchSameCanonicalPath $seat.commonDir $anchor.commonDir) -or

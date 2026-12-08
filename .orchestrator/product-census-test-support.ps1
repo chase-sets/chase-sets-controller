@@ -107,7 +107,7 @@ function New-DeterministicBudgetMeter {
     # it is still in the set WaitAny wakes on. A reader at EOF leaves the set.
     while ($true) {
       $pending = [Threading.Tasks.Task[]]@(@($exit) + @($Reads | Where-Object { -not $_.IsCompleted }))
-      if ($exit.IsCompleted -or @(0,1 | Where-Object { $Reads[$_].IsCompletedSuccessfully -and $Reads[$_].Result -eq $Bounds[$_] }).Count) { break }
+      if ($exit.IsCompleted -or @(0..($Reads.Count-1) | Where-Object { $Reads[$_].IsCompletedSuccessfully -and $Reads[$_].Result -eq $Bounds[$_] }).Count) { break }
       [void][Threading.Tasks.Task]::WaitAny($pending)
     }
     if (-not $Process.HasExited) { $this.reaps.Add([pscustomobject]@{ tree = @(Stop-CensusFixtureGitTree $Process) }) }
@@ -141,7 +141,7 @@ function Stop-CensusFixtureGitTree($Process) {
 function ConvertTo-DeterministicBudgetSubject([string]$Source) {
   $clock = '[Diagnostics.Stopwatch]::new()'; $wait = '$process.WaitForExit([int]$remaining)'
   $resolverClock = '[Diagnostics.Stopwatch]::StartNew()'
-  $meteredWait = '$deterministicBudgetMeter.WaitForProcess($process,@($outRead,$errRead),@($stdout.Length,$stderr.Length))'
+  $meteredWait = '$deterministicBudgetMeter.WaitForProcess($process,$captureReads,$captureBounds)'
   Assert-CensusFixture (([regex]::Matches($Source,[regex]::Escape($clock))).Count -eq 1 -and
     ([regex]::Matches($Source,[regex]::Escape($resolverClock))).Count -eq 1 -and
     ([regex]::Matches($Source,[regex]::Escape($wait))).Count -eq 1) 'deterministic meter replaces exactly the two budget clocks and the one budget wait'
@@ -488,7 +488,7 @@ function Test-CensusGitOutputBound {
 # reap. A wait that blocks with a full capture unread never wakes for real Git:
 # the observer records it as stranded and only then exits the synthetic Git, so
 # the control fails instead of hanging.
-function Invoke-CensusGitWaitSchedule([string]$Kind, [string]$Stream, [string]$Point) {
+function Invoke-CensusGitWaitSchedule([string]$Kind, [string]$Stream, [string]$Point, [switch]$StreamedStdout) {
   if (-not ('CensusGitWaitSchedule' -as [type])) {
     Add-Type -TypeDefinition @'
 using System.Threading;
@@ -553,7 +553,10 @@ public sealed class CensusGitWaitSchedule {
   $count = switch ($Kind) { 'full' { $bound } 'eof' { $bound - 1 } 'exit' { -1 } }
   $meter = New-DeterministicBudgetMeter
   $schedule = [CensusGitWaitSchedule]::new([int]($Stream -ceq 'stderr'), $Point, $count, $bound)
-  try { $returned = $meter.WaitForProcess($schedule, $schedule.Reads, @($bound,$bound)) }
+  try {
+    if ($StreamedStdout) { $returned = $meter.WaitForProcess($schedule, @($schedule.Reads[1]), @($bound)) }
+    else { $returned = $meter.WaitForProcess($schedule, $schedule.Reads, @($bound,$bound)) }
+  }
   finally { $schedule.Release() }
   [pscustomobject]@{ returned=$returned; stranded=$schedule.Stranded; reaped=$schedule.Reaped; reaps=$meter.reaps.Count; waits=$meter.processWaits }
 }
@@ -570,5 +573,59 @@ function Test-CensusGitWaitSchedule {
       }
     }
     Write-Output "CONTROL census-git-wait-schedule/$kind PASS reaps=$([int]$reap) stranded=False legs=$($legs -join ',')"
+    $streamed = Invoke-CensusGitWaitSchedule $kind 'stderr' 'check' -StreamedStdout
+    Assert-CensusFixture ($streamed.returned -eq $true -and -not $streamed.stranded -and
+      $streamed.reaps -eq [int]$reap -and $streamed.waits -eq 1) "census-git-wait-schedule/$kind streamed stdout"
   }
+}
+
+function Test-CensusGitStreamSettlement {
+  # No native process: the real core must reach its ordinary exit wait only
+  # after it has drained a malformed stream. A premature abort is observable.
+  $tokens=$null; $errors=$null
+  $ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'dispatch-ownership.ps1'), [ref]$tokens, [ref]$errors)
+  $definitions = @($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -ceq 'Invoke-ProductCensusGitCore'}, $false))
+  Assert-CensusFixture ($errors.Count -eq 0 -and $definitions.Count -eq 1) 'unique real Git core for stream settlement'
+  $source = $definitions[0].Extent.Text
+  $start = '[Diagnostics.Process]::Start($start)'
+  Assert-CensusFixture ([regex]::Matches($source,[regex]::Escape($start)).Count -eq 1) 'one inert Git process substitution'
+  . ([scriptblock]::Create($source.Replace($start,'$fixtureProcess')))
+  $nul = [string][char]0
+  $malformed = 'junk' + $nul + $nul + ('x' * 9000)
+  $valid = "worktree $PSScriptRoot" + $nul + 'HEAD ' + ('a' * 40) + $nul + 'detached' + $nul + $nul
+  $fullError = 'x' * 65537
+  foreach ($case in @(
+    @{stdout=$malformed;stderr='';reason='git-roster'},
+    @{stdout=$malformed;stderr=$fullError;reason='git-roster'},
+    @{stdout=$valid;stderr=$fullError;reason='git-output-bound'}
+  )) {
+    $fixtureProcess = [pscustomobject]@{
+      StandardOutput=[IO.StringReader]::new($case.stdout); StandardError=[IO.StringReader]::new($case.stderr)
+      HasExited=$false; ExitCode=0; waits=0; disposed=$false
+    }
+    $fixtureProcess | Add-Member ScriptMethod WaitForExit {
+      param($remaining)
+      $this.waits++
+      $this.HasExited = $remaining -gt 0 -and $this.StandardOutput.Peek() -eq -1
+      return $this.HasExited
+    }
+    $fixtureProcess | Add-Member ScriptMethod Kill { throw 'fixture observed an abort before ordinary exit' }
+    $fixtureProcess | Add-Member ScriptMethod Dispose { $this.disposed=$true }
+    $refused = $null
+    try { [void](Invoke-ProductCensusGitCore $PSScriptRoot @('worktree','list','--porcelain','-z') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000} $PSScriptRoot) }
+    catch { $refused=$_.Exception.Message }
+    Assert-CensusFixture ($refused -ceq $case.reason -and $fixtureProcess.HasExited -and $fixtureProcess.waits -eq 1 -and $fixtureProcess.disposed) `
+      "settled roster refusal expected=$($case.reason) actual=$refused stderr=$($case.stderr.Length)"
+  }
+
+  $pending = [Threading.Tasks.TaskCompletionSource[bool]]::new()
+  $refused = $null
+  try { Wait-ProductCensusGitCaptures @([Threading.Tasks.Task]::CompletedTask,$pending.Task) @{watch=@{ElapsedMilliseconds=4900L};deadline=5000} }
+  catch { $refused=$_.Exception.Message }
+  finally { [void]$pending.TrySetResult($true) }
+  Assert-CensusFixture ($refused -ceq 'git-deadline') 'an open pipe after process exit retains only the remainder of the Git deadline'
+  Wait-ProductCensusGitCaptures @([Threading.Tasks.Task]::CompletedTask,$pending.Task) @{watch=@{ElapsedMilliseconds=4900L};deadline=5000}
+  Write-Output 'CONTROL census-git-stream-settlement PASS invalid roster drained, pending capture refused, complete captures accepted'
 }
