@@ -16,7 +16,7 @@ function ConvertTo-CheckpointJson {
 function ConvertFrom-CheckpointProjectionJson {
   param([string]$Raw)
   # Match the sole owner's PowerShell numeric and top-level array semantics.
-  $value = $Raw | ConvertFrom-Json -DateKind String -ErrorAction Stop
+  $value = ConvertFrom-Json -InputObject $Raw -DateKind String -ErrorAction Stop
   return ,$value
 }
 
@@ -144,26 +144,27 @@ function Assert-CheckpointEnvelope {
     $line = Get-CheckpointInteger ($row.GetProperty('line'))
     if ($line -le $prior -or $line -gt $lines) { throw 'CHECKPOINT_LINE_INVALID' }
     $prior = $line
+    $byteLength = Get-CheckpointInteger ($row.GetProperty('byteLength'))
+    if ($byteLength -gt $remaining) { throw 'CHECKPOINT_RAW_IDENTITY_INVALID' }
+    $remaining -= $byteLength
+    $rowToken = $null
+    if ($null -ne $ValidatedRowTokens -or ($null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count)) {
+      $rowToken = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($row.GetRawText())))
+    }
+    # Only the same encoded row at the same ordinal can reuse its raw and
+    # value checks from this observation. Envelope, line, byte bounds and
+    # canonical prefix still apply. Hydration never takes this shortcut.
+    if ($null -eq $ValidatedRows -and $null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count -and
+        [string]::Equals($PriorRowTokens[$ordinal],$rowToken,[StringComparison]::Ordinal)) { continue }
     foreach ($field in @('raw','rawSha256')) {
       if ($row.GetProperty($field).ValueKind -ne [System.Text.Json.JsonValueKind]::String) { throw 'CHECKPOINT_ROW_STRING_INVALID' }
     }
     $raw = $row.GetProperty('raw').GetString()
     if ([string]::IsNullOrWhiteSpace($raw) -or $raw.Contains("`n") -or $raw.Contains("`r")) { throw 'CHECKPOINT_RAW_INVALID' }
     $rawBytes = $utf8.GetBytes($raw)
-    $byteLength = Get-CheckpointInteger ($row.GetProperty('byteLength'))
     $rawHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rawBytes)).ToLowerInvariant()
     if ($byteLength -ne $rawBytes.Length -or
-        -not [string]::Equals($row.GetProperty('rawSha256').GetString(),$rawHash,[StringComparison]::Ordinal) -or
-        $byteLength -gt $remaining) { throw 'CHECKPOINT_RAW_IDENTITY_INVALID' }
-    $remaining -= $byteLength
-    $rowToken = $null
-    if ($null -ne $ValidatedRowTokens -or ($null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count)) {
-      $rowToken = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($row.GetRawText())))
-    }
-    # Only the same encoded row at the same ordinal can reuse this observation's
-    # value check. Envelope, line, byte bounds and canonical prefix still apply.
-    if ($null -eq $ValidatedRows -and $null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count -and
-        [string]::Equals($PriorRowTokens[$ordinal],$rowToken,[StringComparison]::Ordinal)) { continue }
+        -not [string]::Equals($row.GetProperty('rawSha256').GetString(),$rawHash,[StringComparison]::Ordinal)) { throw 'CHECKPOINT_RAW_IDENTITY_INVALID' }
     # Generic JSON equivalence checks the untrusted stored value against raw;
     # this is not a ledger read, line splitter, or dispatch reducer.
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = 1024

@@ -361,18 +361,33 @@ Test-Case 'checkpoint-store-publication-revalidates-changed-projection' {
   $before=[IO.File]::ReadAllText($checkpoint)
   [IO.File]::AppendAllText($path,'{"kind":"dispatch","lane":"fixture-3","attempt":3}'+"`n",[Text.UTF8Encoding]::new($false))
   $module=Get-Module -Name dispatch-history-checkpoint
-  $refused=& $module {
+  $controls=& $module {
     param($Path)
     $identity=Get-CheckpointIdentity $Path
-    $tokens=[Collections.Generic.List[string]]::new()
-    $stored=Read-VersionedCheckpoint $identity 'dispatch-count/v1' 'dispatch-history/v1' $tokens
-    $pending=dispatch-ledger-reader\Read-DispatchCountHistory -Path $Path -PrefixHistory $stored.checkpoint -RequireTerminated
-    if (-not $pending.complete -or $tokens.Count -ne 2) { throw 'changed projection control did not bind the prefix' }
-    # Same ordinal, raw text and raw digest; only the proposed value changed.
-    $pending.rows[0].value.lane='fixture-x'
-    Publish-CheckpointHistory $identity $pending 'dispatch-count/v1' 'dispatch-history/v1' $stored $tokens
+    foreach ($mutation in @('value','raw-digest','prefix-byte-bound')) {
+      $tokens=[Collections.Generic.List[string]]::new()
+      $stored=Read-VersionedCheckpoint $identity 'dispatch-count/v1' 'dispatch-history/v1' $tokens
+      if ($stored.state -cne 'valid' -or $tokens.Count -ne 2) { throw 'changed projection control did not bind the prefix' }
+      $pending=dispatch-ledger-reader\Read-DispatchCountHistory -Path $Path -PrefixHistory $stored.checkpoint -RequireTerminated
+      if (-not $pending.complete) { throw 'changed projection control did not read the canonical tail' }
+      switch ($mutation) {
+        'value' { $pending.rows[0].value.lane='fixture-x' }
+        'raw-digest' { $pending.rows[0].rawSha256='0'*64 }
+        'prefix-byte-bound' {
+          # Preserve both reusable row tokens but make the second one exceed EOF.
+          $pending.cursor=$pending.snapshotLines+$pending.rows[0].byteLength+$pending.rows[1].byteLength-1
+          $pending.snapshotLength=$pending.cursor
+          $pending.audit.bytes=$pending.cursor
+        }
+      }
+      $result=Publish-CheckpointHistory $identity $pending 'dispatch-count/v1' 'dispatch-history/v1' $stored $tokens
+      [pscustomobject]@{mutation=$mutation;result=$result}
+    }
   } $path
-  Assert (-not $refused.published -and $refused.reason -ceq 'CHECKPOINT_PUBLISH_FAILED') 'tampered value reused validation of different bytes'
+  Assert ($controls.Count -eq 3) 'missing proposal refusal controls'
+  foreach ($control in $controls) {
+    Assert (-not $control.result.published -and $control.result.reason -ceq 'CHECKPOINT_PUBLISH_FAILED') "proposal did not refuse $($control.mutation)"
+  }
   Assert ([IO.File]::ReadAllText($checkpoint) -ceq $before) 'rejected projection changed checkpoint bytes'
 }
 Test-Case 'checkpoint-store-partial-tail-blank-lines' {
