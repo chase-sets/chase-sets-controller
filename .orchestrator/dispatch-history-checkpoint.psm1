@@ -167,8 +167,8 @@ function Read-CheckpointFile {
     # Hash before strict decoding so invalid UTF-8 can be safely quarantined too.
     $buffer = [IO.MemoryStream]::new()
     $stream.CopyTo($buffer)
-    $bytes = $buffer.ToArray()
-    $result.token = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $buffer.Position = 0
+    $result.token = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($buffer)).ToLowerInvariant()
     # Only publication supplies this module-local observation. Bind it to the
     # same path and freshly captured bytes before reusing its validated cursor.
     if ($null -ne $ValidatedCurrent -and $ValidatedCurrent.state -ceq 'valid' -and
@@ -176,7 +176,7 @@ function Read-CheckpointFile {
         [string]::Equals($ValidatedCurrent.token,$result.token,[StringComparison]::Ordinal)) {
       return $ValidatedCurrent
     }
-    $json = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+    $json = [Text.UTF8Encoding]::new($false,$true).GetString($buffer.GetBuffer(),0,[int]$buffer.Length)
     if ($json.StartsWith([string][char]0xfeff,[StringComparison]::Ordinal)) { $json=$json.Substring(1) }
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($json,$options)
@@ -236,8 +236,9 @@ function Publish-CheckpointHistory {
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($json,$options)
     if ((Assert-CheckpointEnvelope $document.RootElement $identity) -ne 'valid') { throw 'CHECKPOINT_INVALID' }
-    # Freeze the validated input before waiting; caller-owned objects may change.
-    $envelope = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth $script:CheckpointMaxDepth -ErrorAction Stop
+    # The validated JSON is immutable. Only an equal cursor needs the full
+    # normalized projection; an advancing publisher only compares this scalar.
+    $cursor = Get-CheckpointInteger ($document.RootElement.GetProperty('cursor'))
     $name = 'ChaseSets.DispatchHistoryCheckpoint.' + $identity.sourceKey
     if ($IsWindows) { $name = 'Local\' + $name }
     $mutex = [Threading.Mutex]::new($false,$name)
@@ -247,8 +248,9 @@ function Publish-CheckpointHistory {
     $existing = Read-CheckpointFile $identity $ValidatedCurrent
     if ($existing.reason -eq 'CHECKPOINT_UNREADABLE') { $result.reason='CHECKPOINT_UNREADABLE'; return $result }
     if ($existing.state -eq 'valid') {
-      if ($existing.checkpoint.cursor -gt $envelope.cursor) { $result.reason='CHECKPOINT_CURSOR_REGRESSION'; return $result }
-      if ($existing.checkpoint.cursor -eq $envelope.cursor) {
+      if ($existing.checkpoint.cursor -gt $cursor) { $result.reason='CHECKPOINT_CURSOR_REGRESSION'; return $result }
+      if ($existing.checkpoint.cursor -eq $cursor) {
+        $envelope = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth $script:CheckpointMaxDepth -ErrorAction Stop
         $oldProjection = [ordered]@{}; $newProjection = [ordered]@{}
         foreach ($field in @('snapshotLength','snapshotLines','snapshotHash','cursor','rows','audit','partialTrailingRow')) {
           $oldProjection[$field]=$existing.checkpoint[$field]; $newProjection[$field]=$envelope[$field]
