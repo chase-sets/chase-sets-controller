@@ -361,7 +361,7 @@ exit 0
     $source=[IO.File]::ReadAllText($readerModule)
     # An archived subject can predate the validator change. Select exactly
     # one closed constructor seam and check that the live handle matches it.
-    $versionMatches=@(foreach ($version in @('ReaderV2','ReaderV1')) {
+    $versionMatches=@(foreach ($version in @('ReaderV3','ReaderV2','ReaderV1')) {
       if ($version -ceq 'ReaderV1' -and -not $Revision) { continue }
       $typeName="DispatchHistoryStreaming.$version"
       $constructor='$reader=['+$typeName+']::new($stream,$length,$prefixLength)'

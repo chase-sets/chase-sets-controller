@@ -321,6 +321,22 @@ Test-Case 'checkpoint-store-hydration-does-not-redecode-envelope' {
     Assert ($mutant -cne $valid) 'nested stored-value duplicate control did not change the fixture'
     [IO.File]::WriteAllText($checkpointPath,$mutant)
     Assert-State $path 'invalid' 'CHECKPOINT_INVALID'
+
+    # Change only the raw representation and its scalar witness, not the
+    # stored projection. A last-wins decoder could hide the duplicate.
+    $rawMutant=ConvertFrom-Json -InputObject $valid -AsHashtable -DateKind String
+    $rawRow=$rawMutant.rows[0]
+    $rawRow.raw=$rawRow.raw.Replace('"flag":false',('"flag":false'+$addition))
+    $rawBytes=[Text.UTF8Encoding]::new($false,$true).GetBytes($rawRow.raw)
+    $delta=$rawBytes.Length-$rawRow.byteLength
+    Assert ($delta -gt 0) 'nested raw duplicate control did not change the fixture'
+    $rawRow.byteLength=$rawBytes.Length
+    $rawRow.rawSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rawBytes)).ToLowerInvariant()
+    $rawMutant.cursor+=$delta
+    $rawMutant.snapshotLength+=$delta
+    $rawMutant.audit.bytes+=$delta
+    Save-Envelope $path $rawMutant
+    Assert-State $path 'invalid' 'CHECKPOINT_INVALID'
   }
 }
 Test-Case 'checkpoint-store-publication-reuses-only-identical-observation' {

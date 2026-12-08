@@ -46,25 +46,6 @@ function Assert-CheckpointKeys {
   }
 }
 
-function Assert-CheckpointJsonNames {
-  param([System.Text.Json.JsonElement]$Element)
-  $pending = [Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
-  $pending.Push($Element)
-  while ($pending.Count) {
-    $next = $pending.Pop()
-    if ($next.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-      # PowerShell property lookup is case-insensitive. Reject case aliases too.
-      $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-      foreach ($property in $next.EnumerateObject()) {
-        if (-not $names.Add($property.Name)) { throw 'CHECKPOINT_DUPLICATE_PROPERTY' }
-        $pending.Push($property.Value)
-      }
-    } elseif ($next.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
-      foreach ($item in $next.EnumerateArray()) { $pending.Push($item) }
-    }
-  }
-}
-
 function Get-CheckpointInteger {
   param([System.Text.Json.JsonElement]$Element)
   $number = 0L
@@ -137,6 +118,9 @@ function Assert-CheckpointEnvelope {
   $prior = 0L
   $remaining = $cursor - $lines
   $utf8 = [Text.UTF8Encoding]::new($false,$true)
+  dispatch-ledger-reader\Initialize-DispatchHistoryStream
+  # PowerShell property lookup is case-insensitive. Cache values must reject aliases too.
+  $names = [StringComparer]::OrdinalIgnoreCase
   $ordinal = -1
   foreach ($row in $rows.EnumerateArray()) {
     $ordinal++
@@ -170,7 +154,7 @@ function Assert-CheckpointEnvelope {
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = 1024
     $rawDocument = [System.Text.Json.JsonDocument]::Parse($raw,$options)
     try {
-      Assert-CheckpointJsonNames $rawDocument.RootElement
+      [DispatchHistoryStreaming.ReaderV3]::ValidateJsonPropertyNames($rawDocument.RootElement,$names)
       $normalized = ConvertFrom-CheckpointProjectionJson $raw
       $normalizedJson = ConvertTo-CheckpointJson $normalized
       $storedValue = $row.GetProperty('value')
@@ -178,7 +162,7 @@ function Assert-CheckpointEnvelope {
       if (-not [string]::Equals($normalizedJson,$storedJson,[StringComparison]::Ordinal)) {
         # Different bytes need independent name validation. Exact bytes
         # already match the serialization of the duplicate-checked raw row.
-        Assert-CheckpointJsonNames $storedValue
+        [DispatchHistoryStreaming.ReaderV3]::ValidateJsonPropertyNames($storedValue,$names)
         $nodeOptions = [System.Text.Json.JsonDocumentOptions]::new(); $nodeOptions.MaxDepth = $script:CheckpointMaxDepth
         $rawNode = [System.Text.Json.Nodes.JsonNode]::Parse($normalizedJson,$null,$nodeOptions)
         $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($storedJson,$null,$nodeOptions)
