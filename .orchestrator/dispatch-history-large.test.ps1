@@ -1,6 +1,15 @@
 [CmdletBinding()]
-param([switch]$UpperBoundDiagnostic,[switch]$CheckpointOnly)
+param([switch]$UpperBoundDiagnostic,[switch]$CheckpointOnly,[string]$CheckpointAppendLeg='',[string]$Part='')
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'suite-parts.ps1')
+Assert-SuiteSelection $Part @('owner','exact-head','query','claim') $PSBoundParameters @('UpperBoundDiagnostic','CheckpointOnly','CheckpointAppendLeg')
+if($PSBoundParameters.ContainsKey('CheckpointAppendLeg') -and
+   (-not $CheckpointOnly -or $UpperBoundDiagnostic -or
+    [Array]::IndexOf([string[]]@('first','second'),$CheckpointAppendLeg) -lt 0)){
+  throw 'SUITE_PART: checkpoint append leg requires CheckpointOnly and no diagnostic'
+}
+if($PSBoundParameters.ContainsKey('Part') -and
+   [Array]::IndexOf([string[]]@('owner','exact-head','query','claim'),$Part) -lt 0){throw 'SUITE_PART: non-ordinal part name'}
 Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'dispatch-ledger-reader.psm1') -DisableNameChecking
 if($CheckpointOnly){Import-Module (Join-Path $PSScriptRoot 'dispatch-history-checkpoint.psm1') -DisableNameChecking}
@@ -8,6 +17,9 @@ if($CheckpointOnly){Import-Module (Join-Path $PSScriptRoot 'dispatch-history-che
 $temporary=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $root=Join-Path $temporary ('dispatch-history-large-'+[guid]::NewGuid().ToString('N'))
 $failures=[Collections.Generic.List[string]]::new()
+$runClaims=-not $CheckpointAppendLeg -and (-not $Part -or $Part -ceq 'claim')
+$firstObservation=if($CheckpointAppendLeg -ceq 'second'){1}else{0}
+$lastPhase=if($CheckpointAppendLeg -ceq 'first'){1}else{2}
 function Assert-Large([bool]$Condition,[string]$Message) {
   if(-not $Condition) { throw $Message }
 }
@@ -36,8 +48,8 @@ function Read-LargeHistory([string]$Reader,[string]$Path,[switch]$RequireTermina
       $history=Read-CheckpointedDispatchHistory -Path $Path -RequireTerminated:$RequireTerminated -ReadMetrics ([ref]$metrics)
       if($history.complete -and $history.audit.bytes -gt 33554432){
         Assert-Large ($metrics.readPasses -eq 1 -and $metrics.bytesRead -eq $history.audit.bytes -and
-          $metrics.rebuilds -eq [int]($phase -eq 0) -and $metrics.publications -eq 1 -and
-          $metrics.tailParsedRows -eq $(if($phase -eq 0){50001}else{1})) 'checkpoint reread, reparsed prefix or failed durable publication'
+          $metrics.rebuilds -eq [int]($phase -eq $firstObservation) -and $metrics.publications -eq 1 -and
+          $metrics.tailParsedRows -eq $(if($phase -eq $firstObservation){50001+$phase}else{1})) 'checkpoint reread, reparsed prefix or failed durable publication'
         Write-Output "METRICS checkpoint bytesRead=$($metrics.bytesRead) passes=$($metrics.readPasses) tailParsedRows=$($metrics.tailParsedRows) rebuilds=$($metrics.rebuilds) publications=$($metrics.publications)" | Write-Host
       }
       return $history
@@ -48,7 +60,7 @@ function Read-LargeHistory([string]$Reader,[string]$Path,[switch]$RequireTermina
 }
 try {
   [void][IO.Directory]::CreateDirectory($root)
-  $readers=if($CheckpointOnly){@('checkpoint')}else{@('owner','exact-head','query')}
+  $readers=@(if($CheckpointOnly){'checkpoint'}elseif(-not $Part){'owner';'exact-head';'query'}elseif($Part -cne 'claim'){$Part})
   $issue=908126
   $negativePath=Join-Path $root 'negative.jsonl'
   foreach($reader in $readers) {
@@ -101,7 +113,7 @@ try {
   Write-Output "IDENTITY dispatchRawSha256=$dispatchHash emptyRawSha256=$emptyHash paddingRawSha256=$paddingHash"
   $appended=[Collections.Generic.List[string]]::new()
   $priorOwner=$null
-  for($phase=0;$phase -le 2;$phase++) {
+  for($phase=0;$phase -le $lastPhase;$phase++) {
     if($phase -gt 0) {
       # Exercise the real writer's root-keyed mutex, append opener, durable flush
       # and close. OutFile plus NoBoard confines every effect to this GUID root.
@@ -121,6 +133,9 @@ try {
       } finally { $stream.Dispose() }
       Write-Output "APPEND transaction=$phase bytes=$length rawSha256=$($appended[-1])"
     }
+    # The second hosted leg seeds with the real cold reader after the first
+    # native append. The first leg separately proves that append's warm fold.
+    if($phase -lt $firstObservation){continue}
     $expectedRows=50001+$phase
     $expectedCount=14+$phase
     $expectedState=if($phase -eq 0) {'BELOW_THRESHOLD'} else {'DUE'}
@@ -192,6 +207,11 @@ try {
       }
     }
   }
+  if(-not $runClaims) {
+    if($failures.Count) { throw "FAILED $($failures.Count) checks: $($failures -join '; ')" }
+    Write-Output "PASS private large-history readers=$($readers -join ',') phases=$firstObservation..$lastPhase identity and append count continuity"
+    return
+  }
   $queryScript=Join-Path $PSScriptRoot 'dispatch-count-history.ps1'
   $claim=[ordered]@{schemaVersion='dispatch-count-decision/v1';id="dispatch-count-$issue-v1";
     phase='CLAIMED';count=16;lane='synthetic-large-decision';transcript='synthetic-large-decision.jsonl'}
@@ -249,7 +269,9 @@ try {
       (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ceq $beforeHash) 'refused duplicate claim mutated the ledger'
   }
   if($failures.Count) { throw "FAILED $($failures.Count) checks: $($failures -join '; ')" }
-  Write-Output "PASS private large-history readers=$($readers -join ',') identity and two-append count continuity"
+  if($readers.Count) {
+    Write-Output "PASS private large-history readers=$($readers -join ',') identity and two-append count continuity"
+  } else { Write-Output 'PASS private large-history CLI, once-only claim and duplicate refusal' }
 } finally {
   $full=[IO.Path]::GetFullPath($root)
   if((Split-Path -Parent $full).TrimEnd('\','/') -cne $temporary.TrimEnd('\','/') -or

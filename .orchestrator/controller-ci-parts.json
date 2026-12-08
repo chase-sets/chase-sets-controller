@@ -1,6 +1,31 @@
 {
   "items": [
     {
+      "identity": "test:dispatch-history-large.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "owner", "weight": 1 },
+        { "name": "exact-head", "weight": 1 },
+        { "name": "query", "weight": 1 },
+        { "name": "claim", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["owner", "exact-head", "query", "claim"]
+      }
+    },
+    {
+      "identity": "test:checkpoint-large.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "first-append", "weight": 1 },
+        { "name": "second-append", "weight": 1 },
+        { "name": "claim", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["first-append", "second-append", "claim"]
+      }
+    },
+    {
       "identity": "test:dispatch-lane.test.ps1",
       "selector": "-Part",
       "parts": [
