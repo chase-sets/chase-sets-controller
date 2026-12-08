@@ -39,18 +39,21 @@ function Assert-AttributionLoadedSource {
   $calls = @($ast.Body.FindAll({param($n)
     $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Read-ExactHeadReviewHistory'
   }, $true))
-  Assert-AttributionHistory ($calls.Count -eq 1 -and $calls[0].Extent.Text -ceq 'Read-ExactHeadReviewHistory -Path $HistoryPath') 'literal default row16 call, no alternate limits'
+  Assert-AttributionHistory ($calls.Count -eq 1 -and $calls[0].Extent.Text -ceq 'Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated') 'literal strict row16 call, no alternate limits'
   $tokens = $null; $errors = $null
   [void][Management.Automation.Language.Parser]::ParseInput($calls[0].Extent.Text, [ref]$tokens, [ref]$errors)
   $shape = @($tokens | Where-Object { $_.Kind -notin @('NewLine','LineContinuation','Comment','EndOfInput') } |
     ForEach-Object { "$($_.Kind):$($_.Text)" }) -join "`n"
   $callSha = Get-RebaseHash ($utf8.GetBytes($shape))
   $manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'contracts/dispatch-history-callers.json')) | ConvertFrom-Json
-  $row = $manifest.rows[15]
+  $matching=@($manifest.rows|Where-Object {$_.path -ceq '.orchestrator/integration-dispatch-contract.ps1' -and
+    $_.scope -ceq 'Get-IntegrationExecutionAttribution' -and $_.api -ceq 'read-exactheadreviewhistory' -and $_.ordinal -eq 1})
+  Assert-AttributionHistory ($matching.Count -eq 1) 'unique literal execution attribution binding'
+  $row = $matching[0]
   Assert-AttributionHistory ($row.path -ceq '.orchestrator/integration-dispatch-contract.ps1' -and
     $row.scope -ceq 'Get-IntegrationExecutionAttribution' -and $row.api -ceq 'read-exactheadreviewhistory' -and
     $row.ordinal -eq 1 -and $row.callSha256 -ceq $callSha -and
-    $callSha -ceq '56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe') 'manifest index15 full caller tuple and token SHA'
+    $callSha -ceq '1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1') 'manifest full caller tuple and token SHA'
   foreach ($dependency in @(
     @('Read-RebaseCompletion','landed-integration-evidence.psm1'),
     @('Read-ExactHeadReviewHistory','review-head-contract.psm1'),

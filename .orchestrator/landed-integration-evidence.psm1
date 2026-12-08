@@ -884,7 +884,7 @@ function Get-InterruptedIntegrationSources($Obligation,[string]$Runtime,[string]
 }
 
 function Read-RebaseJsonLines([string]$Path, [switch]$DispatchHistory) {
-  $lines=if ($DispatchHistory) { Read-DispatchLedgerLines -Path $Path } else {
+  $lines=if ($DispatchHistory) { Read-DispatchLedgerLines -Path $Path -RequireTerminated } else {
     dispatch-ledger-reader\Assert-NonDispatchLedgerPath -Path $Path
     [IO.File]::ReadAllLines($Path,[Text.UTF8Encoding]::new($false,$true))
   }

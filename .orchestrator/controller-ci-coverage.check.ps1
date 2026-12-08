@@ -111,8 +111,8 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
   }
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
   $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
-  $expectedMappings += 'test:diagnostic-admission.test.ps1'
-  Assert-Ci (@($Manifest.items).Count-eq19-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += @('test:diagnostic-admission.test.ps1','test:dispatch-history-large.test.ps1','test:checkpoint-large.test.ps1')
+  Assert-Ci (@($Manifest.items).Count-eq21-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
@@ -1431,3 +1431,29 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
   }
 }
 Write-Output 'PASS fixture-owned post-entry evidence distinguishes inventory, staging and helper failures without raw output; unavailable or unbound evidence stays unknown'
+
+foreach ($entry in @(
+  @{name='dispatch-history-large.test.ps1'; selectors='claim,exact-head,owner,query'},
+  @{name='checkpoint-large.test.ps1'; selectors='claim,first-append,second-append'}
+)) {
+  $identity='test:'+$entry.name
+  $item=$manifest.items|Where-Object identity -CEQ $identity
+  $selectors=@(Get-SuiteExpectedParts (Join-Path $PSScriptRoot $entry.name)|Sort-Object)
+  Assert-Ci (($selectors -join ',') -ceq $entry.selectors) "large history selector census changed: $identity"
+  Assert-Ci ((@($item.parts.name|Sort-Object) -join ',') -ceq $entry.selectors) "large history part census changed: $identity"
+  Refuses-Coverage {
+    $omitted=$manifest|ConvertTo-Json -Depth 80|ConvertFrom-Json -Depth 80
+    $omitted.items=@($omitted.items|Where-Object identity -CNE $identity)
+    Assert-Conservation $omitted
+  }
+  foreach($name in $selectors){
+    Refuses-Coverage {
+      $omitted=$manifest|ConvertTo-Json -Depth 80|ConvertFrom-Json -Depth 80
+      $test=$omitted.items|Where-Object identity -CEQ $identity
+      $test.parts=@($test.parts|Where-Object name -CNE $name)
+      $test.ownership.parts=@($test.ownership.parts|Where-Object {$_ -cne $name})
+      Assert-Conservation $omitted
+    }
+  }
+}
+Write-Output 'PASS large history coverage: both parents and all seven selectors are independently pinned; dropped parents and parts refused'

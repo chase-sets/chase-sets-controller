@@ -98,17 +98,20 @@ $shape = @($callTokens | Where-Object { $_.Kind -notin @('NewLine', 'LineContinu
   ForEach-Object { "$($_.Kind):$($_.Text)" }) -join "`n"
 $callSha = Get-BytesHash ($utf8.GetBytes($shape))
 $manifest = [IO.File]::ReadAllText($sourcePaths[2]) | ConvertFrom-Json
-$row = $manifest.rows[12]
 $expectedRow = [ordered]@{ path = '.orchestrator/dispatch-ledger-reader.psm1'; scope = 'Read-DispatchLedgerBytes'
   api = 'read-dispatchledgersnapshot'; ordinal = 1; mode = 'one-pass-snapshot'; projection = 'captured-bytes+lines'
   peakEnvelope = 'captured-history'; callSha256 = '21cef66d6825258e0914d4ce072b536e86652114687e8dad175e5218e049e91a' }
+$matching=@($manifest.rows|Where-Object {$_.path -ceq $expectedRow.path -and $_.scope -ceq $expectedRow.scope -and
+  $_.api -ceq $expectedRow.api -and $_.ordinal -eq $expectedRow.ordinal})
+Check-BytesHistory ($matching.Count -eq 1) 'unique literal bytes caller binding'
+$row = $matching[0]
 Check-BytesHistory ($manifest.schemaVersion -ceq 'dispatch-history-callers/v1' -and
-  @($row.PSObject.Properties).Count -eq $expectedRow.Count) 'literal manifest index12 row13 schema and full tuple fields'
+  @($row.PSObject.Properties).Count -eq $expectedRow.Count) 'literal bytes caller schema and full tuple fields'
 foreach ($key in $expectedRow.Keys) {
   Check-BytesHistory ($row.$key -ceq $expectedRow[$key]) "literal row13 tuple: $key"
 }
 Check-BytesHistory ($callErrors.Count -eq 0 -and $callSha -ceq $expectedRow.callSha256) 'row13 full call token SHA256'
-Write-BytesPacket 'BINDING' ([ordered]@{ literalRow = 13; manifestIndex = 12; row = $row
+Write-BytesPacket 'BINDING' ([ordered]@{ literalRow = 13; manifestIndex = [Array]::IndexOf($manifest.rows,$row); row = $row
   literalCall = $calls[0].Extent.Text; callSha256 = $callSha; functions = $bindings; inputs = $sourceBefore
   invocation = 'Read-DispatchLedgerBytes -Path $path (only; default arguments)' })
 

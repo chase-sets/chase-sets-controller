@@ -280,7 +280,7 @@ function Get-RetainedIntegrationStart([string]$AckPath, [string]$Identity, $Pr,
     }
     # Canonical history must not deny the append share; retained non-ledger files stay pinned.
     foreach($path in @($spec.originalPromptPath,$spec.partialReportPath,$spec.errorPath)) { $locks.Add([IO.File]::Open((dispatch-ledger-reader\Get-NonDispatchLedgerPath -Path $path),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)) }
-    $history = Read-ExactHeadReviewHistory -Path $HistoryPath
+    $history = Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated
     if (-not $history.complete) { throw 'routing history unknown' }
     $routes = @($history.rows | Where-Object { $_.value.dispatchRoutingSchema -cin @('watchdog-dispatch-routing/v1','watchdog-dispatch-routing/v2','watchdog-dispatch-routing/v3') -and $_.value.label -ceq $ack.label })
     if ($routes.Count -ne 1) { throw 'routing history ambiguous' }
@@ -402,7 +402,7 @@ function Get-IntegrationExecutionAttribution($Obligation,[string]$RuntimeRoot,[s
   if ($completion) {
     foreach($key in @('launcherPid','launcherStartIdentity','childPid','childStartIdentity','head')) { if ([string]$spec.$key -cne [string]$completion.executionOwner.$key) { return $null } }
   } elseif ($spec.launcherPid -ne $accept.ownerPid -or $spec.launcherStartIdentity -cne $accept.ownerStartIdentity -or -not (Test-DispatchSamePath $spec.ownershipRecordPath $accept.ownerRecordPath)) { return $null }
-  $history=Read-ExactHeadReviewHistory -Path $HistoryPath
+  $history=Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated
   if (-not $history.complete) { return $null }
   $routes=@($history.rows | ForEach-Object { $_.value } | Where-Object { $_.dispatchRoutingSchema -cin @('watchdog-dispatch-routing/v1','watchdog-dispatch-routing/v2','watchdog-dispatch-routing/v3') -and $_.label -ceq $spec.label })
   if ($routes.Count -ne 1) { return $null }

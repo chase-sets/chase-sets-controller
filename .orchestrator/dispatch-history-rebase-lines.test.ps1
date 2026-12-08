@@ -73,10 +73,26 @@ try {
     'dispatch-history-rebase-lines.test.ps1') | ForEach-Object { Join-Path $PSScriptRoot $_ }
   $sourceBefore = ConvertTo-Json -InputObject @($sourcePaths | ForEach-Object { Get-RebaseHistoryIdentity $_ }) -Depth 10 -Compress
   $manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'contracts/dispatch-history-callers.json')) | ConvertFrom-Json
-  $row = $manifest.rows[21]
+  $matching=@($manifest.rows|Where-Object {$_.path -ceq '.orchestrator/landed-integration-evidence.psm1' -and
+    $_.scope -ceq 'Read-RebaseJsonLines' -and $_.api -ceq 'read-dispatchledgerlines' -and $_.ordinal -eq 1})
+  Assert-RebaseHistory ($matching.Count -eq 1) 'unique literal replay reader binding'
+  $row = $matching[0]
   Assert-RebaseHistory ($row.path -ceq '.orchestrator/landed-integration-evidence.psm1' -and
     $row.scope -ceq 'Read-RebaseJsonLines' -and $row.api -ceq 'read-dispatchledgerlines' -and $row.ordinal -eq 1 -and
-    $row.callSha256 -ceq '8275497c8e0b74b2b817bc6c2d60995bf93856b23e5d6ef5c069da40d6ef775a') 'literal manifest row22 identity'
+    $row.callSha256 -ceq '80734dcc9eb731e0a28c973620b372f4a7cd0d40cb4a82c4478a35b573d57179') 'literal manifest row22 identity'
+  $strictPath=Join-Path $root 'strict-tail.jsonl'
+  $strictModule=Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking -PassThru
+  $tail='{"id":"possible-competing-route"}'
+  [IO.File]::WriteAllText($strictPath,'{"id":"retained-route"}'+"`n"+$tail,$utf8)
+  $before=Get-RebaseHistoryIdentity $strictPath
+  $refusal=$null;$partial=@()
+  try{$partial=@(& $strictModule {param($path) Read-RebaseJsonLines $path -DispatchHistory} $strictPath)}catch{$refusal=$_.Exception.Message}
+  $after=Get-RebaseHistoryIdentity $strictPath
+  Assert-RebaseHistory ($refusal -like '*HISTORY_UNTERMINATED_OR_MOVED*' -and $partial.Count -eq 0 -and
+    $before.sha256 -ceq $after.sha256 -and $before.bytes -eq $after.bytes) 'replay accepted a route before an unfinished competing row or changed source bytes'
+  [IO.File]::AppendAllText($strictPath,"`n",$utf8)
+  $sealed=@(& $strictModule {param($path) Read-RebaseJsonLines $path -DispatchHistory} $strictPath)
+  Assert-RebaseHistory ($sealed.Count -eq 2 -and (($sealed.id -join ',') -ceq 'retained-route,possible-competing-route')) 'terminating the row did not expose both route inputs'
   $childPath = Join-Path $root 'native-caller.ps1'
   $child = @'
 param([Parameter(Mandatory)][string]$InputPath)
@@ -89,12 +105,12 @@ if ($errors.Count) { throw 'actual module parse failure' }
 $functionAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-RebaseJsonLines' }, $true)
 if (-not $functionAst) { throw 'literal function absent' }
 $calls = @($functionAst.Body.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Read-DispatchLedgerLines' }, $true))
-if ($calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Read-DispatchLedgerLines -Path $Path') { throw 'literal call changed' }
+if ($calls.Count -ne 1 -or $calls[0].Extent.Text -cne 'Read-DispatchLedgerLines -Path $Path -RequireTerminated') { throw 'literal call changed' }
 $callTokens = $null; $callErrors = $null
 [void][Management.Automation.Language.Parser]::ParseInput($calls[0].Extent.Text, [ref]$callTokens, [ref]$callErrors)
 $shape = @($callTokens | Where-Object { $_.Kind -notin @('NewLine', 'LineContinuation', 'Comment', 'EndOfInput') } | ForEach-Object { "$($_.Kind):$($_.Text)" }) -join "`n"
 $callHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($shape))).ToLowerInvariant()
-if ($callErrors.Count -or $callHash -cne '8275497c8e0b74b2b817bc6c2d60995bf93856b23e5d6ef5c069da40d6ef775a') { throw 'literal AST hash changed' }
+if ($callErrors.Count -or $callHash -cne '80734dcc9eb731e0a28c973620b372f4a7cd0d40cb4a82c4478a35b573d57179') { throw 'literal AST hash changed' }
 function LocalIdentity([string]$Path) {
   $f = Get-Item -LiteralPath $Path
   [ordered]@{ path = $f.FullName; bytes = $f.Length; mtimeUtcTicks = $f.LastWriteTimeUtc.Ticks

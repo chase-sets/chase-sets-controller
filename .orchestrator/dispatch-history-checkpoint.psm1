@@ -98,7 +98,7 @@ function Assert-CheckpointEnvelope {
   $cursor = Get-CheckpointInteger ($Root.GetProperty('cursor'))
   $lines = Get-CheckpointInteger ($Root.GetProperty('snapshotLines'))
   $hash = $Root.GetProperty('snapshotHash').GetString()
-  if ($cursor -ne $length -or $hash -cnotmatch '\A[a-f0-9]{64}\z' -or $lines -gt $cursor -or
+  if ($cursor -ne $length -or $hash -cnotmatch '\A[a-f0-9]{64}\z' -or $lines -gt $cursor -or $lines -gt [int]::MaxValue -or
       (($cursor -eq 0) -ne ($lines -eq 0))) { throw 'CHECKPOINT_BOUNDARY_INVALID' }
   if ($cursor -eq 0 -and $hash -cne 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') { throw 'CHECKPOINT_EMPTY_HASH_INVALID' }
   $rows = $Root.GetProperty('rows')
@@ -106,7 +106,7 @@ function Assert-CheckpointEnvelope {
   $audit = $Root.GetProperty('audit')
   Assert-CheckpointKeys $audit @('pathStatus','bytes','rows','parsedRows','malformedRows','truncated','malformedLineNumbers')
   if ($audit.GetProperty('pathStatus').ValueKind -ne [System.Text.Json.JsonValueKind]::String -or
-      $audit.GetProperty('pathStatus').GetString() -cne 'ok' -or
+      -not [string]::Equals($audit.GetProperty('pathStatus').GetString(),'ok',[StringComparison]::Ordinal) -or
       $audit.GetProperty('truncated').ValueKind -ne [System.Text.Json.JsonValueKind]::False -or
       $audit.GetProperty('malformedLineNumbers').ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or
       $audit.GetProperty('malformedLineNumbers').GetArrayLength() -ne 0) { throw 'CHECKPOINT_AUDIT_INVALID' }

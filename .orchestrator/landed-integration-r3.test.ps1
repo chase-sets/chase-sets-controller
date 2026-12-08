@@ -242,9 +242,19 @@ function Test-F14AcknowledgedCompletion{
   $owner=Write-SyntheticOwner $runtime $target 'synthetic-f14-exact-owner';$landedPr=[long]900500;$landedHead='c'*40;$pr=[long]900501;$obligation=New-SyntheticObligation $target $landedPr $landedHead $pr
   $owedPath=Join-Path $runtime "integration-owed-$pr-$($landedHead.Substring(0,12)).json";[IO.File]::WriteAllText($owedPath,($obligation|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
   $fixturePath=Join-Path $container 'census.json';Write-SyntheticFixture $fixturePath $target $landedPr $landedHead $pr;$history=Join-Path $runtime 'history.jsonl'
+  $exit19=Join-Path $container 'synthetic-exit-19.ps1';Set-Content -LiteralPath $exit19 -Value 'exit 19'
+  $completeHistory=[IO.File]::ReadAllBytes($history)
+  [IO.File]::AppendAllText($history,'{"kind":"review-complete"}',[Text.UTF8Encoding]::new($false))
+  $tornHash=(Get-FileHash -LiteralPath $history).Hash
+  $tornFailure=$null
+  try{& $consumer -Branch $target.branch -Worktree $target.path -RuntimeRoot $runtime -HistoryPath $history -IntegrationScript $exit19 -NoPush|Out-Null}catch{$tornFailure=$_.Exception.Message}
+  Assert-True ($tornFailure-ceq'OWED_INTEGRATION_UNKNOWN_HISTORY: HISTORY_UNTERMINATED_OR_MOVED'-and
+    (Get-FileHash -LiteralPath $history).Hash-ceq$tornHash-and(Test-Path -LiteralPath $owedPath)-and
+    @(Get-ChildItem $runtime -Filter 'integration-owed-ack-*.json').Count-eq0-and(& git -C $target.path rev-parse HEAD).Trim()-ceq$target.target) 'F14 incomplete history was treated as absent review or allowed rebase/ack'
+  [IO.File]::WriteAllBytes($history,$completeHistory)
   $producerHandle=Start-SyntheticPwsh @('-NoProfile','-NonInteractive','-File',$producer,'-LandedPr',[string]$landedPr,'-LandedHead',$landedHead,'-HistoryPath',$history,'-RuntimeRoot',$runtime,'-ContainerRoot',$container,'-Repository',$SyntheticIntegrationRepository,'-FixturePath',$fixturePath,'-NoPushIntegration')
   Wait-SyntheticProducerSignal $owedPath $producerHandle.process 'F14 exact obligation'
-  $exit19=Join-Path $container 'synthetic-exit-19.ps1';Set-Content -LiteralPath $exit19 -Value 'exit 19';$consumerFailure=$null
+  $consumerFailure=$null
   try{& $consumer -Branch $target.branch -Worktree $target.path -RuntimeRoot $runtime -HistoryPath $history -AcceptingOwnerRecordPath $owner.recordPath -AcceptingOwnerLaunchId $owner.launchId -IntegrationScript $exit19 -NoPush|Out-Null}catch{$consumerFailure=$_.Exception.Message}
   $producerResult=Complete-SyntheticPwsh $producerHandle;$producerValue=Convert-ProducerResult $producerResult.stdout
   $failureRows=if(Test-Path $history){@(Get-Content $history|ForEach-Object{$_|ConvertFrom-Json -DateKind String}|Where-Object{$_.integrationDispatchSchema-cin@('landed-integration-dispatch/v1','landed-integration-dispatch/v2')})}else{@()}
@@ -258,6 +268,7 @@ function Test-F14AcknowledgedCompletion{
   $closeContainer=Join-Path $fixtureRoot 'synthetic-f14-ack-close-container';$closeRuntime=Join-Path $closeContainer 'runtime';New-Item -ItemType Directory -Path $closeRuntime|Out-Null
   $closeTarget=New-SyntheticRepository (Join-Path $closeContainer 'target-lane') 'synthetic/ack-closed' 'F14AckClose';$closeLandedPr=[long]900400;$closeLanded='d'*40;$closePr=[long]900401;$closeObligation=New-SyntheticObligation $closeTarget $closeLandedPr $closeLanded $closePr
   $closeOwed=Join-Path $closeRuntime "integration-owed-$closePr-$($closeLanded.Substring(0,12)).json";[IO.File]::WriteAllText($closeOwed,($closeObligation|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false));$closeHistory=Join-Path $closeRuntime 'history.jsonl'
+  [IO.File]::WriteAllText($closeHistory,'',[Text.UTF8Encoding]::new($false))
   & $consumer -Branch $closeTarget.branch -Worktree $closeTarget.path -RuntimeRoot $closeRuntime -HistoryPath $closeHistory -NoPush|Out-Null
   $closeReplay=& $consumer -Branch $closeTarget.branch -Worktree $closeTarget.path -RuntimeRoot $closeRuntime -HistoryPath $closeHistory -NoPush|ConvertFrom-Json -DateKind String
   Remove-Item -LiteralPath $closeOwed -Force -ErrorAction SilentlyContinue

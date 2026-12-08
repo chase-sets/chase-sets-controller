@@ -109,7 +109,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe"
+      "callSha256": "1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1"
     },
     {
       "path": ".orchestrator/integration-dispatch-contract.ps1",
@@ -119,7 +119,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe"
+      "callSha256": "1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1"
     },
     {
       "path": ".orchestrator/invoke-heavy-verifier.ps1",
@@ -139,7 +139,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "56cc16f8718c6638638c02fd82428a25ef9b7f175d03be15a91bf577f91ca4fe"
+      "callSha256": "1196c2a8e2a182aca26a0d1fde745e75fc9b7ed6c4265d3976d66555659e14b1"
     },
     {
       "path": ".orchestrator/landed-integration-dispatch.ps1",
@@ -179,7 +179,7 @@
       "mode": "one-pass-snapshot",
       "projection": "captured-lines",
       "peakEnvelope": "captured-history",
-      "callSha256": "8275497c8e0b74b2b817bc6c2d60995bf93856b23e5d6ef5c069da40d6ef775a"
+      "callSha256": "80734dcc9eb731e0a28c973620b372f4a7cd0d40cb4a82c4478a35b573d57179"
     },
     {
       "path": ".orchestrator/landing-preflight.ps1",
@@ -249,7 +249,7 @@
       "mode": "checkpoint",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "projection+delta",
-      "callSha256": "0148d4f50671c75ff7446214cda3ed63c7188174d0756542cf3549bf42005579"
+      "callSha256": "5fc37ddb71d7dd5e88588d25d2621d208267ab458ac2bf13af90d18898c09bc0"
     },
     {
       "path": ".orchestrator/lane-stall-watchdog.ps1",
@@ -259,7 +259,7 @@
       "mode": "checkpoint",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "projection+delta",
-      "callSha256": "0148d4f50671c75ff7446214cda3ed63c7188174d0756542cf3549bf42005579"
+      "callSha256": "5fc37ddb71d7dd5e88588d25d2621d208267ab458ac2bf13af90d18898c09bc0"
     },
     {
       "path": ".orchestrator/lane-stall-watchdog.ps1",
@@ -269,7 +269,7 @@
       "mode": "checkpoint",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "projection+delta",
-      "callSha256": "0148d4f50671c75ff7446214cda3ed63c7188174d0756542cf3549bf42005579"
+      "callSha256": "5fc37ddb71d7dd5e88588d25d2621d208267ab458ac2bf13af90d18898c09bc0"
     },
     {
       "path": ".orchestrator/lane-stall-watchdog.ps1",
@@ -279,7 +279,7 @@
       "mode": "checkpoint",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "projection+delta",
-      "callSha256": "0148d4f50671c75ff7446214cda3ed63c7188174d0756542cf3549bf42005579"
+      "callSha256": "5fc37ddb71d7dd5e88588d25d2621d208267ab458ac2bf13af90d18898c09bc0"
     },
     {
       "path": ".orchestrator/log-event.ps1",

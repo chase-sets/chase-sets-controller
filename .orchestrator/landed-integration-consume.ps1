@@ -126,7 +126,9 @@ foreach($path in $obligationPaths){
     $results.Add([ordered]@{pr=[long]$obligation.pr;status='REVIEW_REQUIRED';head=$completion.resultHead});continue
   }
   if((Invoke-ConsumerGit @('merge-base','--is-ancestor',[string]$obligation.targetHead,$predecessor) -AllowFailure).exitCode-ne0){throw 'OWED_INTEGRATION_TARGET_HEAD_NOT_ANCESTOR'}
-  $review=Reduce-ExactHeadReview -Pr ([int]$obligation.pr) -CurrentHead $predecessor -History (Read-ExactHeadReviewHistory -Path $HistoryPath)
+  $reviewHistory=Read-ExactHeadReviewHistory -Path $HistoryPath -RequireTerminated
+  if(-not $reviewHistory.complete){throw "OWED_INTEGRATION_UNKNOWN_HISTORY: $($reviewHistory.reason)"}
+  $review=Reduce-ExactHeadReview -Pr ([int]$obligation.pr) -CurrentHead $predecessor -History $reviewHistory
   $qualified=$review.state-ceq'authorized'-and$review.latest.outcome-ceq'PASS'
   $sourceIdentity=if($qualified){[string]$review.latest.receiptIdentity}else{'ABSENT_REVIEW_REQUIRED'}
   $arguments=@('-NoProfile','-NonInteractive','-File',$IntegrationScript,'-Pr',[string]$obligation.pr,'-ReviewedHead',$predecessor,'-NewBase',[string]$obligation.newBase,'-SourcePassReceiptIdentity',$sourceIdentity,'-IntegrationLane',[string]$obligation.integrationLane,'-Worktree',$root,'-HistoryPath',$HistoryPath)

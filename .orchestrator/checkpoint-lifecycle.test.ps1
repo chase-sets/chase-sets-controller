@@ -52,6 +52,30 @@ try {
       Assert ($metrics.rebuilds -eq 0 -and $metrics.tailParsedRows -eq 0) "$kind did not return to steady"
     }
   }
+  Check 'out-of-domain-checkpoint-rebuild' {
+    foreach($mutation in @('nul-audit','soft-hyphen-audit','line-overflow')){
+      $path=New-Case;[void](Read-Case $path)
+      $checkpoint=Get-DispatchHistoryCheckpointPath $path
+      $e=[IO.File]::ReadAllText($checkpoint)|ConvertFrom-Json -AsHashtable -DateKind String
+      switch -CaseSensitive ($mutation){
+        'nul-audit' {$e.audit.pathStatus="o$([char]0)k"}
+        'soft-hyphen-audit' {$e.audit.pathStatus="o$([char]0xAD)k"}
+        'line-overflow' {
+          $e.snapshotLines=1L+[int]::MaxValue
+          $e.snapshotLength=$e.snapshotLines
+          $e.cursor=$e.snapshotLength
+          $e.audit.bytes=$e.snapshotLength
+        }
+      }
+      [IO.File]::WriteAllText($checkpoint,($e|ConvertTo-Json -Depth 50 -Compress))
+      $invalid=Read-DispatchHistoryCheckpoint $path
+      Assert ($invalid.state -ceq 'invalid' -and $null -eq $invalid.checkpoint) "$mutation accepted"
+      $result=Read-Case $path;Assert-FullEquivalent $result $path
+      Assert ($metrics.rebuilds -eq 1 -and $metrics.quarantines -eq 1 -and $metrics.readPasses -eq 1 -and $metrics.publications -eq 1) "$mutation permanently blocked recovery"
+      $valid=Read-DispatchHistoryCheckpoint $path
+      Assert ($valid.state -ceq 'valid' -and [string]::Equals($valid.checkpoint.audit.pathStatus,'ok',[StringComparison]::Ordinal)) "$mutation left a noncanonical cache"
+    }
+  }
   Check 'invalid-utf8-checkpoint-rebuild' {
     foreach($badBytes in @([byte[]]@(255),[byte[]]@(192,175))){
       $path=New-Case;[void](Read-Case $path)

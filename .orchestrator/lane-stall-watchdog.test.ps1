@@ -1367,6 +1367,14 @@ if($IntegrationTargetPath){$target=Get-Content $IntegrationTargetPath -Raw|Conve
   & $logger @binding -AuthorityState STOP|Out-Null
   $stop=(Read-ExactHeadReviewHistory $history).rows[-1].rawSha256
   $observation=New-Observation 'synthetic-authority'
+  $sealedStop=[IO.File]::ReadAllBytes($history)
+  [IO.File]::WriteAllBytes($history,[byte[]]$sealedStop[0..($sealedStop.Length-2)])
+  $tornStopBefore=@{};foreach($f in Get-ChildItem $runtime -File){$tornStopBefore[$f.Name]=(Get-FileHash $f.FullName).Hash}
+  $tornStopFailure=$null;$tornStopCalls=Get-CallCount
+  try{& $watchdog -Label $item.spec.label -RuntimeRoot $runtime -HistoryPath $history -ObservationFixture $observation -DispatchScript $stub -SynchronousDispatch|Out-Null}catch{$tornStopFailure=$_.Exception.Message}
+  $tornStopEffects=@(Get-ChildItem $runtime -File|Where-Object{-not$tornStopBefore.ContainsKey($_.Name)-or$tornStopBefore[$_.Name]-cne(Get-FileHash $_.FullName).Hash})
+  Assert-True ($tornStopFailure-ceq'WATCHDOG_UNKNOWN_HISTORY_HISTORY_UNTERMINATED_OR_MOVED'-and(Get-CallCount)-eq$tornStopCalls-and$tornStopEffects.Count-eq0) 'unterminated STOP was hidden or allowed a watchdog effect'
+  [IO.File]::WriteAllBytes($history,$sealedStop)
   $before=@{};foreach($f in Get-ChildItem $runtime -File){$before[$f.Name]=(Get-FileHash $f.FullName).Hash}
   foreach($day in 1..2){
     $result=& $watchdog -Label $item.spec.label -RuntimeRoot $runtime -HistoryPath $history -ObservationFixture $observation -DispatchScript $stub -SynchronousDispatch|ConvertFrom-Json
@@ -1388,6 +1396,17 @@ if($IntegrationTargetPath){$target=Get-Content $IntegrationTargetPath -Raw|Conve
   Write-Output 'CONTROL AUTHORITY_GUARD_WATCHDOG bypass REJECTED (one forbidden prompt effect)'
   $ordinary=New-Spec 'synthetic-8132-ordinary';$ordinaryResult=Invoke-Watchdog $ordinary 'ordinary-authority'
   Assert-True ($ordinaryResult.status-ceq'RELAUNCHED') 'ordinary lane was authority-gated'
+  $sealedDuplicate=[IO.File]::ReadAllBytes($history)
+  [IO.File]::WriteAllBytes($history,[byte[]]$sealedDuplicate[0..($sealedDuplicate.Length-2)])
+  $duplicateObservation=New-Observation 'ordinary-authority-duplicate'
+  $beforeDuplicate=@{};foreach($f in Get-ChildItem $runtime -File){$beforeDuplicate[$f.Name]=(Get-FileHash $f.FullName).Hash}
+  $duplicateFailure=$null;$duplicateCalls=Get-CallCount
+  try{& $watchdog -Label $ordinary.spec.label -RuntimeRoot $runtime -HistoryPath $history -TranscriptPath $ordinary.partial -ObservationFixture $duplicateObservation -DispatchScript $stub -SynchronousDispatch|Out-Null}catch{$duplicateFailure=$_.Exception.Message}
+  $duplicateEffects=@(Get-ChildItem $runtime -File|Where-Object{-not$beforeDuplicate.ContainsKey($_.Name)-or$beforeDuplicate[$_.Name]-cne(Get-FileHash $_.FullName).Hash})
+  Assert-True ($duplicateFailure-ceq'WATCHDOG_UNKNOWN_HISTORY_HISTORY_UNTERMINATED_OR_MOVED'-and(Get-CallCount)-eq$duplicateCalls-and$duplicateEffects.Count-eq0) 'unterminated duplicate allowed prompt, history, or launch effects'
+  [IO.File]::WriteAllBytes($history,$sealedDuplicate)
+  $duplicateResult=& $watchdog -Label $ordinary.spec.label -RuntimeRoot $runtime -HistoryPath $history -TranscriptPath $ordinary.partial -ObservationFixture $duplicateObservation -DispatchScript $stub -SynchronousDispatch|ConvertFrom-Json
+  Assert-True ($duplicateResult.status-ceq'DUPLICATE_SKIPPED'-and(Get-CallCount)-eq$duplicateCalls) 'terminated duplicate relaunched'
   Write-Output 'CONTROL watchdog-ordinary-lane-unaffected PASS'
   $live=& $watchdog -Label $item.spec.label -RuntimeRoot $runtime -HistoryPath $history -ObservationFixture (New-Observation 'authority-live' live) -DispatchScript $stub|ConvertFrom-Json
   Assert-True ($live.status-ceq'LIVE_SLOW') 'STOP became a live-lane kill or gate'

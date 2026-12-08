@@ -104,7 +104,7 @@ function BindSource {
       $bindings += [ordered]@{ file = $file; function = $function.Name; astSha256 = Hash ($utf8.GetBytes($loaded)) }
     }
   }
-  Save 'source-binding.json' ([ordered]@{ cli = Identity $cli; cliAstSha256 = Hash ($utf8.GetBytes($ast.Extent.Text)); literalCall = $calls[0].Extent.Text; row = $manifest.rows[48]; bindings = $bindings })
+  Save 'source-binding.json' ([ordered]@{ cli = Identity $cli; cliAstSha256 = Hash ($utf8.GetBytes($ast.Extent.Text)); literalCall = $calls[0].Extent.Text; row = $bindingsForReducer[0]; bindings = $bindings })
 }
 function Native([string]$Name, [string[]]$Arguments, [int]$ExpectedExit = 0) {
   $si = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })))
