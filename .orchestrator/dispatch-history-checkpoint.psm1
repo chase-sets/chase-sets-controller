@@ -171,7 +171,17 @@ function Assert-CheckpointEnvelope {
       $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($row.GetProperty('value').GetRawText(),$null,$nodeOptions)
       if (-not [System.Text.Json.Nodes.JsonNode]::DeepEquals($rawNode,$valueNode)) { throw 'CHECKPOINT_VALUE_MISMATCH' }
       if ($null -ne $ValidatedRows) {
-        $ValidatedRows.Add((Copy-CheckpointFields $row @{raw=$raw;rawSha256=$rawHash;line=$line;byteLength=$byteLength;value=$normalized}))
+        $hydrated = [System.Management.Automation.OrderedHashtable]::new(5)
+        foreach ($property in $row.EnumerateObject()) {
+          switch -CaseSensitive ($property.Name) {
+            'line' { $hydrated.Add('line',$line) }
+            'raw' { $hydrated.Add('raw',$raw) }
+            'rawSha256' { $hydrated.Add('rawSha256',$rawHash) }
+            'byteLength' { $hydrated.Add('byteLength',$byteLength) }
+            'value' { $hydrated.Add('value',$normalized) }
+          }
+        }
+        $ValidatedRows.Add($hydrated)
       }
       if ($null -ne $ValidatedRowTokens) { $ValidatedRowTokens.Add($rowToken) }
     } finally { $rawDocument.Dispose() }
