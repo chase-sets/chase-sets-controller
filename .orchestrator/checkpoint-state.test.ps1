@@ -294,7 +294,7 @@ Test-Case 'checkpoint-store-publication-reuses-only-identical-observation' {
   }
   Assert ($advanced.complete -and $metrics.publications -eq 1 -and $metrics.tailParsedRows -eq 1 -and
     $advanced.rows.Count -eq 3 -and $advanced.rows[0].rawSha256 -ceq $prefix.rows[0].rawSha256) 'reuse lost canonical prefix or delta'
-  Assert ($parses -le 5) "publication decoded the already validated checkpoint again: $parses"
+  Assert ($parses -eq 3) "expected only old observations plus the new proposal row to decode: $parses"
 
   $observed=Read-DispatchHistoryCheckpoint $path
   $competitor=New-History $path 5
@@ -307,6 +307,27 @@ Test-Case 'checkpoint-store-publication-reuses-only-identical-observation' {
   } $path $advanced $observed
   Assert (-not $refused.published -and $refused.reason -ceq 'CHECKPOINT_CURSOR_REGRESSION') 'changed checkpoint reused stale cursor'
   Assert ([IO.File]::ReadAllText($observed.path) -ceq $before) 'competing publication was overwritten'
+}
+Test-Case 'checkpoint-store-publication-revalidates-changed-projection' {
+  $path=New-Path;$prefix=New-History $path 2
+  Assert ((Publish-DispatchHistoryCheckpoint $path $prefix).published) 'changed projection seed failed'
+  $checkpoint=Get-DispatchHistoryCheckpointPath $path
+  $before=[IO.File]::ReadAllText($checkpoint)
+  [IO.File]::AppendAllText($path,'{"kind":"dispatch","lane":"fixture-3","attempt":3}'+"`n",[Text.UTF8Encoding]::new($false))
+  $module=Get-Module -Name dispatch-history-checkpoint
+  $refused=& $module {
+    param($Path)
+    $identity=Get-CheckpointIdentity $Path
+    $tokens=[Collections.Generic.List[string]]::new()
+    $stored=Read-VersionedCheckpoint $identity 'dispatch-count/v1' 'dispatch-history/v1' $tokens
+    $pending=dispatch-ledger-reader\Read-DispatchCountHistory -Path $Path -PrefixHistory $stored.checkpoint -RequireTerminated
+    if (-not $pending.complete -or $tokens.Count -ne 2) { throw 'changed projection control did not bind the prefix' }
+    # Same ordinal, raw text and raw digest; only the proposed value changed.
+    $pending.rows[0].value.lane='fixture-x'
+    Publish-CheckpointHistory $identity $pending 'dispatch-count/v1' 'dispatch-history/v1' $stored $tokens
+  } $path
+  Assert (-not $refused.published -and $refused.reason -ceq 'CHECKPOINT_PUBLISH_FAILED') 'tampered value reused validation of different bytes'
+  Assert ([IO.File]::ReadAllText($checkpoint) -ceq $before) 'rejected projection changed checkpoint bytes'
 }
 Test-Case 'checkpoint-store-partial-tail-blank-lines' {
   $path=New-Path

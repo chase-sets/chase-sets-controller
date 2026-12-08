@@ -70,7 +70,8 @@ function Get-CheckpointInteger {
 }
 
 function Assert-CheckpointEnvelope {
-  param([System.Text.Json.JsonElement]$Root,$Identity,[Collections.Generic.List[object]]$ValidatedValues)
+  param([System.Text.Json.JsonElement]$Root,$Identity,[Collections.Generic.List[object]]$ValidatedValues,
+    [Collections.Generic.List[string]]$ValidatedRowTokens,[Collections.Generic.List[string]]$PriorRowTokens)
   Assert-CheckpointJsonNames $Root
   Assert-CheckpointKeys $Root @('schemaVersion','sourcePath','sourceKey','reducerVersion','contractVersion',
     'complete','snapshotLength','snapshotLines','snapshotHash','cursor','rows','audit','partialTrailingRow')
@@ -109,7 +110,9 @@ function Assert-CheckpointEnvelope {
   $prior = 0L
   $remaining = $cursor - $lines
   $utf8 = [Text.UTF8Encoding]::new($false,$true)
+  $ordinal = -1
   foreach ($row in $rows.EnumerateArray()) {
+    $ordinal++
     Assert-CheckpointKeys $row @('line','raw','rawSha256','byteLength','value')
     $line = Get-CheckpointInteger ($row.GetProperty('line'))
     if ($line -le $prior -or $line -gt $lines) { throw 'CHECKPOINT_LINE_INVALID' }
@@ -126,6 +129,14 @@ function Assert-CheckpointEnvelope {
         -not [string]::Equals($row.GetProperty('rawSha256').GetString(),$rawHash,[StringComparison]::Ordinal) -or
         $byteLength -gt $remaining) { throw 'CHECKPOINT_RAW_IDENTITY_INVALID' }
     $remaining -= $byteLength
+    $rowToken = $null
+    if ($null -ne $ValidatedRowTokens -or ($null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count)) {
+      $rowToken = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($row.GetRawText())))
+    }
+    # Only the same encoded row at the same ordinal can reuse this observation's
+    # value check. Envelope, line, byte bounds and canonical prefix still apply.
+    if ($null -eq $ValidatedValues -and $null -ne $PriorRowTokens -and $ordinal -lt $PriorRowTokens.Count -and
+        [string]::Equals($PriorRowTokens[$ordinal],$rowToken,[StringComparison]::Ordinal)) { continue }
     # Generic JSON equivalence checks the untrusted stored value against raw;
     # this is not a ledger read, line splitter, or dispatch reducer.
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = 1024
@@ -138,13 +149,14 @@ function Assert-CheckpointEnvelope {
       $valueNode = [System.Text.Json.Nodes.JsonNode]::Parse($row.GetProperty('value').GetRawText(),$null,$nodeOptions)
       if (-not [System.Text.Json.Nodes.JsonNode]::DeepEquals($rawNode,$valueNode)) { throw 'CHECKPOINT_VALUE_MISMATCH' }
       if ($null -ne $ValidatedValues) { $ValidatedValues.Add($normalized) }
+      if ($null -ne $ValidatedRowTokens) { $ValidatedRowTokens.Add($rowToken) }
     } finally { $rawDocument.Dispose() }
   }
   return 'valid'
 }
 
 function Read-CheckpointFile {
-  param($Identity,$ValidatedCurrent=$null)
+  param($Identity,$ValidatedCurrent=$null,[Collections.Generic.List[string]]$ValidatedRowTokens)
   $result = [pscustomobject]@{state='invalid';checkpoint=$null;path=$Identity.path;reason='CHECKPOINT_INVALID';token=$null}
   $stream = $null; $buffer = $null; $document = $null
   try {
@@ -181,7 +193,7 @@ function Read-CheckpointFile {
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($json,$options)
     $validatedValues = [Collections.Generic.List[object]]::new()
-    $result.state = Assert-CheckpointEnvelope $document.RootElement $Identity $validatedValues
+    $result.state = Assert-CheckpointEnvelope $document.RootElement $Identity $validatedValues $ValidatedRowTokens
     if ($result.state -eq 'valid') {
       $checkpoint = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth $script:CheckpointMaxDepth -ErrorAction Stop
       if ($validatedValues.Count -ne $checkpoint.rows.Count) { throw 'CHECKPOINT_ROWS_INVALID' }
@@ -207,7 +219,12 @@ function Read-CheckpointFile {
 function Read-DispatchHistoryCheckpoint {
   [CmdletBinding()]
   param([Parameter(Mandatory)][string]$Path,[string]$ReducerVersion='dispatch-count/v1',[string]$ContractVersion='dispatch-history/v1')
-  $result = Read-CheckpointFile (Get-CheckpointIdentity $Path)
+  Read-VersionedCheckpoint (Get-CheckpointIdentity $Path) $ReducerVersion $ContractVersion
+}
+
+function Read-VersionedCheckpoint {
+  param($Identity,[string]$ReducerVersion,[string]$ContractVersion,[Collections.Generic.List[string]]$ValidatedRowTokens)
+  $result = Read-CheckpointFile $Identity -ValidatedRowTokens $ValidatedRowTokens
   if ($result.state -eq 'valid' -and (
       -not [string]::Equals($result.checkpoint.reducerVersion,$ReducerVersion,[StringComparison]::Ordinal) -or
       -not [string]::Equals($result.checkpoint.contractVersion,$ContractVersion,[StringComparison]::Ordinal))) {
@@ -224,7 +241,8 @@ function Publish-DispatchHistoryCheckpoint {
 }
 
 function Publish-CheckpointHistory {
-  param($Identity,$History,[string]$ReducerVersion,[string]$ContractVersion,$ValidatedCurrent=$null)
+  param($Identity,$History,[string]$ReducerVersion,[string]$ContractVersion,$ValidatedCurrent=$null,
+    [Collections.Generic.List[string]]$PriorRowTokens)
   $result = [pscustomobject]@{published=$false;reason='CHECKPOINT_PUBLISH_FAILED';path=$identity.path}
   $document = $null; $mutex = $null; $locked = $false; $temporary = $null; $temporaryOwned = $false
   try {
@@ -235,7 +253,7 @@ function Publish-CheckpointHistory {
     $json = ConvertTo-CheckpointJson $envelope
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
     $document = [System.Text.Json.JsonDocument]::Parse($json,$options)
-    if ((Assert-CheckpointEnvelope $document.RootElement $identity) -ne 'valid') { throw 'CHECKPOINT_INVALID' }
+    if ((Assert-CheckpointEnvelope $document.RootElement $identity -PriorRowTokens $PriorRowTokens) -ne 'valid') { throw 'CHECKPOINT_INVALID' }
     # The validated JSON is immutable. Only an equal cursor needs the full
     # normalized projection; an advancing publisher only compares this scalar.
     $cursor = Get-CheckpointInteger ($document.RootElement.GetProperty('cursor'))
@@ -332,7 +350,8 @@ function Read-CheckpointedDispatchHistory {
     # Publication races retry against the newly published prefix, never trust a
     # lower cursor or silently turn an unsuccessful read into empty authority.
     for ($attempt=0;$attempt -lt 2;$attempt++) {
-      $stored=Read-DispatchHistoryCheckpoint $Path -ReducerVersion $ReducerVersion -ContractVersion $ContractVersion
+      $rowTokens=[Collections.Generic.List[string]]::new()
+      $stored=Read-VersionedCheckpoint $identity $ReducerVersion $ContractVersion $rowTokens
       if ($stored.reason -ceq 'CHECKPOINT_UNREADABLE') { return New-CheckpointHistoryRefusal 'CHECKPOINT_UNREADABLE' }
       $prefix=$null
       if ($stored.state -ceq 'valid') { $prefix=$stored.checkpoint;$metrics.state='steady' }
@@ -364,7 +383,9 @@ function Read-CheckpointedDispatchHistory {
       # New trailing bytes without LF do not advance the committed cursor. The
       # current observation still reports its captured partial tail accurately.
       if ($null -ne $prefix -and $history.cursor -eq $prefix.cursor) { return $history }
-      $published=Publish-CheckpointHistory $identity $history $ReducerVersion $ContractVersion $(if ($null -ne $prefix) { $stored })
+      $published=if ($null -ne $prefix) {
+        Publish-CheckpointHistory $identity $history $ReducerVersion $ContractVersion $stored $rowTokens
+      } else { Publish-CheckpointHistory $identity $history $ReducerVersion $ContractVersion }
       if ($published.published) { $metrics.publications++;return $history }
       if ($published.reason -notin @('CHECKPOINT_CURSOR_REGRESSION','CHECKPOINT_EQUAL_CURSOR_CONFLICT')) {
         return New-CheckpointHistoryRefusal $published.reason $history
