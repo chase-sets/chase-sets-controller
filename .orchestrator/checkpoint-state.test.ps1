@@ -277,6 +277,37 @@ Test-Case 'checkpoint-store-monotonic-and-equal-conflicts' {
   $versioned=New-Path;Assert ((Publish-DispatchHistoryCheckpoint $versioned (New-History (New-Path) 3) -ReducerVersion 'old/v1').published) 'version seed failed'
   Assert ((Publish-DispatchHistoryCheckpoint $versioned $low).reason -ceq 'CHECKPOINT_CURSOR_REGRESSION') 'version transition lowered cursor'
 }
+Test-Case 'checkpoint-store-publication-reuses-only-identical-observation' {
+  $path=New-Path
+  $prefix=New-History $path 2
+  Assert ((Publish-DispatchHistoryCheckpoint $path $prefix).published) 'exact reuse seed failed'
+  [IO.File]::AppendAllText($path,'{"kind":"dispatch","lane":"fixture-3","attempt":3}'+"`n",[Text.UTF8Encoding]::new($false))
+  $global:CheckpointPublicationParses=0
+  $probe=Set-PSBreakpoint -Command ConvertFrom-CheckpointProjectionJson -Action { $global:CheckpointPublicationParses++ }
+  try {
+    $metrics=$null
+    $advanced=Read-CheckpointedDispatchHistory $path -RequireTerminated -ReadMetrics ([ref]$metrics)
+    $parses=$global:CheckpointPublicationParses
+  } finally {
+    Remove-PSBreakpoint -Breakpoint $probe
+    Remove-Variable -Name CheckpointPublicationParses -Scope Global
+  }
+  Assert ($advanced.complete -and $metrics.publications -eq 1 -and $metrics.tailParsedRows -eq 1 -and
+    $advanced.rows.Count -eq 3 -and $advanced.rows[0].rawSha256 -ceq $prefix.rows[0].rawSha256) 'reuse lost canonical prefix or delta'
+  Assert ($parses -le 5) "publication decoded the already validated checkpoint again: $parses"
+
+  $observed=Read-DispatchHistoryCheckpoint $path
+  $competitor=New-History $path 5
+  Assert ((Publish-DispatchHistoryCheckpoint $path $competitor).published) 'competing publication did not advance'
+  $before=[IO.File]::ReadAllText($observed.path)
+  $module=Get-Module -Name dispatch-history-checkpoint
+  $refused=& $module {
+    param($Path,$Pending,$Observed)
+    Publish-CheckpointHistory (Get-CheckpointIdentity $Path) $Pending 'dispatch-count/v1' 'dispatch-history/v1' $Observed
+  } $path $advanced $observed
+  Assert (-not $refused.published -and $refused.reason -ceq 'CHECKPOINT_CURSOR_REGRESSION') 'changed checkpoint reused stale cursor'
+  Assert ([IO.File]::ReadAllText($observed.path) -ceq $before) 'competing publication was overwritten'
+}
 Test-Case 'checkpoint-store-partial-tail-blank-lines' {
   $path=New-Path
   [IO.File]::WriteAllText($path,"`n  `r`n"+'{"kind":"dispatch"}'+"`r`n"+'{"kind":')

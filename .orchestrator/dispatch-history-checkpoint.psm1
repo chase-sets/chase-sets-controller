@@ -144,7 +144,7 @@ function Assert-CheckpointEnvelope {
 }
 
 function Read-CheckpointFile {
-  param($Identity)
+  param($Identity,$ValidatedCurrent=$null)
   $result = [pscustomobject]@{state='invalid';checkpoint=$null;path=$Identity.path;reason='CHECKPOINT_INVALID';token=$null}
   $stream = $null; $buffer = $null; $document = $null
   try {
@@ -169,6 +169,13 @@ function Read-CheckpointFile {
     $stream.CopyTo($buffer)
     $bytes = $buffer.ToArray()
     $result.token = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    # Only publication supplies this module-local observation. Bind it to the
+    # same path and freshly captured bytes before reusing its validated cursor.
+    if ($null -ne $ValidatedCurrent -and $ValidatedCurrent.state -ceq 'valid' -and
+        [string]::Equals($ValidatedCurrent.path,$Identity.path,[StringComparison]::Ordinal) -and
+        [string]::Equals($ValidatedCurrent.token,$result.token,[StringComparison]::Ordinal)) {
+      return $ValidatedCurrent
+    }
     $json = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
     if ($json.StartsWith([string][char]0xfeff,[StringComparison]::Ordinal)) { $json=$json.Substring(1) }
     $options = [System.Text.Json.JsonDocumentOptions]::new(); $options.MaxDepth = $script:CheckpointMaxDepth
@@ -213,7 +220,11 @@ function Publish-DispatchHistoryCheckpoint {
   [CmdletBinding()]
   param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)]$History,
     [string]$ReducerVersion='dispatch-count/v1',[string]$ContractVersion='dispatch-history/v1')
-  $identity = Get-CheckpointIdentity $Path
+  Publish-CheckpointHistory (Get-CheckpointIdentity $Path) $History $ReducerVersion $ContractVersion
+}
+
+function Publish-CheckpointHistory {
+  param($Identity,$History,[string]$ReducerVersion,[string]$ContractVersion,$ValidatedCurrent=$null)
   $result = [pscustomobject]@{published=$false;reason='CHECKPOINT_PUBLISH_FAILED';path=$identity.path}
   $document = $null; $mutex = $null; $locked = $false; $temporary = $null; $temporaryOwned = $false
   try {
@@ -233,7 +244,7 @@ function Publish-DispatchHistoryCheckpoint {
     try { $locked = $mutex.WaitOne($script:CheckpointMutexWaitMs) }
     catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { $result.reason='CHECKPOINT_MUTEX_TIMEOUT'; return $result }
-    $existing = Read-CheckpointFile $identity
+    $existing = Read-CheckpointFile $identity $ValidatedCurrent
     if ($existing.reason -eq 'CHECKPOINT_UNREADABLE') { $result.reason='CHECKPOINT_UNREADABLE'; return $result }
     if ($existing.state -eq 'valid') {
       if ($existing.checkpoint.cursor -gt $envelope.cursor) { $result.reason='CHECKPOINT_CURSOR_REGRESSION'; return $result }
@@ -351,7 +362,7 @@ function Read-CheckpointedDispatchHistory {
       # New trailing bytes without LF do not advance the committed cursor. The
       # current observation still reports its captured partial tail accurately.
       if ($null -ne $prefix -and $history.cursor -eq $prefix.cursor) { return $history }
-      $published=Publish-DispatchHistoryCheckpoint $Path $history -ReducerVersion $ReducerVersion -ContractVersion $ContractVersion
+      $published=Publish-CheckpointHistory $identity $history $ReducerVersion $ContractVersion $(if ($null -ne $prefix) { $stored })
       if ($published.published) { $metrics.publications++;return $history }
       if ($published.reason -notin @('CHECKPOINT_CURSOR_REGRESSION','CHECKPOINT_EQUAL_CURSOR_CONFLICT')) {
         return New-CheckpointHistoryRefusal $published.reason $history
