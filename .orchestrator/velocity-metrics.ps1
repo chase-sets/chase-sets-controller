@@ -898,7 +898,7 @@ function Get-VelocityLandingCandidates([string]$Container,[datetime]$Now=[dateti
     }
   } catch {$gaps+=@("product-issues: $($_.Exception.Message)")}
   try {
-    $history=Read-ExactHeadReviewHistory -Path (Join-Path $Container '.orchestrator/dispatch-log.jsonl')
+    $history=Read-ExactHeadReviewHistory -Path (Join-Path $Container '.orchestrator/dispatch-log.jsonl') -RequireTerminated
     if(-not $history.complete){throw $history.reason}
     $dispatch=Get-VelocityDispatchRows @($history.rows) -HistoryRows
     $rows=$dispatch.rows;$legacy=$dispatch.legacyDispatchRows;$nonPositive=$dispatch.nonPositiveIssueDispatchRows

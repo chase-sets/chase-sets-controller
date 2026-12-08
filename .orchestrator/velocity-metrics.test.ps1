@@ -1032,6 +1032,16 @@ function Get-LiveDispatchOwnership($Runtime,$Temp,$Container){[pscustomobject]@{
     $null=Update-MergeHoldState -Path (Join-Path $runtime 'merge-hold-state.json') -Action Initialize -ExpectedRevision 0 -Reconciled -Now $at.AddMinutes(-10)
     $facts=Get-VelocityFacts $root $at
     Assert-Velocity ($facts.complete -and (@($facts.productPrs|ForEach-Object pr)-join ',') -ceq (@($selection.candidates|ForEach-Object pr)-join ',')) "selector and collector use same cohort: $($facts.gaps -join ',')"
+    $terminated=[IO.File]::ReadAllBytes($logPath)
+    try {
+      [IO.File]::AppendAllText($logPath,'{"kind":"lane-blocked","issue":905601')
+      $torn=Get-VelocityLandingCandidates $root $at
+      Assert-Velocity (-not $torn.complete -and @($torn.gaps) -ccontains 'dispatch-log: HISTORY_UNTERMINATED_OR_MOVED' -and
+        @($torn.dispatchRows).Count -eq 0 -and -not $torn.authorityHistory.complete) 'velocity selector treated a torn dispatch ledger as complete authority'
+      $tornFacts=Get-VelocityFacts $root $at
+      $tornReport=Get-VelocityReport $tornFacts $at @()
+      Assert-Velocity (-not $tornFacts.complete -and -not $tornReport.factsComplete) 'velocity report treated a torn dispatch ledger as complete facts'
+    } finally { [IO.File]::WriteAllBytes($logPath,$terminated) }
     # Terminal exclusion and admitted re-entry use canonical routing/history,
     # not a PR title, kind label, plain dispatch note or stale observation window.
     $stop=@{ts=$at.AddMinutes(-2).ToString('o');kind='lane-blocked';issue=905601;lane='synthetic-905601';outcome='REPLAN_REQUIRED'}

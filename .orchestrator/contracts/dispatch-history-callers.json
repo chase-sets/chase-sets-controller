@@ -509,7 +509,7 @@
       "mode": "one-pass-stream",
       "projection": "dispatch-count/v1",
       "peakEnvelope": "parsed-history",
-      "callSha256": "7b89701dccc13b0b622a451ecbaa77ac16725326c6b35e4e7582430abaa03b9a"
+      "callSha256": "f86f67dfcf3ee2e9225633d75fd433b47642e5a66c0112398ff2beea77c23b3f"
     },
     {
       "path": ".orchestrator/waiting-on-todd.ps1",
