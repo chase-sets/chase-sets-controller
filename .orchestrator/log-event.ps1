@@ -1122,7 +1122,7 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
     }
     $requiresReason = -not $ranked -or ($selection.skippedAbove.Count -gt 0 -and $selection.action -cne 'pr-open')
     if ($null -ne $selection.outOfOrderReason) {
-      if ($selection.outOfOrderReason -isnot [string] -or
+      if (-not $requiresReason -or $selection.outOfOrderReason -isnot [string] -or
           [Array]::IndexOf(@('footprint-conflict','breaker-repair','todd-named','not-dispatchable','unblocks-product','p0-emergency'), $selection.outOfOrderReason) -lt 0 -or
           $selection.outOfOrderEvidence -isnot [string] -or [string]::IsNullOrWhiteSpace($selection.outOfOrderEvidence) -or
           $selection.outOfOrderEvidence.Length -gt 4096 -or $selection.outOfOrderEvidence -match '[\x00-\x1f\x7f]') {

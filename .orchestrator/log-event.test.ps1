@@ -67,7 +67,8 @@ function Test-NextWorkSelectionPair {
     $null -eq $planningRows[1].issue -and $null -eq $planningRows[1].skippedAbove) 'planning exemption has an adjacent row and explicit nulls'
   $before = (Get-FileHash -LiteralPath $pairPath).Hash
   foreach ($edit in @(@{untrustedExtra='value'}, @{frontierRank='2'}, @{skippedAbove=90}, @{skippedAbove=@(123)},
-      @{outOfOrderEvidence=$null}, @{enforcement='enfor'+[char]0x00ad+'ced'}, @{nextWorkSha256='unbound'})) {
+      @{outOfOrderEvidence=$null}, @{enforcement='enfor'+[char]0x00ad+'ced'}, @{nextWorkSha256='unbound'},
+      @{frontierRank=1;skippedAbove=@()}, @{action='pr-open'})) {
     $bad = $sample.Clone(); foreach ($field in $edit.Keys) {$bad[$field]=$edit[$field]}
     $routeArgs.NextWorkSelection = $bad | ConvertTo-Json -Compress
     Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
@@ -78,7 +79,7 @@ function Test-NextWorkSelectionPair {
   Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
   Assert-Refused { & $logger -Log dispatch -Kind next-work-selection -OutFile $pairPath -NoBoard | Out-Null } 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
   Assert-Log ((Get-FileHash -LiteralPath $pairPath).Hash -ceq $before) 'refused selections leave both rows unwritten'
-  Write-Output 'PASS next-work selection: exact adjacent routing pair, null planning evidence, ten zero-append refusals'
+  Write-Output 'PASS next-work selection: exact adjacent routing pair, null planning evidence, twelve zero-append refusals'
 }
 function Test-StrictControllerWriter {
   Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Force -DisableNameChecking
