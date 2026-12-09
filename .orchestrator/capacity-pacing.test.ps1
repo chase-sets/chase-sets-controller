@@ -202,7 +202,15 @@ function Test-AttachedProductCensus {
     }
     $incomplete = Get-LiveDispatchOwnership $fixture.runtime $fixture.temp $fixture.container -IncludeAttachedProduct -DeadlineMs 60000
     Assert-CensusFixture ($incomplete.health.status -ceq 'partial' -and $incomplete.activeLanes.Count -eq 0) 'truncated native roster cannot admit an attached owner'
+    $expectedRefusal = '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:[^:,]+:attached=git-roster$'
+    try { [void](Get-HandoffOwnership); throw 'expected truncated handoff roster refusal' }
+    catch { if ($_.Exception.Message -cnotmatch $expectedRefusal) { throw } }
+    Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'a typed handoff refusal leaves owner bytes unchanged'
   }
+  $opaqueDiagnostic = @{health=@{diagnostics=@([ordered]@{
+    code='worktree-outside-container'; lane='fixture'; attachedProofReason='unclassified Git error with private path'
+  })}}
+  Assert-CensusFixture ((Get-DispatchBlockingDiagnostics $opaqueDiagnostic) -ceq 'worktree-outside-container:fixture') 'formatter does not echo unclassified Git exceptions'
   $matching = @($records | Where-Object {
     Test-DispatchSameCanonicalPath ($_.Split([char]0)[0].Substring(9)) $seat
   })

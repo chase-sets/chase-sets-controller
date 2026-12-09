@@ -96,10 +96,21 @@ function Get-LaneHealthStatus([object[]]$Diagnostics) {
   return "ok"
 }
 
+function Get-DispatchAttachedProofFailureReason([string]$Reason) {
+  if ($Reason -cin @('linked-proof-incomplete','git-deadline','git-environment','git-output-bound','git-roster','git-path','git-identity')) { return $Reason }
+}
+
 function Get-DispatchBlockingDiagnostics($Ownership) {
   return (@($Ownership.health.diagnostics | Where-Object {
     (Get-LaneDiagnosticSeverity ([string]$_.code)) -ceq 'blocking'
-  } | ForEach-Object { "$($_.code):$($_.lane)" }) -join ',')
+  } | ForEach-Object {
+    $entry = "$($_.code):$($_.lane)"
+    if ($_.code -ceq 'worktree-outside-container' -and $_ -is [Collections.IDictionary] -and $_.Contains('attachedProofReason')) {
+      $attachedReason = Get-DispatchAttachedProofFailureReason $_.attachedProofReason
+      if ($attachedReason) { $entry += ":attached=$attachedReason" }
+    }
+    $entry
+  }) -join ',')
 }
 
 # The projection proves only membership of the one canonical platform repository,
@@ -259,7 +270,8 @@ function Read-ProductCensusAttachedRoster([IO.TextReader]$Reader, [string]$Workt
   return $proof
 }
 
-function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoot, $Budget) {
+function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoot, $Budget, [ref]$FailureReason) {
+  $FailureReason.Value = 'linked-proof-incomplete'
   try {
     if (Test-Path Env:GIT_WORK_TREE) { throw 'git-environment' }
     $main = Get-DispatchCanonicalExistingPath (Join-Path $ContainerRoot 'main')
@@ -305,6 +317,8 @@ function Get-AttachedProductCensusProof([string]$Worktree, [string]$ContainerRoo
     return $proof
   } catch {
     # This optional projection cannot turn incomplete Git evidence into a live owner.
+    $typedReason = Get-DispatchAttachedProofFailureReason $_.Exception.Message
+    if ($typedReason) { $FailureReason.Value = $typedReason }
     return $null
   }
 }
@@ -1724,6 +1738,7 @@ function Get-LiveDispatchOwnership(
     }
     $platformSeat = $false
     $attachedProduct = $null
+    $attachedProofReason = $null
     if (-not [string]::Equals(
         (Split-Path -Parent $canonicalWorktree),
         $containerResolved,
@@ -1735,7 +1750,7 @@ function Get-LiveDispatchOwnership(
       if ($IncludeAttachedProduct -and (-not $useGitSnapshot -or
           (-not $gitSnapshotFailed -and $gitSnapshot.ContainsKey($canonicalWorktree) -and
           $gitSnapshot[$canonicalWorktree].status -ceq 'ok'))) {
-        $attachedProduct = Get-AttachedProductCensusProof $canonicalWorktree $containerResolved $productBudget
+        $attachedProduct = Get-AttachedProductCensusProof $canonicalWorktree $containerResolved $productBudget ([ref]$attachedProofReason)
       }
       if ($null -eq $attachedProduct) {
         $proof = if ($ProductCensus) { Test-ProductCensusPlatformSeat $canonicalWorktree $record $containerResolved $productBudget $productAnchors } else { $null }
@@ -1743,6 +1758,7 @@ function Get-LiveDispatchOwnership(
           $counts.inactive += 1
           $diagnostic = [ordered]@{ code = "worktree-outside-container"; lane = [string]$record.lane }
           if ($ProductCensus) { $diagnostic.reason = $proof.reason }
+          if ($attachedProofReason) { $diagnostic.attachedProofReason = $attachedProofReason }
           $diagnostics += $diagnostic
           continue
         }
