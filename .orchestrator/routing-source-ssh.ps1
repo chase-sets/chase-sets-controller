@@ -1,0 +1,97 @@
+function ConvertFrom-RoutingSourceSnapshot([string]$Envelope) {
+  try {
+    if ($Envelope.Length -eq 0 -or $Envelope.Length -gt 6MB) { throw 'snapshot size' }
+    $entries = ConvertFrom-Json -InputObject $Envelope -AsHashtable -NoEnumerate -Depth 4
+    if ($entries -isnot [array] -or $entries.Count -ne 4) { throw 'snapshot files' }
+    $encoding = [Text.UTF8Encoding]::new($false,$true)
+    $files = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $entries) {
+      if ($entry -isnot [Collections.IDictionary] -or $entry.Count -ne 3 -or
+          $entry.name -isnot [string] -or $entry.name -cnotmatch '\A(?:routing-policy[.]json|model-registry[.]json|benchmarks/[A-Za-z0-9._-]+[.]json)\z' -or
+          $entry.sha256 -isnot [string] -or $entry.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or $entry.body -isnot [string]) {
+        throw 'snapshot entry'
+      }
+      $bytes = [Convert]::FromBase64String($entry.body)
+      if ($bytes.Length -eq 0 -or $bytes.Length -gt 1MB -or
+          [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $entry.sha256) {
+        throw 'snapshot digest'
+      }
+      $sourceJson = $encoding.GetString($bytes)
+      if ($sourceJson -cnotmatch '\A[ \t\r\n]*\{') { throw 'snapshot document' }
+      $value = ConvertFrom-Json -InputObject $sourceJson -Depth 100 -DateKind String -NoEnumerate -ErrorAction Stop
+      if ($value -is [array] -or $value -isnot [pscustomobject]) { throw 'snapshot document' }
+      $files.Add($entry.name,$value)
+    }
+    foreach ($required in 'routing-policy.json','model-registry.json','benchmarks/latest.json') {
+      if (-not $files.ContainsKey($required)) { throw 'snapshot missing input' }
+    }
+    $latest = $files['benchmarks/latest.json']
+    if ($latest.file -isnot [string] -or $latest.file -cnotmatch '\A[A-Za-z0-9._-]+[.]json\z' -or
+        $latest.file -ieq 'latest.json' -or -not $files.ContainsKey("benchmarks/$($latest.file)")) { throw 'snapshot benchmark' }
+    return [pscustomobject]@{
+      policy = $files['routing-policy.json']; registry = $files['model-registry.json']
+      latest = $latest; snapshot = $files["benchmarks/$($latest.file)"]
+    }
+  } catch { throw 'ROUTING_SOURCE_SNAPSHOT_INVALID' }
+}
+
+function Read-RoutingSourceSsh {
+  # Read exactly the producer's policy, registry, benchmark pointer and named
+  # benchmark. A double read rejects a publication that moves during capture.
+  $publisherRead = @'
+import base64, hashlib, json, os, pathlib, re, stat
+
+root = (pathlib.Path.home() / 'AgentPools/state').resolve(strict=True)
+
+def check_exportable(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if re.fullmatch(r'authorization|password|secret|credentials?|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|cookie|token', k, re.I):
+                raise ValueError('excluded field')
+            check_exportable(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            check_exportable(v)
+    elif isinstance(obj, str) and re.search(r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:ghp_|github_pat_|sk-proj-|sk-ant-)[A-Za-z0-9_-]{20,}', obj):
+        raise ValueError('excluded value')
+
+def read(name):
+    path = root / name
+    if path.resolve(strict=True) != path:
+        raise ValueError('noncanonical input')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+        meta = os.fstat(f.fileno())
+        if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= 1048576:
+            raise ValueError('invalid input')
+        data = f.read(1048577)
+        if len(data) != meta.st_size:
+            raise ValueError('input changed')
+        check_exportable(json.loads(data))
+        return data
+
+try:
+    latest = read('benchmarks/latest.json')
+    leaf = json.loads(latest)['file']
+    if not re.fullmatch(r'[A-Za-z0-9._-]+[.]json', leaf) or leaf.lower() == 'latest.json':
+        raise ValueError('invalid benchmark name')
+    names = ['routing-policy.json', 'model-registry.json', 'benchmarks/latest.json', 'benchmarks/' + leaf]
+    files = {n: read(n) for n in names}
+    if files['benchmarks/latest.json'] != latest or any(read(n) != data for n, data in files.items()):
+        raise ValueError('publication changed')
+    print(json.dumps([
+        {'name': n, 'sha256': hashlib.sha256(data).hexdigest(), 'body': base64.b64encode(data).decode('ascii')}
+        for n, data in files.items()
+    ], separators=(',', ':')))
+except Exception:
+    raise SystemExit('routing source unreadable')
+'@
+  $ssh = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($null -eq $ssh) { throw 'ROUTING_SOURCE_SSH_MISSING' }
+  try {
+    $stdout = @($publisherRead | & $ssh.Source -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no `
+      -o ClearAllForwardings=yes -o ConnectTimeout=5 -o ServerAliveInterval=3 -o ServerAliveCountMax=2 `
+      minipc timeout 12s python3 - 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $stdout.Count -ne 1) { throw 'ssh result' }
+  } catch { throw 'ROUTING_SOURCE_SSH_UNAVAILABLE' }
+  return ConvertFrom-RoutingSourceSnapshot $stdout[0]
+}
