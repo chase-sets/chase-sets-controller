@@ -254,6 +254,61 @@ function Test-AttachedProductCensus {
     catch { if ($_.Exception.Message -cnotmatch $expectedRefusal) { throw } }
     Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'a typed handoff refusal leaves owner bytes unchanged'
   }
+  function Invoke-CensusOverlayFixture([System.Collections.IDictionary]$Overlay, [scriptblock]$Observe) {
+    $saved = @{}
+    try {
+      foreach ($name in $Overlay.Keys) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $Overlay[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($name,$Overlay[$name]) }
+      }
+      & $Observe
+    } finally {
+      foreach ($name in $saved.Keys) {
+        if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($name,$saved[$name]) }
+      }
+    }
+  }
+  $overlay = [ordered]@{
+    GIT_CONFIG_COUNT='4'
+    GIT_CONFIG_KEY_0='credential.https://transport.example.invalid/a/b.helper'; GIT_CONFIG_VALUE_0='inert-fixture'
+    GIT_CONFIG_KEY_1='credential.https://transport.example.invalid/a/b.useHttpPath'; GIT_CONFIG_VALUE_1='true'
+    GIT_CONFIG_KEY_2='http.https://transport.example.invalid/a/b.followRedirects'; GIT_CONFIG_VALUE_2='false'
+    GIT_CONFIG_KEY_3='http.https://transport.example.invalid/a/b.proactiveAuth'; GIT_CONFIG_VALUE_3='none'
+  }
+  Invoke-CensusOverlayFixture $overlay {
+    $pacedOverlay = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+    Assert-CensusFixture ($null -eq $pacedOverlay.reason -and $pacedOverlay.liveLanes.codex -eq 1) `
+      'transport-only Git overlay preserves the exact attached owner in ordinary pacing'
+    $handoffOverlay = Get-HandoffOwnership
+    Assert-CensusFixture ($handoffOverlay.activeLanes.Count -eq 1 -and $handoffOverlay.activeLanes[0].launchId -ceq $owner.record.launchId) `
+      'transport-only Git overlay preserves the exact attached owner in stock handoff'
+    try { [void](Invoke-ProductCensusGit $fixture.main @('remote') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000}); throw 'expected out-of-scope Git command refusal' }
+    catch { if ($_.Exception.Message -cne 'git-environment') { throw } }
+  }
+  foreach ($change in @(
+    @{name='origin rewrite';key='GIT_CONFIG_KEY_3';value='url.https://example.invalid/.insteadOf'},
+    @{name='included config';key='GIT_CONFIG_KEY_3';value='include.path'},
+    @{name='unknown transport key';key='GIT_CONFIG_KEY_3';value='http.https://example.invalid/a.sslVerify'},
+    @{name='unknown indexed member';key='GIT_CONFIG_VALUE_4';value='inert-fixture'},
+    @{name='missing indexed value';key='GIT_CONFIG_VALUE_3';value=$null},
+    @{name='legacy config parameters';key='GIT_CONFIG_PARAMETERS';value='inert-fixture'},
+    @{name='repository selector';key='GIT_WORK_TREE';value=$fixture.parent}
+  )) {
+    $invalid = [ordered]@{} + $overlay
+    $invalid[$change.key] = $change.value
+    Invoke-CensusOverlayFixture $invalid {
+      try { [void](Invoke-ProductCensusGit $fixture.main @('rev-parse','--absolute-git-dir') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000}); throw 'accepted unsafe Git overlay' }
+      catch { Assert-CensusFixture ($_.Exception.Message -ceq 'git-environment') "native proof refuses $($change.name) before Git" }
+      $refused = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+      Assert-CensusFixture ($refused.reason -ceq 'CENSUS_UNHEALTHY') "pacing refuses $($change.name)"
+      try { [void](Get-HandoffOwnership); throw 'expected unsafe Git overlay refusal' }
+      catch { Assert-CensusFixture ($_.Exception.Message -cmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:attached-seat(?::attached=git-environment)?$') "handoff refuses $($change.name)" }
+    }
+  }
+  Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'overlay observations leave owner bytes unchanged'
+  Write-Output 'CONTROL attached transport-only Git overlay PASS: both canonical consumers and seven refusals.'
   $platform = New-CensusFixtureOwner $fixture
   $mixed = Get-HandoffOwnership
   Assert-CensusFixture ($mixed.activeLanes.Count -eq 1 -and $mixed.activeLanes[0].launchId -ceq $owner.record.launchId -and
@@ -275,6 +330,12 @@ function Test-AttachedProductCensus {
   [void](Invoke-CensusFixtureGit $fixture.main @('remote','set-url','origin','https://example.invalid/not-product.git'))
   $wrongAnchor = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
   Assert-CensusFixture ($wrongAnchor.reason -ceq 'CENSUS_UNHEALTHY') 'a wrong anchor cannot admit an attached owner'
+  Invoke-CensusOverlayFixture $overlay {
+    $wrongAnchorOverlay = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
+    Assert-CensusFixture ($wrongAnchorOverlay.reason -ceq 'CENSUS_UNHEALTHY') 'a transport overlay does not excuse a wrong anchor'
+    try { [void](Get-HandoffOwnership); throw 'expected wrong-anchor handoff refusal' }
+    catch { if ($_.Exception.Message -cnotmatch '^CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=worktree-outside-container:attached-seat(?::attached=linked-proof-incomplete)?$') { throw } }
+  }
   [void](Invoke-CensusFixtureGit $fixture.main @('remote','set-url','origin',$origin))
   [IO.File]::Delete($owner.path)
   $lookalike = Join-Path $fixture.parent 'separate-clone'
@@ -291,7 +352,7 @@ function Test-AttachedProductCensus {
 try {
   Test-LiveAdviceOrigin
   # The fixture owns its Git repositories and must not inherit harness-provided
-  # config injection. The actual census still refuses such an environment.
+  # config injection. Exercise the admissible and refused overlays explicitly.
   $savedGitConfig = @{}
   try {
     foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {
