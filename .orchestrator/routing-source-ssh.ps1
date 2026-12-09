@@ -90,7 +90,7 @@ function Read-RoutingSourceSsh {
   # Read exactly the producer's policy, registry, benchmark pointer and named
   # benchmark. A double read rejects a publication that moves during capture.
   $publisherRead = @'
-import base64, hashlib, json, os, pathlib, re, stat
+import base64, hashlib, json, math, os, pathlib, re, stat
 
 root = (pathlib.Path.home() / 'AgentPools/state').resolve(strict=True)
 
@@ -105,8 +105,15 @@ def unique_object(pairs):
 def reject_constant(_):
     raise ValueError('nonfinite constant')
 
+def finite_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError('nonfinite number')
+    return value
+
 def document(data):
-    obj = json.loads(data.decode('utf-8'), object_pairs_hook=unique_object, parse_constant=reject_constant)
+    obj = json.loads(data.decode('utf-8'), object_pairs_hook=unique_object,
+                     parse_constant=reject_constant, parse_float=finite_float)
     if not isinstance(obj, dict):
         raise ValueError('not a document')
     check_exportable(obj)

@@ -95,7 +95,7 @@ if ($IsWindows) {
     $now = [DateTimeOffset]::UtcNow
     try {
       $testData = New-RoutingDataFixture -Root $scratch -NowUtc $now -Families @(
-        [pscustomobject]@{name='sol';provider='codex';current='fixture-sol';historical=@()})
+        [pscustomobject]@{name='sol';provider='codex';current='fixture-sol';historical=@('fixture-old')})
       $resolver = Join-Path $scratch 'routing-data.ps1'
       [IO.File]::Copy((Join-Path $PSScriptRoot 'routing-data.ps1'),$resolver)
       [IO.File]::Copy((Join-Path $PSScriptRoot 'agentpools-endpoint.ps1'),(Join-Path $scratch 'agentpools-endpoint.ps1'))
@@ -117,6 +117,20 @@ function Read-RoutingSourceSsh {
       $selection = @{Row=11;Harness='codex';Model='fixture-sol';Effort='high';ReadOnly=$true;LkgPath=$testData.lkgPath;NowUtc=$now}
       $chosen = Resolve-RoutingSelection @selection
       if ($chosen.model -cne 'fixture-sol' -or $chosen.usedLastKnownGood) { throw 'fresh source did not admit the exact route' }
+      $assertModel=$loggerAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -ceq 'Assert-ExactModelVersion'},$true)
+      if (-not $assertModel) { throw 'missing logger model assertion' }
+      . ([scriptblock]::Create($assertModel.Extent.Text))
+      $DispatchRoutingSchema=''
+      Assert-ExactModelVersion 'Model' 'fixture-sol'
+      foreach ($control in @(
+          @('sol',"Model 'sol' is not an exact selectable model version; aliases and family names are forbidden"),
+          @('fixture-old',"Model 'fixture-old' is retired; use fixture-sol for new rows")
+        )) {
+        $observed=''
+        try { Assert-ExactModelVersion 'Model' $control[0] } catch { $observed=$_.Exception.Message }
+        if ($observed -cne $control[1]) { throw "unexpected logger model refusal: $observed" }
+      }
       $remoteSnapshot.registry.models.'fixture-sol'.admittedEfforts = @()
       foreach ($expected in 'EFFORT_NOT_ADMITTED','REGISTRY_STALE_GENERATED_AT','ROUTING_SOURCE_SSH_UNAVAILABLE') {
         if ($expected -ceq 'REGISTRY_STALE_GENERATED_AT') { $remoteSnapshot.registry.generatedAt = $now.AddHours(-4).ToString('o') }
@@ -124,6 +138,11 @@ function Read-RoutingSourceSsh {
         $observed = ''
         try { [void](Resolve-RoutingSelection @selection) } catch { $observed = $_.Exception.Message }
         if ($observed -cne $expected) { throw "expected $expected, got $observed" }
+        if ($expected -cne 'EFFORT_NOT_ADMITTED') {
+          $observed=''
+          try { Assert-ExactModelVersion 'Model' 'fixture-sol' } catch { $observed=$_.Exception.Message }
+          if ($observed -cne $expected) { throw "logger authority expected $expected, got $observed" }
+        }
       }
       Write-Output 'PASS default routing: fresh grant accepted; withdrawal, staleness and source failure refuse despite positive local cache'
 

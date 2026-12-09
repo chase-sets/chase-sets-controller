@@ -213,18 +213,12 @@ function Assert-ExactModelVersion([string]$Field, [string]$Value) {
     # The v2 producer validates registry admission at the closed routing boundary below.
     return
   }
-  try {
-    $routing = Get-RoutingData -ReadOnly
-    $identity = Get-RoutingModelIdentity $routing.registry $Value
-    if ($null -eq $identity) { throw "$Field '$Value' is not an exact selectable model version; aliases and family names are forbidden" }
-    if (-not $identity.current) {
-      $current = [string]$routing.registry.families.PSObject.Properties[$identity.family].Value.current
-      throw "$Field '$Value' is retired; use $current for new rows"
-    }
-  } catch {
-    if ($_.Exception.Message -cmatch '\A(?:ROUTING_SOURCE_SSH_MISSING|ROUTING_SOURCE_SSH_UNAVAILABLE|ROUTING_SOURCE_SSH_CLEANUP_FAILED|ROUTING_SOURCE_SNAPSHOT_INVALID)\z' -or
-        $_.Exception.Message -match ' is retired; use | is not an exact selectable model version') { throw }
-    throw "$Field '$Value' is not an exact selectable model version; aliases and family names are forbidden"
+  $routing = Get-RoutingData -ReadOnly
+  $identity = Get-RoutingModelIdentity $routing.registry $Value
+  if ($null -eq $identity) { throw "$Field '$Value' is not an exact selectable model version; aliases and family names are forbidden" }
+  if (-not $identity.current) {
+    $current = [string]$routing.registry.families.PSObject.Properties[$identity.family].Value.current
+    throw "$Field '$Value' is retired; use $current for new rows"
   }
 }
 
