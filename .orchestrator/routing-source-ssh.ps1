@@ -35,6 +35,18 @@ function ConvertFrom-RoutingSourceSnapshot([string]$Envelope) {
   } catch { throw 'ROUTING_SOURCE_SNAPSHOT_INVALID' }
 }
 
+function Read-RoutingSshEnvelope([IO.Stream]$Stream,[Threading.CancellationToken]$Cancellation,[int]$MaxBytes=6MB) {
+  $buffer = [byte[]]::new(8192)
+  $captured = [IO.MemoryStream]::new()
+  try {
+    while (($count = $Stream.ReadAsync($buffer,0,$buffer.Length,$Cancellation).GetAwaiter().GetResult()) -gt 0) {
+      if ($captured.Length + $count -gt $MaxBytes) { throw 'ROUTING_SOURCE_SNAPSHOT_INVALID' }
+      $captured.Write($buffer,0,$count)
+    }
+    return [Text.UTF8Encoding]::new($false,$true).GetString($captured.ToArray())
+  } finally { $captured.Dispose() }
+}
+
 function Read-RoutingSourceSsh {
   # Read exactly the producer's policy, registry, benchmark pointer and named
   # benchmark. A double read rejects a publication that moves during capture.
@@ -87,11 +99,38 @@ except Exception:
 '@
   $ssh = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($null -eq $ssh) { throw 'ROUTING_SOURCE_SSH_MISSING' }
+  $start = [Diagnostics.ProcessStartInfo]::new($ssh.Source)
+  $start.UseShellExecute = $false
+  $start.CreateNoWindow = $true
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+  foreach ($arg in @('-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',
+      '-o','ClearAllForwardings=yes','-o','ConnectTimeout=5','-o','ServerAliveInterval=3','-o','ServerAliveCountMax=2',
+      'minipc','timeout','12s','python3','-')) { [void]$start.ArgumentList.Add($arg) }
+  $process = $null
+  $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
   try {
-    $stdout = @($publisherRead | & $ssh.Source -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no `
-      -o ClearAllForwardings=yes -o ConnectTimeout=5 -o ServerAliveInterval=3 -o ServerAliveCountMax=2 `
-      minipc timeout 12s python3 - 2>$null)
-    if ($LASTEXITCODE -ne 0 -or $stdout.Count -ne 1) { throw 'ssh result' }
-  } catch { throw 'ROUTING_SOURCE_SSH_UNAVAILABLE' }
-  return ConvertFrom-RoutingSourceSnapshot $stdout[0]
+    $process = [Diagnostics.Process]::Start($start)
+    $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null,8192,$deadline.Token)
+    $process.StandardInput.WriteLine($publisherRead)
+    $process.StandardInput.Close()
+    $stdout = Read-RoutingSshEnvelope $process.StandardOutput.BaseStream $deadline.Token
+    [void]$process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
+    [void]$discard.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) { throw 'ssh result' }
+  } catch {
+    if ($_.Exception.Message -ceq 'ROUTING_SOURCE_SNAPSHOT_INVALID') { throw }
+    throw 'ROUTING_SOURCE_SSH_UNAVAILABLE'
+  } finally {
+    if ($null -ne $process) {
+      $process.StandardInput.Dispose()
+      $process.StandardOutput.Dispose()
+      $process.StandardError.Dispose()
+      $process.Dispose()
+    }
+    $deadline.Dispose()
+  }
+  return ConvertFrom-RoutingSourceSnapshot $stdout
 }
