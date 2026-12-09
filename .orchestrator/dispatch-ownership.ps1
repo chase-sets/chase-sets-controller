@@ -97,7 +97,9 @@ function Get-LaneHealthStatus([object[]]$Diagnostics) {
 }
 
 function Get-DispatchAttachedProofFailureReason([string]$Reason) {
-  if ($Reason -cin @('linked-proof-incomplete','git-deadline','git-environment','git-output-bound','git-roster','git-path','git-identity')) { return $Reason }
+  foreach ($allowed in @('linked-proof-incomplete','git-deadline','git-environment','git-output-bound','git-roster','git-path','git-identity')) {
+    if ([string]::Equals($Reason, $allowed, [StringComparison]::Ordinal)) { return $allowed }
+  }
 }
 
 function Get-DispatchBlockingDiagnostics($Ownership) {
