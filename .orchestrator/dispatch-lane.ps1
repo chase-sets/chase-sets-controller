@@ -587,7 +587,7 @@ $nextWorkSelection = if ($nextWorkRequested) {
     Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable
   } else {
     Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus {
-      Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus
+      Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus -IncludeAttachedProduct
     }
   }
 }

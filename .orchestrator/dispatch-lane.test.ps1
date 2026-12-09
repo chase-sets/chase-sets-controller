@@ -67,6 +67,20 @@ try {
   $tokens=$null;$errors=$null
   $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'dispatch-lane.ps1'),[ref]$tokens,[ref]$errors)
   if($errors.Count){throw 'launcher parse failed'}
+  $selector=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkDispatchSelection'},$true))
+  Assert-True ($selector.Count -eq 1) 'ranked launch must have one selection call'
+  $readers=@($selector[0].CommandElements | Where-Object { $_ -is [Management.Automation.Language.ScriptBlockExpressionAst] })
+  Assert-True ($readers.Count -eq 1) 'ranked launch must have one census callback'
+  $readback=& {
+    $runtimeRoot=$routingRoot; $tempRoot=$routingRoot; $container=$routingRoot
+    function Get-LiveDispatchOwnership([string]$RuntimeRoot,[string]$TempRoot,[string]$ContainerRoot,[switch]$ProductCensus,[switch]$IncludeAttachedProduct) {
+      [pscustomobject]@{ product=[bool]$ProductCensus; attached=[bool]$IncludeAttachedProduct; roots=@($RuntimeRoot,$TempRoot,$ContainerRoot) }
+    }
+    & ($readers[0].ScriptBlock.GetScriptBlock())
+  }
+  Assert-True ($readback.product -and $readback.attached -and $readback.roots.Count -eq 3 -and
+    @($readback.roots | Where-Object { $_ -cne $routingRoot }).Count -eq 0) 'ranked launch must use the strict attached-product census for its own runtime roots'
+  Write-Output 'PASS ranked launch census callback requests strict attached-product proof'
   $calls=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.Extent.Text.Contains('-DispatchRoutingSchema $routingSchema')},$true))
   if($calls.Count -ne 1){throw 'routing call must have one canonical owner'}
   $block=$calls[0].Parent
