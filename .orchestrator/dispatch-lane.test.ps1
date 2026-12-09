@@ -2649,7 +2649,8 @@ if (& $runPart 'dispatch-guard-regression') {
   Invoke-DispatchMeasuredCase 'dispatch-guard-regression' 'dispatch-guard-regression' { Test-RegressionUnderLoadIsNotMasked }
 }
 if (& $runPart 'dispatch-incident-a-route') { Invoke-DispatchMeasuredCase 'dispatch-incident-a-route' 'dispatch-incident-a-route' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-a-route' } }
-if (& $runPart 'dispatch-incident-a-binding') { Invoke-DispatchMeasuredCase 'dispatch-incident-a-binding' 'dispatch-incident-a-binding' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-a-binding' } }
+if (& $runPart 'dispatch-incident-a-binding-structure') { Invoke-DispatchMeasuredCase 'dispatch-incident-a-binding-structure' 'dispatch-incident-a-binding-structure' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-a-binding-structure' } }
+if (& $runPart 'dispatch-incident-a-binding-mutants') { Invoke-DispatchMeasuredCase 'dispatch-incident-a-binding-mutants' 'dispatch-incident-a-binding-mutants' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-a-binding-mutants' } }
 if (& $runPart 'dispatch-incident-a-source-native') { Invoke-DispatchMeasuredCase 'dispatch-incident-a-source-native' 'dispatch-incident-a-source-native' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-a-source-native' } }
 if (& $runPart 'dispatch-incident-b-route-baseline') { Invoke-DispatchMeasuredCase 'dispatch-incident-b-route-baseline' 'dispatch-incident-b-route-baseline' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-b-route-baseline' } }
 if (& $runPart 'dispatch-incident-b-route-matrix') { Invoke-DispatchMeasuredCase 'dispatch-incident-b-route-matrix' 'dispatch-incident-b-route-matrix' { Invoke-7963ResumeCarriers -Carriers @('dispatch') -Part 'dispatch-incident-b-route-matrix' } }

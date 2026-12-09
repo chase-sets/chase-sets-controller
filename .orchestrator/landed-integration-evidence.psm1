@@ -76,9 +76,18 @@ function ConvertTo-RebaseOwner($Record, [string]$Path) {
 }
 function Get-RebaseProcessChain {
   $chain = [Collections.Generic.List[object]]::new(); $id = $PID
-  $seen = [Collections.Generic.HashSet[int]]::new()
+  $seen = [Collections.Generic.Dictionary[int,string]]::new()
   while ($id -gt 0) {
-    if (-not $seen.Add($id)) { throw 'OWED_REBASE_OWNER_UNAUTHORIZED: process cycle' }
+    if ($seen.ContainsKey($id)) {
+      $previous = $chain[$chain.Count-1]
+      $repeatStart = Get-DispatchProcessStartIdentity $id
+      # An older process can retain a parent PID now held by a newer process
+      # already in this chain. Stop at that stale edge only on exact identity
+      # and strict time reversal. A self-edge or uncertain identity still fails.
+      if ($id -ne $previous.id -and $repeatStart -and [string]::Equals($repeatStart,$seen[$id],[StringComparison]::Ordinal) -and
+          [datetimeoffset]$repeatStart -gt [datetimeoffset]$previous.start) { break }
+      throw 'OWED_REBASE_OWNER_UNAUTHORIZED: process cycle'
+    }
     $rows = @(Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction Stop)
     if ($rows.Count -ne 1) { throw 'OWED_REBASE_OWNER_UNAUTHORIZED: process unknown' }
     $start = Get-DispatchProcessStartIdentity $id
@@ -87,10 +96,11 @@ function Get-RebaseProcessChain {
       break
     }
     if ($chain.Count -and [datetimeoffset]$start -gt [datetimeoffset]$chain[$chain.Count-1].start) { break } # A reused parent PID is an exited parent (#8103): the chain ends here.
+    $seen.Add($id,$start)
     $chain.Add([pscustomobject]@{id=$id;start=$start})
     $id = [int]$rows[0].ParentProcessId
-    # A parent may have exited. It cannot be used as authority beyond this point.
-    if ($id -gt 0 -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { break }
+    # An unseen parent may have exited. A repeated PID must pass the identity check above.
+    if ($id -gt 0 -and -not $seen.ContainsKey($id) -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { break }
   }
   return @($chain)
 }

@@ -9,7 +9,8 @@
         { "name": "refusal-foundation", "weight": 1 },
         { "name": "refusal-harness", "weight": 1 },
         { "name": "dispatch-incident-a-route", "weight": 1 },
-        { "name": "dispatch-incident-a-binding", "weight": 1 },
+        { "name": "dispatch-incident-a-binding-structure", "weight": 1 },
+        { "name": "dispatch-incident-a-binding-mutants", "weight": 1 },
         { "name": "dispatch-incident-a-source-native", "weight": 1 },
         { "name": "dispatch-incident-b-route-baseline", "weight": 1 },
         { "name": "dispatch-incident-b-route-matrix", "weight": 1 },
@@ -28,7 +29,7 @@
         { "name": "native-branch-resume", "weight": 1 }
       ],
       "ownership": {
-        "parts": ["dispatch-foundation", "controller-review", "refusal-foundation", "refusal-harness", "dispatch-incident-a-route", "dispatch-incident-a-binding", "dispatch-incident-a-source-native", "dispatch-incident-b-route-baseline", "dispatch-incident-b-route-matrix", "dispatch-incident-b-binding-structure", "dispatch-incident-b-binding-mutants", "dispatch-incident-b-source-binding", "dispatch-incident-b-source-remote", "dispatch-incident-b-native", "dispatch-guard-pid", "dispatch-guard-omission", "dispatch-guard-reuse", "dispatch-guard-arm", "dispatch-guard-timed", "dispatch-guard-regression", "native-branch-scope", "native-branch-resume"]
+        "parts": ["dispatch-foundation", "controller-review", "refusal-foundation", "refusal-harness", "dispatch-incident-a-route", "dispatch-incident-a-binding-structure", "dispatch-incident-a-binding-mutants", "dispatch-incident-a-source-native", "dispatch-incident-b-route-baseline", "dispatch-incident-b-route-matrix", "dispatch-incident-b-binding-structure", "dispatch-incident-b-binding-mutants", "dispatch-incident-b-source-binding", "dispatch-incident-b-source-remote", "dispatch-incident-b-native", "dispatch-guard-pid", "dispatch-guard-omission", "dispatch-guard-reuse", "dispatch-guard-arm", "dispatch-guard-timed", "dispatch-guard-regression", "native-branch-scope", "native-branch-resume"]
       }
     },
     {
@@ -77,6 +78,17 @@
       ],
       "ownership": {
         "parts": ["watchdog-foundation", "watchdog-capacity", "watchdog-policy-ac", "watchdog-policy-protected", "watchdog-policy-consumed", "watchdog-policy-unlinked", "watchdog-policy-authentication", "watchdog-policy-scalars", "watchdog-policy-joins", "watchdog-policy-legacy", "watchdog-policy-pos", "watchdog-policy-mutants-admission", "watchdog-policy-mutants-lineage", "watchdog-policy-mutants-envelope", "watchdog-policy-mutants-history", "watchdog-policy-mutants-binding", "watchdog-policy-mutants-joins", "watchdog-host-hold-cases", "watchdog-host-hold-mutants", "watchdog-historical", "watchdog-ordinary", "watchdog-successor", "watchdog-no-escalation"]
+      }
+    },
+    {
+      "identity": "test:diagnostic-admission.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "cost-attribution", "weight": 1 },
+        { "name": "existing-admission", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["cost-attribution", "existing-admission"]
       }
     },
     {
@@ -565,9 +577,10 @@
       "selector": "-Part",
       "parts": [
         { "name": "hosted-controller", "weight": 1 },
-        { "name": "hosted-main", "weight": 3 }
+        { "name": "hosted-product", "weight": 2 },
+        { "name": "hosted-recovery", "weight": 1 }
       ],
-      "ownership": { "parts": ["hosted-controller", "hosted-main"] }
+      "ownership": { "parts": ["hosted-controller", "hosted-product", "hosted-recovery"] }
     },
     {
       "identity": "test:heavy-slot.test.ps1",
@@ -970,6 +983,24 @@
           ]
         },
         {
+          "offset": 662,
+          "remove": 1,
+          "original": [
+            "      [hashtable]$Owners=@{},[hashtable]$ExpectedActions=@{},[scriptblock]$MutateOwnership,[scriptblock]$BeforeApply,[string]$Subject=$script,[switch]$Repeat,[switch]$RequirePlan,[string]$LegacyState=''){"
+          ],
+          "replacement": [
+            "      [hashtable]$Owners=@{},[hashtable]$ExpectedActions=@{},[scriptblock]$MutateOwnership,[scriptblock]$BeforeApply,[string]$Subject=$script,[switch]$Repeat,[switch]$RequirePlan,[string]$LegacyState='',[string]$ExpectedReason=''){"
+          ]
+        },
+        {
+          "offset": 723,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      if($ExpectedReason){Assert-True (@($planned.targets|Where-Object reason -CEQ $ExpectedReason).Count-eq1) \"$Name did not use the expected native collision reason\"}"
+          ]
+        },
+        {
           "offset": 767,
           "remove": 1,
           "original": [
@@ -977,6 +1008,58 @@
           ],
           "replacement": [
             "  if(-not$OwnershipOnly){ if(Test-SuitePart $Part 'graph'){"
+          ]
+        },
+        {
+          "offset": 771,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "  $listShape=New-GraphQueue -TargetFileCount 1",
+            "  ($listShape | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].changedFiles=[long]-1",
+            "  Invoke-GraphControl 'open-list-shape-diagnostic' $listShape $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=list fields=changedFiles'",
+            "",
+            "  $listNumber=New-GraphQueue -TargetFileCount 1",
+            "  ($listNumber | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].number='not-a-pr-number'",
+            "  Invoke-GraphControl 'open-list-invalid-pr-number-diagnostic' $listNumber $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=unknown phase=list fields=number'",
+            "",
+            "  $recomputed=New-GraphQueue -TargetFileCount 1",
+            "  $listed=($recomputed | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0]",
+            "  $listed.mergeable='UNKNOWN';$listed.mergeStateStatus='UNKNOWN'",
+            "  foreach($step in @($recomputed|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
+            "    $step.payload.data.repository.pullRequest.mergeable='CONFLICTING'",
+            "    $step.payload.data.repository.pullRequest.mergeStateStatus='DIRTY'",
+            "  }",
+            "  ($recomputed | Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'",
+            "  Invoke-GraphControl 'open-roster-merge-state-recomputed' $recomputed $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason CONFLICTING",
+            "",
+            "  $moving=New-GraphQueue -TargetFileCount 1",
+            "  $after=($moving | Where-Object name -CEQ 'target-910001-after')",
+            "  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'CLEAN' 1",
+            "  Invoke-GraphControl 'direct-mergeable-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'",
+            "",
+            "  $moving=New-GraphQueue -TargetFileCount 1",
+            "  $after=($moving | Where-Object name -CEQ 'target-910001-after')",
+            "  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1",
+            "  Invoke-GraphControl 'direct-merge-state-status-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'",
+            "",
+            "  $nonString=New-GraphQueue -TargetFileCount 1",
+            "  foreach($step in @($nonString|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
+            "    $step.payload.data.repository.pullRequest.mergeable=@('MERGEABLE')",
+            "  }",
+            "  Invoke-GraphControl 'direct-mergeable-array' $nonString $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'",
+            "",
+            "  $unknown=New-GraphQueue -TargetFileCount 1",
+            "  foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
+            "    $step.payload.data.repository.pullRequest.mergeable='UNKNOWN'",
+            "    $step.payload.data.repository.pullRequest.mergeStateStatus='UNKNOWN'",
+            "  }",
+            "  Invoke-GraphControl 'direct-merge-state-still-unknown' $unknown $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'",
+            "",
+            "  $headMismatch=New-GraphQueue -TargetFileCount 1",
+            "  ($headMismatch | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].headRefOid=('9'*40)",
+            "  Invoke-GraphControl 'open-list-detail-head-mismatch' $headMismatch $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=headRefOid'",
+            ""
           ]
         },
         {

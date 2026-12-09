@@ -30,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 $script:PacingInvocation = @{} + $PSBoundParameters
 . (Join-Path $PSScriptRoot 'routing-data.ps1') -Library
 . (Join-Path $PSScriptRoot 'agentpools-work-advice.ps1')
+. (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
 
 function Read-PacingAdvice([string]$Path) {
   $result = [ordered]@{source=$(if ($Path) { 'fixture' } else { 'live' });reason=$null;snapshot=$null}
@@ -37,7 +38,8 @@ function Read-PacingAdvice([string]$Path) {
     $body = if ($Path) {
       [IO.File]::ReadAllText([IO.Path]::GetFullPath($Path))
     } else {
-      (Invoke-WebRequest -Uri 'http://127.0.0.1:8318/api/work' -TimeoutSec 3 -NoProxy -ErrorAction Stop).Content
+      $origin = Get-AgentPoolsOrigin
+      (Invoke-WebRequest -Uri "$origin/api/work" -TimeoutSec 3 -NoProxy -MaximumRedirection 0 -ErrorAction Stop).Content
     }
   } catch { $result.reason = 'WORK_ADVICE_UNREACHABLE'; return $result }
   try {
@@ -83,7 +85,7 @@ function Resolve-PacingProvider($Record, [hashtable]$FamilyProvider) {
   if ($harness -is [string] -and $harness -cin @('claude','codex')) { return $harness }
 }
 
-function Get-PacingCensus([string]$Path, [string]$Runtime, [string]$Container, [hashtable]$FamilyProvider) {
+function Get-PacingCensus([string]$Path, [string]$Runtime, [string]$Container, [hashtable]$FamilyProvider, [string]$Project) {
   $result = [ordered]@{reason=$null;source=$(if ($Path) { 'fixture' } else { 'live' });liveLanes=[ordered]@{claude=0;codex=0}}
   try {
     $census = if ($Path) {
@@ -91,7 +93,8 @@ function Get-PacingCensus([string]$Path, [string]$Runtime, [string]$Container, [
     } else {
       . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
       # A healthy fleet census routinely needs longer than its 5 s default.
-      Get-LiveDispatchOwnership -RuntimeRoot $Runtime -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $Container -DeadlineMs 60000
+      Get-LiveDispatchOwnership -RuntimeRoot $Runtime -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $Container -DeadlineMs 60000 `
+        -IncludeAttachedProduct:($Project -ceq 'chase-sets')
     }
   } catch { $result.reason = 'CENSUS_UNAVAILABLE'; return $result }
   $lanes = Get-PacingCensusField $census 'activeLanes'
@@ -133,7 +136,7 @@ function Invoke-CapacityPacing {
   $container = if ($ContainerRoot) { [IO.Path]::GetFullPath($ContainerRoot) } else { Split-Path -Parent $runtime }
   $now = if ($NowUtc) { Convert-RoutingTimestamp $NowUtc } else { [DateTimeOffset]::UtcNow }
   $registry = Get-PacingRegistry $StateRoot $LkgPath $now
-  $census = Get-PacingCensus $CensusPath $runtime $container $registry.families
+  $census = Get-PacingCensus $CensusPath $runtime $container $registry.families $CandidateProject
   # Read the short-lived advice last, not before the ownership probe.
   $advice = Read-PacingAdvice $AdvicePath
   if (-not $NowUtc) { $now = [DateTimeOffset]::UtcNow }

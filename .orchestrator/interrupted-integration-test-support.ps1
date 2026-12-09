@@ -87,8 +87,16 @@ function Write-7963FleetLoadObservation([string]$PairPath,[string]$Container) {
   } catch { [Console]::Out.WriteLine('OBSERVATION 7963 retained fleetLoad unavailable') }
 }
 
-function Test-7963ResumeCarrier([ValidateSet('dispatch','ownership','rebase','watchdog','retained','native-branch')][string]$Carrier, [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [ValidateSet('','7906','7927')][string]$Incident='', [switch]$NoHistoricalArchive) {
-  if ($Part -in @('dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native')) { $Incident = '7906' }
+function Get-7963LauncherRefusal([string]$Stderr) {
+  if($Stderr.Length-gt16384){return 'oversize'}
+  $codes=@([regex]::Matches($Stderr,'(?<![A-Z0-9_])(?:INTEGRATION_RESUME_(?:ADMISSION|BINDING|BYTES|CHILD|COMPLETION|GIT_UNKNOWN|NATIVE_PROOF|OPERATION|OWNER|PRIOR_OWNER|PROOF|PUBLICATION|REMOTE|ROUTE|SCOPE|SOURCE|STATE|SUCCESSOR)|ROUTING_PLACEMENT_(?:MISMATCH|UNSUPERVISED))(?=:)').Value|Sort-Object -Unique -CaseSensitive)
+  if($codes.Count-eq1){return $codes[0]}
+  if($codes.Count-gt1){return 'ambiguous'}
+  return 'unavailable'
+}
+
+function Test-7963ResumeCarrier([ValidateSet('dispatch','ownership','rebase','watchdog','retained','native-branch')][string]$Carrier, [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [ValidateSet('','7906','7927')][string]$Incident='', [switch]$NoHistoricalArchive) {
+  if ($Part -in @('dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native')) { $Incident = '7906' }
   if ($Part -in @('dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native')) { $Incident = '7927' }
   Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking
   . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1'); . (Join-Path $PSScriptRoot 'integration-dispatch-test-support.ps1')
@@ -711,8 +719,8 @@ exit $LASTEXITCODE
     $runNativeResume = -not $Part -or $Part -ceq 'native-branch-resume'
     $runDispatchRouteBaseline = -not $Part -or $Part -in @('dispatch-incident-a-route','dispatch-incident-b-route-baseline')
     $runDispatchRouteMatrix = -not $Part -or $Part -in @('dispatch-incident-a-route','dispatch-incident-b-route-matrix')
-    $runDispatchBindingStructure = -not $Part -or $Part -in @('dispatch-incident-a-binding','dispatch-incident-b-binding-structure')
-    $runDispatchBindingMutants = -not $Part -or $Part -in @('dispatch-incident-a-binding','dispatch-incident-b-binding-mutants')
+    $runDispatchBindingStructure = -not $Part -or $Part -in @('dispatch-incident-a-binding-structure','dispatch-incident-b-binding-structure')
+    $runDispatchBindingMutants = -not $Part -or $Part -in @('dispatch-incident-a-binding-mutants','dispatch-incident-b-binding-mutants')
     $runDispatchSourceBinding = -not $Part -or $Part -in @('dispatch-incident-a-source-native','dispatch-incident-b-source-binding')
     $runDispatchSourceRemote = -not $Part -or $Part -in @('dispatch-incident-a-source-native','dispatch-incident-b-source-remote')
     $runDispatchNative = -not $Part -or $Part -ceq 'dispatch-incident-a-source-native' -or $Part -ceq 'dispatch-incident-b-native'
@@ -1036,6 +1044,13 @@ exit 0
       $entryState=Get-InterruptedIntegrationState $f.repo
       if($Carrier-ceq'watchdog'){$f.cfg.entryOnly=$true}
       $run=Launch $f
+      if($Carrier-ceq'dispatch'){
+        $entryExists=Test-Path -LiteralPath $f.cfg.entry
+        if($run.exit-notin@(0,2)-or-not$entryExists){
+          [Console]::Error.WriteLine("7963 candidate launcher: incident=$incident exit=$($run.exit) entryExists=$entryExists launcherRefusal=$(Get-7963LauncherRefusal $run.stderr)")
+          [Console]::Error.WriteLine("7963 candidate handoff: $(Get-7963PostEntryWitness $f)")
+        }
+      }
       Proof ($run.exit-in@(0,2)-and(Test-Path -LiteralPath $f.cfg.entry)) "$incident candidate actual child entry exit=$($run.exit) raw=$($run.resultPath)"
       $gitEnvironmentNames=@('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES')
       Proof (@($gitEnvironmentNames|Where-Object{-not[string]::IsNullOrEmpty([string]$run.gitEnvironment[$_])}).Count-eq0) "$incident resume child launch strips redirected Git environment"
@@ -1125,11 +1140,86 @@ exit 0
   }
 }
 
+function Get-7963PostEntryWitness($Fixture) {
+  function Read-7963FixtureReceipt([string]$Path) {
+    try {
+      $leaf=Get-Item -LiteralPath $Path -ErrorAction Stop
+      if($leaf -isnot [IO.FileInfo] -or ($leaf.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $null}
+      $stream=$leaf.Open([IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+      try {
+        $length=$stream.Length
+        if($length-gt16384){return $null}
+        $bytes=[byte[]]::new([int]$length)
+        $stream.ReadExactly($bytes)
+        if($stream.ReadByte()-ne-1){return $null}
+        [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+      } finally {$stream.Dispose()}
+    } catch {return $null}
+  }
+  $unbound='watchdog=unbound watchdogExit=unknown helperExit=unknown childStage=unknown'
+  try {
+    $label=$Fixture.cfg.label
+    if($label -isnot [string] -or $label -cnotmatch '^[a-z0-9-]+-resume$'){return $unbound}
+    $runtime=[IO.Path]::GetFullPath($Fixture.runtime)
+    $watch=Read-7963FixtureReceipt (Join-Path $runtime "watchdog-lane-$label.json")
+    if(!$watch){return $unbound}
+    $receipt=$watch | ConvertFrom-Json -AsHashtable -Depth 12 -DateKind String -NoEnumerate -ErrorAction Stop
+    if($receipt -isnot [System.Collections.IDictionary]){return $unbound}
+    foreach($field in @('schemaVersion','label','worktree','interruptedIntegration','errorPath','partialReportPath','state')){
+      if($receipt[$field] -isnot [string]){return $unbound}
+    }
+    $err=Join-Path $runtime "$label.err.log"
+    $out=Join-Path $runtime "$label.jsonl"
+    if($receipt.schemaVersion-cne'watchdog-lane/v4'-or$receipt.label-cne$label-or
+      ![string]::Equals($receipt.worktree,$Fixture.repo,[StringComparison]::OrdinalIgnoreCase)-or
+      $receipt.interruptedIntegration-cne($Fixture.binding|ConvertTo-Json -Depth 12 -Compress)-or
+      $receipt.errorPath-cne$err-or$receipt.partialReportPath-cne$out-or
+      $receipt.state-cnotin@('launching','running','exited')){return $unbound}
+    # The final wrapper can replace the watchdog exit; report it as a receipt,
+    # not proof of the raw process exit. The helper result is independent.
+    $watchExit=if($receipt.state-ceq'exited'-and$receipt.exitCode-is[long]){$receipt.exitCode}else{'unknown'}
+    $helperExit='unknown'
+    $helperRefusal='unavailable'
+    $transcript=Read-7963FixtureReceipt $out
+    if($transcript){
+      $helpers=@(foreach($line in ($transcript -split '\r?\n')){
+        if(!$line){continue}
+        try {$event=$line | ConvertFrom-Json -AsHashtable -Depth 12 -DateKind String -NoEnumerate -ErrorAction Stop} catch {continue}
+        if($event -is [System.Collections.IDictionary] -and $event['type'] -is [string] -and $event['type'] -ceq 'item.completed'){
+          $item=$event['item']
+          if($item -is [System.Collections.IDictionary] -and $item['type'] -is [string] -and $item['type'] -ceq 'command_execution' -and
+            $item['id'] -is [string] -and $item['id'] -ceq 'native-helper'){$item}
+        }
+      })
+      if($helpers.Count-eq1-and$helpers[0].exit_code-is[long]){
+        $helperExit=$helpers[0].exit_code
+        $helperOutput=$helpers[0].aggregated_output
+        if($helperExit-ne0-and$helperOutput-is[string]){
+          $helperRefusal=Get-7963LauncherRefusal $helperOutput
+          if($helperRefusal-ceq'unavailable'-and$helperOutput.Contains('OWED_REBASE_OWNER_UNAUTHORIZED: process cycle',[StringComparison]::Ordinal)){
+            $helperRefusal='OWED_REBASE_OWNER_PROCESS_CYCLE'
+          }
+        }
+      }
+    }
+    $childError=Read-7963FixtureReceipt $err
+    $stages=@(if($childError){
+      if($childError.Contains('synthetic unmerged inventory failed',[StringComparison]::Ordinal)){'unmerged-inventory'}
+      if($childError.Contains('synthetic stage failed',[StringComparison]::Ordinal)){'stage-conflict'}
+      if($childError.Contains('synthetic continuation exit=',[StringComparison]::Ordinal)){'native-helper'}
+    })
+    $childStage=if($stages.Count-eq1){$stages[0]}elseif($stages.Count-gt1){'ambiguous'}else{'unknown'}
+    $summary="watchdog=$($receipt.state) watchdogExit=$watchExit helperExit=$helperExit childStage=$childStage"
+    if($helperRefusal-cne'unavailable'){$summary+=" helperRefusal=$helperRefusal"}
+    $summary
+  } catch {return $unbound}
+}
+
 # #8102: carriers run in order; a fixture that classified a missed bound as
 # MEASURED_LOAD ends the test process with exit 75 and one standalone
 # MEASURED_LOAD line (holder identity and elapsed time), never PASS or FAIL.
 # Every other failure propagates unchanged (exit 1).
-function Invoke-7963ResumeCarriers([string[]]$Carriers, [ValidateSet('','7906','7927')][string]$Incident='', [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [switch]$NoHistoricalArchive) {
+function Invoke-7963ResumeCarriers([string[]]$Carriers, [ValidateSet('','7906','7927')][string]$Incident='', [ValidateSet('','dispatch-incident-a-route','dispatch-incident-a-binding-structure','dispatch-incident-a-binding-mutants','dispatch-incident-a-source-native','dispatch-incident-b-route-baseline','dispatch-incident-b-route-matrix','dispatch-incident-b-binding-structure','dispatch-incident-b-binding-mutants','dispatch-incident-b-source-binding','dispatch-incident-b-source-remote','dispatch-incident-b-native','native-branch-scope','native-branch-resume')][string]$Part='', [switch]$NoHistoricalArchive) {
   foreach ($carrier in $Carriers) {
     try { Test-7963ResumeCarrier $carrier -Incident $Incident -Part $Part -NoHistoricalArchive:$NoHistoricalArchive }
     catch {
@@ -1408,7 +1498,54 @@ exit $LASTEXITCODE
     $f.binding=$binding;$f.cfg.resumePath=Join-Path $f.runtime 'resume-input.json';Save9334 $f.cfg.resumePath $binding;Save9334 $f.config $f.cfg
     return $binding
   }
+  function Set9334HistoricalCaptureAbsent($f) {
+    # The child recorded the conflict and exited nominally; the detached lane
+    # itself must not report success. Do not accept an unrelated wrapper failure.
+    $detachedRefusal='dispatch-lane: owed integration consumer failed: landed-integration-consume: exact attached branch changed before owed integration'
+    if($f.seed.exit -ne 1 -or -not [string]::Equals(([string]$f.seed.stderr).TrimEnd("`r","`n"),$detachedRefusal,[StringComparison]::Ordinal)){
+      throw "9334 historical fixture did not report the exact detached stop (exit=$($f.seed.exit)) $($f.seed.resultPath)"
+    }
+    if(-not [IO.Directory]::Exists($f.runtime)){throw '9334 historical fixture runtime is missing'}
+    $hadCapture=[IO.File]::Exists($f.capturePath)
+    [IO.File]::Delete($f.capturePath)
+    if(Test-Path -LiteralPath $f.capturePath){throw '9334 historical fixture capture is not absent'}
+    Write-Output "CONTROL 9334 historical fixture capture absent; previouslyPresent=$hadCapture"
+  }
   function Launch9334($f,[string[]]$Extra=@()) { Save9334 $f.config $f.cfg; Native9334 $runner (@('-Config',$f.config)+$Extra) }
+  function Complete9334HistoricalCaptureAbsent($f,$binding) {
+    $entryState=Get-InterruptedIntegrationState $f.repo
+    $ledgerPath=Join-Path $f.runtime 'dispatch-log.jsonl'
+    $priorRows=[IO.File]::ReadAllLines($ledgerPath)
+    $run=Launch9334 $f
+    if($run.exit-ne0-or-not(Test-Path -LiteralPath $f.cfg.entry)){
+      throw "9334 historical native resume did not finish (exit=$($run.exit)) $($run.resultPath)"
+    }
+    $entry=Read-RebaseJson $f.cfg.entry
+    $watchdog=Read-RebaseJson (Join-Path $f.runtime "watchdog-lane-$($f.cfg.label).json")
+    $completion=Read-RebaseCompletion $f.obligation $f.runtime
+    $bindingJson=$binding|ConvertTo-Json -Depth 12 -Compress
+    $remoteHead=(Git9334 $f.repo @('ls-remote','--heads','origin',"refs/heads/$($f.branch)")).Split("`t")[0]
+    if((Get-RebaseRecordIdentity $entry)-cne(Get-RebaseRecordIdentity $entryState)-or
+        $watchdog.schemaVersion-cne'watchdog-lane/v4'-or$watchdog.state-cne'exited'-or$watchdog.exitCode-ne0-or
+        $watchdog.attemptId-cne$f.prior.attemptId-or$watchdog.resumeOfLaunchId-cne$f.prior.launchId-or$watchdog.interruptedIntegration-cne$bindingJson-or
+        $completion.schemaVersion-cne'landed-integration-rebase-complete/v3'-or$completion.origin-cne'resume'-or
+        $completion.executionOwner.launchId-cne$watchdog.launchId-or$completion.interruptedIntegration-cne$bindingJson-or
+        $completion.predecessorHead-cne$f.original-or$completion.resultHead-cne$remoteHead-or
+        (Git9334 $f.repo @('rev-parse','HEAD'))-cne$remoteHead-or(Git9334 $f.repo @('branch','--show-current'))-cne$f.branch-or
+        (Git9334 $f.repo @('status','--porcelain=v1','--untracked-files=normal'))-cne''-or
+        (Test-Path -LiteralPath $f.capturePath)){
+      throw "9334 historical native resume did not preserve entry, lineage, clean completion or absent capture $($run.resultPath)"
+    }
+    $rows=[IO.File]::ReadAllLines($ledgerPath)
+    if($rows.Length-ne$priorRows.Length+1-or-not[string]::Equals(($rows[0..($priorRows.Length-1)]-join"`n"),($priorRows-join"`n"),[StringComparison]::Ordinal)){
+      throw "9334 historical native resume changed prior ledger or appended unexpected authority $($run.resultPath)"
+    }
+    $dispatch=$rows[-1]|ConvertFrom-Json -DateKind String
+    if($dispatch.kind-cne'dispatch'-or$dispatch.label-cne$f.cfg.label-or$dispatch.attemptId-cne$f.prior.attemptId){
+      throw "9334 historical native resume did not append only its exact dispatch $($run.resultPath)"
+    }
+    Write-Output "PROOF 9334 historical native resume: exact first-stop entry, same attempt, clean attached completion, prior capture absent, no new review or continuation authority raw=$($run.resultPath)"
+  }
   function RawState9334($f) {
     $files=[ordered]@{};$gitDir=Join-Path $f.repo '.git'
     foreach($file in @(Get-ChildItem -LiteralPath $f.repo -Recurse -File -Force|Sort-Object FullName)){
@@ -1684,7 +1821,7 @@ exit $LASTEXITCODE
       if (-not $Part -or $Part -ceq 'ordinary-historical') {
       $replayMutant=Mutant9334 'ordinary-native-proof' 'landed-integration-evidence.psm1' '    Assert-InterruptedIntegrationReplay $o $firstStop # ORDINARY_RESUME_GUARD_NATIVE_REPLAY' '    # Synthetic omission: independent ordinary native replay.'
       $staged=Fixture9334 'staged'
-      Remove-Item -LiteralPath $staged.capturePath -Force # historical variant: no helper capture, transcript proves the first stop
+      Set9334HistoricalCaptureAbsent $staged # transcript proves the first stop
       [IO.File]::AppendAllText((Join-Path $staged.repo 'README.md'),"unrelated staged mutation`n");[void](Git9334 $staged.repo @('add','--','README.md'))
       $stagedBinding=[ordered]@{schemaVersion='interrupted-canonical-integration/v2';obligation=$staged.obligation;sources=$null;state=(Get-InterruptedIntegrationState $staged.repo)}
       $module=Get-Module|Where-Object{$_.Path-eq(Join-Path $PSScriptRoot 'landed-integration-evidence.psm1')}|Select-Object -First 1
@@ -1694,7 +1831,7 @@ exit $LASTEXITCODE
       Proof9334 ($null-eq$stagedBinding.sources.conflictSha256-and(@($stagedSources.conflict.conflictPaths) -join ',')-ceq'package.json') 'historical ordinary route binds the transcript conflict when no helper capture exists'
       Discriminator9334 $staged 'staged nonconflict bytes cannot become ordinary capture authority' 'INTEGRATION_RESUME_NATIVE_PROOF' $replayMutant
       $historical=Fixture9334 'historical'
-      Remove-Item -LiteralPath $historical.capturePath -Force
+      Set9334HistoricalCaptureAbsent $historical
       $historicalBinding=Bind9334 $historical
       Proof9334 ($null-eq$historicalBinding.sources.conflictSha256) 'historical ordinary stop (no capture, like 9285) binds through transcript grammar plus native replay'
       ValidPlan9334 $historical 'historical ordinary first stop admitted'
@@ -1710,6 +1847,7 @@ exit $LASTEXITCODE
         $contradictionInput=$historicalBinding|ConvertTo-Json -Depth 15|ConvertFrom-Json -DateKind String;$contradictionInput.sources.transcriptSha256=Get-RebaseHash ([IO.File]::ReadAllBytes($transcriptPath));Save9334 $historical.cfg.resumePath $contradictionInput
         Refusal9334 $historical 'later native movement in the transcript contradicts a preserved first stop' 'INTEGRATION_RESUME_SOURCE: contradictory later movement'
       }finally{[IO.File]::WriteAllBytes($transcriptPath,$transcriptBytes);Save9334 $historical.cfg.resumePath $historicalBinding}
+      Complete9334HistoricalCaptureAbsent $historical $historicalBinding
       }
       if (-not $Part -or $Part -ceq 'ordinary-sources') {
       ValidPlan9334 $f 'original ordinary fixture after independent destructive controls'

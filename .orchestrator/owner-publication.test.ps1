@@ -443,7 +443,7 @@ function Invoke-ReaderInventory {
     # install-controller-skills.ps1 reads the installed release record, not heavy
     # owner state; the test-file sites compare fixture-retained owner bytes.
     'install-controller-skills.ps1'=@(145)
-    'install-controller-skills.test.ps1'=@(234,251,256,287,393,414,428,854,855,860)
+    'install-controller-skills.test.ps1'=@(234,251,256,287,415,436,450,876,877,882)
     # Complete current-site table for the combined head.  These are fixture
     # observations of retained owner bytes, not production publication.
     'invoke-heavy-verifier.test.ps1'=@(423,743,1308,1355,1367,1416,1420,1431,1456,1538,1552,1762,2157,2237,2247,2261,2556,2561,2580,2586,2813,2820,2832,2835,2845,2856,2878,2883,2895,2900,2917,2931)
@@ -453,7 +453,7 @@ function Invoke-ReaderInventory {
     'lane-priority.test.ps1'=@(41)
     'invoke-fleet-exclusive-gate.test.ps1'=@(309,310)
     'landed-integration-dispatch.test.ps1'=@(540)
-    'interrupted-integration-test-support.ps1'=@(1006)
+    'interrupted-integration-test-support.ps1'=@(1014)
     'landed-integration-evidence-test-support.ps1'=@(245)
     'landed-integration-r3.test.ps1'=@(52)
     'lane-stall-watchdog.test.ps1'=@(566,612,615)
@@ -461,7 +461,7 @@ function Invoke-ReaderInventory {
     'product-census-budget.test.ps1'=@(396,455,509,548)
     # Source-conservation checker reads a synthetic ownership path for its
     # static contract; it is not a production owner publication reader.
-    'controller-ci-coverage.check.ps1'=@(157)
+    'controller-ci-coverage.check.ps1'=@(172)
   }
   foreach($name in $fixtures.Keys) {
     $lines=(Read-Source $name)-split "`n"

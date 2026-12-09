@@ -78,8 +78,12 @@ function Get-LiveDispatchOwnership($RuntimeRoot, $TempRoot, $ContainerRoot, [int
     if ($Query.Contains('issues(states:OPEN,first:100,after:$c)')) {
       return [pscustomobject]@{repository=[pscustomobject]@{issues=[pscustomobject]@{totalCount=1;nodes=@((IssueNode 4062));pageInfo=[pscustomobject]@{hasNextPage=$false;endCursor=$null}}}}
     }
+    if ($Query.Contains('m4062: issueOrPullRequest(number:')) {
+      $node=IssueNode 4062
+      $node | Add-Member __typename 'Issue'
+      return [pscustomobject]@{repository=[pscustomobject]@{m4062=$node}}
+    }
     if ($Query.Contains('issueOrPullRequest(number:')) { return [pscustomobject]@{repository=[pscustomobject]@{i4063=(IssueNode 4063)}} }
-    if ($Query.Contains('i4062: issue(number:')) { return [pscustomobject]@{repository=[pscustomobject]@{i4062=(IssueNode 4062)}} }
     if ($Variables.ContainsKey('q')) {
       $nodes=@()
       if ($Variables.q -like '*is:merged*' -and $script:referenceMode -cne 'none') {

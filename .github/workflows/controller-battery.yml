@@ -24,7 +24,7 @@ on:
         options: [full, impact]
         default: full
       role:
-        description: Gate role; candidate plans must fit the hosted shard bound, baseline comparison plans record it unenforced
+        description: Candidate qualification or baseline comparison; both record and check actual shard wall time
         type: choice
         options: [candidate, baseline]
         default: candidate

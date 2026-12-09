@@ -74,8 +74,13 @@ Leave the adjacent selection receipt to the runtime; never log it separately.
 Evaluate each prepared fresh-lane route with `capacity-pacing.ps1` and
 `-CandidateProject chase-sets -CandidateKind product-lane`, passing its
 exact `-CandidateModel` and `-CandidateEffort`. It reads fresh
-`GET http://127.0.0.1:8318/api/work`: burn permits ready work subject to
-existing gates, pace needs measured exact-cohort fit, idle admits no fresh work.
+`GET <origin>/api/work`, using the shared `AGENT_POOLS_URL` HTTPS origin
+(the workstation's mini PC by default). Burn permits ready work subject to
+existing gates, and idle admits no fresh work. Pace needs positive
+`conservativeSpareUnitsPerHour` and measured exact-cohort
+`fitsInConservativeSpare` of at least one. The pool already estimates pending
+cost, so unpriced pending work alone does not block a fit. Null conservative
+spare means pace capacity is unknown.
 Unknown advice or census means zero. No local burn or headroom math.
 Provider `newLaneAllowance` is for this candidate only. Require the pacing
 result's candidate provider/model/effort and
@@ -89,4 +94,5 @@ first; backfill before scaling. Model-routing owns quotas.
 
 `dispatch-lane.ps1` declares each acknowledged model child under `chase-sets`,
 attaches the root session and ends the same launch ID. Do not post a second
-declaration for a dispatched lane. Declaration failures warn, never block.
+declaration for a dispatched lane. The launcher uses the same HTTPS origin
+for the POST URL and `Origin` header. Declaration failures warn, never block.
