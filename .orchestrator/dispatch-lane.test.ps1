@@ -335,6 +335,8 @@ function New-AdmissionLauncherSubject(
   $scriptRoot = Join-Path $subjectRoot ".orchestrator"
   New-Item -ItemType Directory -Path (Join-Path $scriptRoot "contracts") -Force | Out-Null
   foreach ($relative in @(
+    "agentpools-endpoint.ps1",
+    "agentpools-work-advice.ps1",
     "dispatch-ownership.ps1",
     "landed-integration-evidence.psm1",
     "integration-dispatch-contract.ps1",
@@ -885,6 +887,87 @@ try {
     Write-Output 'PASS paced Codex route blocked a Claude flip before writes; stable route launched'
     $forecast.balance.steps=1
     [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+    function Test-ProductReviewForecastFit {
+      $productReview=$controllerArgs.Clone()
+      $productReview.Remove('ReviewTarget')
+      $productReview.ReviewArtifact='code'
+      $productReview.Label='synthetic-product-review-fit'
+      $prepare=$productReview.Clone()
+      $productReview.Remove('PrepareRoute')
+      $adviceNow=[DateTimeOffset]::UtcNow
+      $advice=@{
+        format='work-advice/v1';advisoryOnly=$true;generatedAt=$adviceNow.UtcDateTime.ToString('o')
+        inputs=@{forecastStaleAfter=$adviceNow.AddMinutes(10).UtcDateTime.ToString('o')}
+        providers=@{
+          codex=@{advice=@{mode='pace';source='natural';spareUnitsPerHour=2;conservativeSpareUnitsPerHour=1}
+            costs=@(@{project='chase-sets';kind='product-lane';model='gpt-6.1-sol';effort='high';unitsPerHour=0.25;samples=2;fitsInSpare=8;fitsInConservativeSpare=4})}
+          claude=@{advice=@{mode='pace';source='natural';conservativeSpareUnitsPerHour=1};costs=@()}
+        }
+      }
+      $requests=[Collections.Generic.List[string]]::new()
+      function Invoke-WebRequest {
+        [CmdletBinding()]
+        param($Uri,$TimeoutSec,[switch]$NoProxy,$MaximumRedirection)
+        if ($Uri -cnotlike 'https://*/api/work' -or $TimeoutSec -ne 3 -or -not $NoProxy -or $MaximumRedirection -ne 0) {
+          throw 'unexpected product review work-advice request'
+        }
+        $requests.Add($Uri)
+        [pscustomobject]@{Content=($advice | ConvertTo-Json -Depth 12 -Compress)}
+      }
+      $before=Get-ControllerReviewInventory
+      $ordinary=& $controllerLauncher @prepare | ConvertFrom-Json -DateKind String
+      Assert-True ($ordinary.harness -ceq 'codex' -and $ordinary.model -ceq 'gpt-6.1-sol' -and $ordinary.effort -ceq 'high' -and
+        $ordinary.routing.registryAuthorityDigest -ceq $prepared.routing.registryAuthorityDigest -and
+        $ordinary.capacityForecastStatus -ceq 'in-force' -and $ordinary.capacityDecisionDigest -ceq $forecast.decisionDigest -and
+        $null -eq $ordinary.capacityFlip -and $ordinary.capacityFlipSkip -ceq 'WORK_ADVICE_NOT_ADMITTED' -and $requests.Count -eq 1) 'unmeasured preferred route must keep the conservatively admitted ordinary tuple, with one observation'
+      Assert-True ((Get-ControllerReviewInventory) -ceq $before) 'product review preparation changed dispatch inventory'
+      $productReview.ExpectedPacedRoute=$ordinary.pacedRouteIdentity
+      $advice.providers.codex.costs[0].fitsInConservativeSpare=0
+      Assert-Throws { & $controllerLauncher @productReview } 'WORK_ADVICE_COST_UNKNOWN*WORK_ADVICE_NO_SPARE' 'unmeasured preferred and nominal-only ordinary fit refuse the previously prepared route'
+      Assert-True ((Get-ControllerReviewInventory) -ceq $before) 'refused bound product review wrote reservation, ledger, snapshot or transcript'
+      $direct=$productReview.Clone()
+      $direct.Remove('ExpectedPacedRoute')
+      # Direct launches may refresh the isolated registry cache, unlike bound
+      # launches. Neither refusal may create any dispatch artifacts.
+      $beforeDirect=Get-AdmissionPathInventory $controllerRuntime
+      Assert-Throws { & $controllerLauncher @direct } 'WORK_ADVICE_COST_UNKNOWN*WORK_ADVICE_NO_SPARE' 'an unbound product review cannot bypass the no-fit refusal'
+      Assert-True ((Get-AdmissionPathInventory $controllerRuntime) -ceq $beforeDirect) 'refused direct product review wrote reservation, ledger, snapshot or transcript'
+      $before=Get-ControllerReviewInventory
+      $preferredPace=$advice.providers.claude.advice
+      $advice.providers.claude.advice=@{mode='idle';source='guidance';from=$adviceNow.AddMinutes(-1).UtcDateTime.ToString('o')
+        until=$adviceNow.AddMinutes(5).UtcDateTime.ToString('o')}
+      $advice.providers.codex.advice.conservativeSpareUnitsPerHour=$null
+      Assert-Throws { & $controllerLauncher @prepare } 'WORK_ADVICE_IDLE*WORK_ADVICE_UNKNOWN' 'idle and unestimated capacity do not admit a review'
+      $advice.providers.claude.advice=$preferredPace
+      $advice.providers.codex.advice.conservativeSpareUnitsPerHour=1
+      $advice.providers.codex.costs[0].fitsInConservativeSpare=4
+      $cost=@{project='chase-sets';kind='product-lane';model='claude-opus-5-5';effort='high';unitsPerHour=0.25;samples=2;fitsInConservativeSpare=4}
+      $advice.providers.claude.costs=@($cost,$cost.Clone())
+      $duplicate=& $controllerLauncher @prepare | ConvertFrom-Json -DateKind String
+      Assert-True ($duplicate.pacedRouteIdentity -ceq $ordinary.pacedRouteIdentity) 'duplicate preferred cohort must not grant a flip'
+      $advice.providers.claude.costs=@($cost)
+      $preferred=& $controllerLauncher @prepare | ConvertFrom-Json -DateKind String
+      Assert-True ($preferred.harness -ceq 'claude' -and $preferred.capacityFlip.to.harness -ceq 'claude' -and
+        $preferred.pacedRouteIdentity -cne $ordinary.pacedRouteIdentity) 'fitting preferred route keeps the forecast flip'
+      Assert-Throws { & $controllerLauncher @productReview } 'PACED_ROUTE_CHANGED' 'admitted preferred route cannot inherit the ordinary route binding'
+      Assert-True ((Get-ControllerReviewInventory) -ceq $before) 'route drift changed dispatch inventory'
+      $advice.providers.claude.costs=@()
+      try {
+        $forecast.balance.steps=0
+        [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+        Assert-Throws { & $controllerLauncher @productReview } 'PACED_ROUTE_CHANGED' 'unchecked route cannot inherit a checked fallback binding'
+      } finally {
+        $forecast.balance.steps=1
+        [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+      }
+      & $controllerLauncher @productReview | Out-Null
+      $row=@(Get-Content -LiteralPath (Join-Path $controllerRuntime 'dispatch-log.jsonl') | ConvertFrom-Json -DateKind String |
+        Where-Object transcript -CEQ 'synthetic-product-review-fit.jsonl')
+      Assert-True ($LASTEXITCODE -eq 0 -and $row.Count -eq 1 -and $row[0].harness -ceq 'codex' -and
+        $row[0].capacityDecisionDigest -ceq $forecast.decisionDigest -and (Test-DispatchRoutingLedgerEvidence $row[0])) 'measured fallback launches once with valid ordinary-route and forecast evidence'
+      Write-Output 'PASS product review preferred fit, measured fallback, no-fit refusal, and exact route recheck'
+    }
+    Test-ProductReviewForecastFit
     $beforeInventory=Get-ControllerReviewInventory
     $preparedFlip=& $controllerLauncher @prepareFlip | ConvertFrom-Json -DateKind String
     Assert-True ($preparedFlip.prepared -and $preparedFlip.harness -ceq 'claude' -and $preparedFlip.model -ceq 'claude-opus-5-5' -and

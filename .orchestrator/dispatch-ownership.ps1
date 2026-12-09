@@ -642,7 +642,8 @@ function Test-DispatchCapacityEvidence($Record) {
   }
   if ($Record.capacityDecisionDigest -isnot [string] -or $Record.capacityDecisionDigest -cnotmatch '^[a-f0-9]{16}$') { return $false }
   if ($null -ne $Record.capacityFlipSkip) {
-    if ($Record.capacityFlipSkip -isnot [string] -or $Record.capacityFlipSkip -cnotin @('SLOT_NOT_ADMITTED','REVIEWER_HISTORY_UNKNOWN','REVIEWER_INDEPENDENCE') -or
+    if ($Record.capacityFlipSkip -isnot [string] -or $Record.capacityFlipSkip -cnotin @('SLOT_NOT_ADMITTED','REVIEWER_HISTORY_UNKNOWN','REVIEWER_INDEPENDENCE','WORK_ADVICE_NOT_ADMITTED') -or
+        ($Record.capacityFlipSkip -ceq 'WORK_ADVICE_NOT_ADMITTED' -and $status -cne 'in-force') -or
         $null -ne $Record.capacityFlip -or $null -ne $Record.capacityShadowFlip) { return $false }
   }
   if (($status -ceq 'shadow' -and $null -ne $Record.capacityFlip) -or

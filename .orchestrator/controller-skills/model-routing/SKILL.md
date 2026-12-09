@@ -357,6 +357,13 @@ keep the host's history check. Toward Codex is unchanged: the ordered prefix
 Codex [3,13,10,4] still bounds the first `steps` rows and the Codex slot keeps
 its own placement. Ordinary explicit requests remain eligible.
 
+For a proposed product review flip, the launcher checks both candidates
+against one live `/api/work` observation. It keeps the preferred route if it
+fits; otherwise it keeps the ordinary route only if that exact cohort fits.
+If neither is admitted, it refuses before reservation. Preparation binds the
+resulting route and the launcher rechecks it before launch. A forecast is
+not capacity admission.
+
 Browser/computer-use steps are host-session work until [#239 Detached lanes
 cannot reach the computer-use browser access host](https://github.com/chase-sets/chase-sets-controller/issues/239)
 (a) lands. A

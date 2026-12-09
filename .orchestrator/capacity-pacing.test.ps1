@@ -43,7 +43,7 @@ function Test-LiveAdviceOrigin {
     )) {
       $env:AGENT_POOLS_URL = $case.setting
       $script:getRequests.Clear()
-      $result = Read-PacingAdvice ''
+      $result = Read-AgentPoolsWorkAdvice ''
       if ($case.origin) {
         if ($result.reason -or $result.snapshot.format -cne 'work-advice/v1' -or
             $script:getRequests.Count -ne 1 -or $script:getRequests[0].uri -cne "$($case.origin)/api/work" -or

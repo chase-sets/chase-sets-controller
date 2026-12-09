@@ -30,25 +30,6 @@ $ErrorActionPreference = 'Stop'
 $script:PacingInvocation = @{} + $PSBoundParameters
 . (Join-Path $PSScriptRoot 'routing-data.ps1') -Library
 . (Join-Path $PSScriptRoot 'agentpools-work-advice.ps1')
-. (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
-
-function Read-PacingAdvice([string]$Path) {
-  $result = [ordered]@{source=$(if ($Path) { 'fixture' } else { 'live' });reason=$null;snapshot=$null}
-  try {
-    $body = if ($Path) {
-      [IO.File]::ReadAllText([IO.Path]::GetFullPath($Path))
-    } else {
-      $origin = Get-AgentPoolsOrigin
-      (Invoke-WebRequest -Uri "$origin/api/work" -TimeoutSec 3 -NoProxy -MaximumRedirection 0 -ErrorAction Stop).Content
-    }
-  } catch { $result.reason = 'WORK_ADVICE_UNREACHABLE'; return $result }
-  try {
-    $document = [Text.Json.JsonDocument]::Parse($body)
-    try { Assert-AgentPoolsAdviceJsonMembers $document.RootElement } finally { $document.Dispose() }
-    $result.snapshot = ConvertFrom-Json -InputObject $body -AsHashtable -Depth 30 -DateKind String -NoEnumerate -ErrorAction Stop
-  } catch { $result.reason = 'WORK_ADVICE_INVALID' }
-  return $result
-}
 
 function Get-PacingRegistry([string]$Root, [string]$Lkg, [DateTimeOffset]$Now) {
   $result = [ordered]@{reason=$null;registry=$null;digest=$null;usedLastKnownGood=$null;families=[hashtable]::new([StringComparer]::Ordinal)}
@@ -138,7 +119,7 @@ function Invoke-CapacityPacing {
   $registry = Get-PacingRegistry $StateRoot $LkgPath $now
   $census = Get-PacingCensus $CensusPath $runtime $container $registry.families $CandidateProject
   # Read the short-lived advice last, not before the ownership probe.
-  $advice = Read-PacingAdvice $AdvicePath
+  $advice = Read-AgentPoolsWorkAdvice $AdvicePath
   if (-not $NowUtc) { $now = [DateTimeOffset]::UtcNow }
   $provider = if (-not $registry.reason) {
     Get-PacingCandidateProvider $registry.registry $CandidateProject $CandidateKind $CandidateModel $CandidateEffort
