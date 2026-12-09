@@ -257,14 +257,14 @@ function Test-AttachedProductCensus {
   function Invoke-CensusOverlayFixture([System.Collections.IDictionary]$Overlay, [scriptblock]$Observe) {
     $saved = @{}
     try {
-      foreach ($name in $Overlay.Keys) {
+      foreach ($name in $Overlay.psbase.Keys) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         if ($null -eq $Overlay[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
         else { [Environment]::SetEnvironmentVariable($name,$Overlay[$name]) }
       }
       & $Observe
     } finally {
-      foreach ($name in $saved.Keys) {
+      foreach ($name in $saved.psbase.Keys) {
         if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
         else { [Environment]::SetEnvironmentVariable($name,$saved[$name]) }
       }
@@ -277,13 +277,15 @@ function Test-AttachedProductCensus {
     GIT_CONFIG_KEY_2='http.https://transport.example.invalid/a/b.followRedirects'; GIT_CONFIG_VALUE_2='false'
     GIT_CONFIG_KEY_3='http.https://transport.example.invalid/a/b.proactiveAuth'; GIT_CONFIG_VALUE_3='none'
   }
-  Invoke-CensusOverlayFixture $overlay {
+  $shadowed = [ordered]@{} + $overlay
+  $shadowed['Keys'] = 'inert-fixture'
+  Invoke-CensusOverlayFixture $shadowed {
     $pacedOverlay = Get-PacingCensus '' $fixture.runtime $fixture.container @{sol='codex'} 'chase-sets'
     Assert-CensusFixture ($null -eq $pacedOverlay.reason -and $pacedOverlay.liveLanes.codex -eq 1) `
-      'transport-only Git overlay preserves the exact attached owner in ordinary pacing'
+      'transport-only Git overlay with a Keys variable preserves the exact attached owner in ordinary pacing'
     $handoffOverlay = Get-HandoffOwnership
     Assert-CensusFixture ($handoffOverlay.activeLanes.Count -eq 1 -and $handoffOverlay.activeLanes[0].launchId -ceq $owner.record.launchId) `
-      'transport-only Git overlay preserves the exact attached owner in stock handoff'
+      'transport-only Git overlay with a Keys variable preserves the exact attached owner in stock handoff'
     try { [void](Invoke-ProductCensusGit $fixture.main @('remote') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000}); throw 'expected out-of-scope Git command refusal' }
     catch { if ($_.Exception.Message -cne 'git-environment') { throw } }
   }
@@ -293,10 +295,12 @@ function Test-AttachedProductCensus {
     @{name='unknown transport key';key='GIT_CONFIG_KEY_3';value='http.https://example.invalid/a.sslVerify'},
     @{name='unknown indexed member';key='GIT_CONFIG_VALUE_4';value='inert-fixture'},
     @{name='missing indexed value';key='GIT_CONFIG_VALUE_3';value=$null},
+    @{name='same-count indexed substitution';key='GIT_CONFIG_VALUE_4';value='inert-fixture';remove='GIT_CONFIG_VALUE_3'},
     @{name='legacy config parameters';key='GIT_CONFIG_PARAMETERS';value='inert-fixture'},
     @{name='repository selector';key='GIT_WORK_TREE';value=$fixture.parent}
   )) {
-    $invalid = [ordered]@{} + $overlay
+    $invalid = [ordered]@{} + $shadowed
+    if ($change.remove) { $invalid[$change.remove] = $null }
     $invalid[$change.key] = $change.value
     Invoke-CensusOverlayFixture $invalid {
       try { [void](Invoke-ProductCensusGit $fixture.main @('rev-parse','--absolute-git-dir') @{watch=[Diagnostics.Stopwatch]::StartNew();deadline=5000}); throw 'accepted unsafe Git overlay' }
@@ -308,7 +312,7 @@ function Test-AttachedProductCensus {
     }
   }
   Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'overlay observations leave owner bytes unchanged'
-  Write-Output 'CONTROL attached transport-only Git overlay PASS: both canonical consumers and seven refusals.'
+  Write-Output 'CONTROL attached transport-only Git overlay PASS: both canonical consumers and eight refusals with a Keys variable.'
   $platform = New-CensusFixtureOwner $fixture
   $mixed = Get-HandoffOwnership
   Assert-CensusFixture ($mixed.activeLanes.Count -eq 1 -and $mixed.activeLanes[0].launchId -ceq $owner.record.launchId -and

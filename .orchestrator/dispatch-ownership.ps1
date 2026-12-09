@@ -140,12 +140,14 @@ function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budge
 
 function Test-ProductCensusGitEnvironment($Environment, [string[]]$Arguments) {
   $overlay = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($name in $Environment.Keys) {
+  # An environment variable named Keys can shadow the adapted dictionary property.
+  $names = $Environment.psbase.Keys
+  foreach ($name in $names) {
     if ($name -iin @('GIT_DIR','GIT_COMMON_DIR')) { return $false }
     if ($name -imatch '\AGIT_CONFIG(?:_|\z)') { [void]$overlay.Add($name) }
   }
   if ($overlay.Count -eq 0) { return $true }
-  if (@($Environment.Keys | Where-Object { $_ -iin @('GIT_WORK_TREE','GIT_INDEX_FILE','GIT_NAMESPACE',
+  if (@($names | Where-Object { $_ -iin @('GIT_WORK_TREE','GIT_INDEX_FILE','GIT_NAMESPACE',
           'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES') }).Count) { return $false }
 
   # Only the attached-seat proof's fixed, local operations may inherit a
@@ -184,7 +186,7 @@ function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $B
   # Trace2 is telemetry, never proof input, so it is dropped rather than refused:
   # Git for Windows walks the whole process table for every traced process
   # inside this metered wait (#8594). The caller's own Git keeps its trace.
-  foreach ($name in @($start.Environment.Keys)) { if ($name -like 'GIT_TRACE2*') { [void]$start.Environment.Remove($name) } }
+  foreach ($name in @($start.Environment.psbase.Keys)) { if ($name -like 'GIT_TRACE2*') { [void]$start.Environment.Remove($name) } }
   $process = [Diagnostics.Process]::Start($start)
   $standardOut = $null; $standardErr = $null
   try {
