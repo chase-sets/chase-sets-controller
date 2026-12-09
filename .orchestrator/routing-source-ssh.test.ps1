@@ -50,7 +50,44 @@ foreach ($limit in 4,3) {
 }
 Write-Output 'PASS routing stdout capture: exact limit accepted and overflow refused'
 
+$loggerTokens=$null;$loggerErrors=$null
+$loggerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'log-event.ps1'),[ref]$loggerTokens,[ref]$loggerErrors)
+$locks=@($loggerAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and
+  $n.GetCommandName() -ceq 'Invoke-WithOrchestrationLogLock'},$true))
+$registryReads=@($loggerAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and
+  $n.GetCommandName() -ceq 'Get-RoutingData'},$true))
+if ($loggerErrors.Count -or $locks.Count -ne 1 -or $registryReads.Count -lt 2 -or
+    @($registryReads | Where-Object {$_.Extent.StartOffset -ge $locks[0].Extent.StartOffset}).Count) {
+  throw 'logger routing reads must stay outside the writer mutex'
+}
+Write-Output 'PASS logger transport reads precede writer mutex'
+
 if ($IsWindows) {
+  foreach ($overflow in $false,$true) {
+    $identityPath=Join-Path ([IO.Path]::GetTempPath()) ('routing-ssh-child-' + [guid]::NewGuid().ToString('N'))
+    $command='[void][Console]::In.ReadToEnd();[IO.File]::WriteAllText($env:ROUTING_TEST_CHILD,(' +
+      '$PID.ToString()+","+([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks)));'
+    if ($overflow) { $command += '[Console]::Out.Write(("x"*8193));[Console]::Out.Flush();' }
+    $command += 'Start-Sleep -Seconds 30'
+    $start=[Diagnostics.ProcessStartInfo]::new(([Diagnostics.Process]::GetCurrentProcess()).MainModule.FileName)
+    $start.UseShellExecute=$false;$start.CreateNoWindow=$true
+    $start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+    $start.Environment['ROUTING_TEST_CHILD']=$identityPath
+    foreach ($argument in '-NoProfile','-NonInteractive','-Command',$command) { [void]$start.ArgumentList.Add($argument) }
+    try {
+      $result=''
+      try { [void](Invoke-RoutingSshCapture $start 'inert' 7000 8192) } catch { $result=$_.Exception.Message }
+      $expected=if ($overflow) { 'ROUTING_SOURCE_SNAPSHOT_INVALID' } else { 'ROUTING_SOURCE_SSH_UNAVAILABLE' }
+      if ($result -cne $expected) { throw "expected capture refusal $expected, got $result" }
+      $identity=[IO.File]::ReadAllText($identityPath).Split(',')
+      $child=Get-Process -Id ([int]$identity[0]) -ErrorAction SilentlyContinue
+      if ($child -and $child.StartTime.ToUniversalTime().Ticks -eq [long]$identity[1] -and -not $child.HasExited) {
+        throw 'owned transport fixture child survived refusal'
+      }
+    } finally { [IO.File]::Delete($identityPath) }
+  }
+  Write-Output 'PASS capture timeout and overflow: owned child reaped'
+
   & {
     . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('routing-source-test-' + [guid]::NewGuid().ToString('N'))
@@ -61,6 +98,7 @@ if ($IsWindows) {
         [pscustomobject]@{name='sol';provider='codex';current='fixture-sol';historical=@()})
       $resolver = Join-Path $scratch 'routing-data.ps1'
       [IO.File]::Copy((Join-Path $PSScriptRoot 'routing-data.ps1'),$resolver)
+      [IO.File]::Copy((Join-Path $PSScriptRoot 'agentpools-endpoint.ps1'),(Join-Path $scratch 'agentpools-endpoint.ps1'))
       [IO.File]::WriteAllText((Join-Path $scratch 'routing-source-ssh.ps1'),@'
 function Read-RoutingSourceSsh {
   if ($unavailable) { throw 'ROUTING_SOURCE_SSH_UNAVAILABLE' }
@@ -88,9 +126,37 @@ function Read-RoutingSourceSsh {
         if ($observed -cne $expected) { throw "expected $expected, got $observed" }
       }
       Write-Output 'PASS default routing: fresh grant accepted; withdrawal, staleness and source failure refuse despite positive local cache'
+
+      $previousOrigin=$env:AGENT_POOLS_URL
+      try {
+        $env:AGENT_POOLS_URL='https://forecast.example.test:8443'
+        function Invoke-WebRequest($Uri,$Method,$TimeoutSec,[switch]$NoProxy,$MaximumRedirection,$ErrorAction) {
+          if ($Uri -cne 'https://forecast.example.test:8443/api/capacity' -or $Method -cne 'Get' -or
+              $TimeoutSec -ne 3 -or -not $NoProxy -or $MaximumRedirection -ne 0 -or $ErrorAction -cne 'Stop') {
+            throw 'unexpected forecast request'
+          }
+          if ($missing) { throw 'forecast unavailable' }
+          [pscustomobject]@{RawContentStream=[IO.MemoryStream]::new($wire,$false)}
+        }
+        $forecast=[ordered]@{format='capacity-forecast/v1';mode='active';decisionDigest='0123456789abcdef'
+          generatedAt=$now.AddMinutes(-1).ToString('o');staleAfter=$now.AddMinutes(5).ToString('o')
+          providers=@{codex=@{state='normal'};claude=@{state='conserve'}};balance=@{toward=$null;steps=0}}
+        foreach ($pair in @(@('active','in-force'),@('shadow','shadow'),@('missing','absent'))) {
+          $missing=$pair[0] -ceq 'missing'
+          $forecast.mode=$pair[0]
+          $wire=[Text.Encoding]::UTF8.GetBytes(($forecast | ConvertTo-Json -Compress -Depth 6))
+          $result=Get-CapacityForecast -NowUtc $now
+          if ($result.status -cne $pair[1] -or (-not $missing -and
+              -not [Linq.Enumerable]::SequenceEqual([byte[]]$wire,[byte[]]$result.bytes))) {
+            throw "default forecast failed: $($pair[0]) received $($result.status)"
+          }
+        }
+        Write-Output 'PASS default HTTPS forecast: exact bytes, active/shadow/absent'
+      } finally { $env:AGENT_POOLS_URL=$previousOrigin }
     } finally {
       $env:CHASE_SETS_ROUTING_DATA_ROOT = $previousRoot
-      foreach ($leaf in 'routing-policy.json','model-registry.json','synthetic-lkg.json','routing-data.ps1','routing-source-ssh.ps1',
+      foreach ($leaf in 'routing-policy.json','model-registry.json','synthetic-lkg.json','routing-data.ps1',
+          'routing-source-ssh.ps1','agentpools-endpoint.ps1',
           'benchmarks/latest.json','benchmarks/synthetic-benchmark.json') {
         [IO.File]::Delete((Join-Path $scratch $leaf))
       }

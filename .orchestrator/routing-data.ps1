@@ -351,13 +351,24 @@ function Get-CapacityForecast {
   param([string]$StateRoot,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow)
   $result=[pscustomobject]@{status='absent';forecast=$null;bytes=$null}
   $root=Get-RoutingStateRoot $StateRoot
-  if (-not $root) { return $result }
-  $path=Join-Path $root 'capacity-forecast.json'
-  try { if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { return $result } }
-  catch { $result.status='malformed';return $result }
+  if ($root) {
+    $path=Join-Path $root 'capacity-forecast.json'
+    try { if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { return $result } }
+    catch { $result.status='malformed';return $result }
+    try { $result.bytes=[IO.File]::ReadAllBytes($path) }
+    catch { $result.status='malformed';return $result }
+  } elseif ($IsWindows) {
+    # Forecast is advisory and already published at the configured HTTPS
+    # origin. The retired Windows state is not a source for it.
+    . (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
+    try {
+      $origin=Get-AgentPoolsOrigin
+      $response=Invoke-WebRequest -Uri "$origin/api/capacity" -Method Get -TimeoutSec 3 -NoProxy -MaximumRedirection 0 -ErrorAction Stop
+      $result.bytes=$response.RawContentStream.ToArray()
+    } catch { return $result }
+  } else { return $result }
   $result.status='malformed'
   try {
-    $result.bytes=[IO.File]::ReadAllBytes($path)
     $f=[Text.UTF8Encoding]::new($false,$true).GetString($result.bytes) | ConvertFrom-Json -Depth 100 -DateKind String -NoEnumerate -ErrorAction Stop
     foreach($object in @($f,$f.providers,$f.providers.codex,$f.providers.claude,$f.balance)) {
       if ($object -is [array] -or -not (Test-RoutingObject $object)) { return $result } # CAPACITY_GUARD_OBJECT

@@ -39,12 +39,51 @@ function Read-RoutingSshEnvelope([IO.Stream]$Stream,[Threading.CancellationToken
   $buffer = [byte[]]::new(8192)
   $captured = [IO.MemoryStream]::new()
   try {
-    while (($count = $Stream.ReadAsync($buffer,0,$buffer.Length,$Cancellation).GetAwaiter().GetResult()) -gt 0) {
+    while (($count = $Stream.ReadAsync($buffer,0,$buffer.Length,$Cancellation).WaitAsync($Cancellation).GetAwaiter().GetResult()) -gt 0) {
       if ($captured.Length + $count -gt $MaxBytes) { throw 'ROUTING_SOURCE_SNAPSHOT_INVALID' }
       $captured.Write($buffer,0,$count)
     }
     return [Text.UTF8Encoding]::new($false,$true).GetString($captured.ToArray())
   } finally { $captured.Dispose() }
+}
+
+function Invoke-RoutingSshCapture([Diagnostics.ProcessStartInfo]$Start,[string]$InputText,[int]$TimeoutMs=20000,[int]$MaxBytes=6MB) {
+  $process = $null
+  $deadline = [Threading.CancellationTokenSource]::new($TimeoutMs)
+  try {
+    $process = [Diagnostics.Process]::Start($Start)
+    $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null,8192,$deadline.Token)
+    [void]$process.StandardInput.WriteLineAsync($InputText).WaitAsync($deadline.Token).GetAwaiter().GetResult()
+    [void]$process.StandardInput.FlushAsync($deadline.Token).GetAwaiter().GetResult()
+    $process.StandardInput.Close()
+    $stdout = Read-RoutingSshEnvelope $process.StandardOutput.BaseStream $deadline.Token $MaxBytes
+    [void]$process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
+    [void]$discard.WaitAsync($deadline.Token).GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) { throw 'ssh result' }
+    return $stdout
+  } catch {
+    if ($_.Exception.Message -ceq 'ROUTING_SOURCE_SNAPSHOT_INVALID') { throw }
+    throw 'ROUTING_SOURCE_SSH_UNAVAILABLE'
+  } finally {
+    try {
+      $deadline.Cancel()
+      if ($null -ne $process) {
+        try {
+          if (-not $process.HasExited) {
+            # Only the transport child opened by this call is in scope.
+            try { $process.Kill($true) } catch { if (-not $process.HasExited) { throw } }
+            if (-not $process.WaitForExit(4000)) { throw 'transport still active' }
+          }
+        } catch { throw 'ROUTING_SOURCE_SSH_CLEANUP_FAILED' }
+        finally {
+          $process.StandardInput.Dispose()
+          $process.StandardOutput.Dispose()
+          $process.StandardError.Dispose()
+          $process.Dispose()
+        }
+      }
+    } finally { $deadline.Dispose() }
+  }
 }
 
 function Read-RoutingSourceSsh {
@@ -54,6 +93,24 @@ function Read-RoutingSourceSsh {
 import base64, hashlib, json, os, pathlib, re, stat
 
 root = (pathlib.Path.home() / 'AgentPools/state').resolve(strict=True)
+
+def unique_object(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError('duplicate member')
+        obj[k] = v
+    return obj
+
+def reject_constant(_):
+    raise ValueError('nonfinite constant')
+
+def document(data):
+    obj = json.loads(data.decode('utf-8'), object_pairs_hook=unique_object, parse_constant=reject_constant)
+    if not isinstance(obj, dict):
+        raise ValueError('not a document')
+    check_exportable(obj)
+    return obj
 
 def check_exportable(obj):
     if isinstance(obj, dict):
@@ -78,12 +135,12 @@ def read(name):
         data = f.read(1048577)
         if len(data) != meta.st_size:
             raise ValueError('input changed')
-        check_exportable(json.loads(data))
+        document(data)
         return data
 
 try:
     latest = read('benchmarks/latest.json')
-    leaf = json.loads(latest)['file']
+    leaf = document(latest)['file']
     if not re.fullmatch(r'[A-Za-z0-9._-]+[.]json', leaf) or leaf.lower() == 'latest.json':
         raise ValueError('invalid benchmark name')
     names = ['routing-policy.json', 'model-registry.json', 'benchmarks/latest.json', 'benchmarks/' + leaf]
@@ -107,30 +164,9 @@ except Exception:
   $start.RedirectStandardError = $true
   $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
   foreach ($arg in @('-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',
+      '-o','ProxyCommand=none','-o','ProxyJump=none','-o','ControlMaster=no','-o','ControlPath=none','-o','PermitLocalCommand=no',
       '-o','ClearAllForwardings=yes','-o','ConnectTimeout=5','-o','ServerAliveInterval=3','-o','ServerAliveCountMax=2',
       'minipc','timeout','12s','python3','-')) { [void]$start.ArgumentList.Add($arg) }
-  $process = $null
-  $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
-  try {
-    $process = [Diagnostics.Process]::Start($start)
-    $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null,8192,$deadline.Token)
-    $process.StandardInput.WriteLine($publisherRead)
-    $process.StandardInput.Close()
-    $stdout = Read-RoutingSshEnvelope $process.StandardOutput.BaseStream $deadline.Token
-    [void]$process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
-    [void]$discard.GetAwaiter().GetResult()
-    if ($process.ExitCode -ne 0) { throw 'ssh result' }
-  } catch {
-    if ($_.Exception.Message -ceq 'ROUTING_SOURCE_SNAPSHOT_INVALID') { throw }
-    throw 'ROUTING_SOURCE_SSH_UNAVAILABLE'
-  } finally {
-    if ($null -ne $process) {
-      $process.StandardInput.Dispose()
-      $process.StandardOutput.Dispose()
-      $process.StandardError.Dispose()
-      $process.Dispose()
-    }
-    $deadline.Dispose()
-  }
+  $stdout = Invoke-RoutingSshCapture $start $publisherRead
   return ConvertFrom-RoutingSourceSnapshot $stdout
 }
