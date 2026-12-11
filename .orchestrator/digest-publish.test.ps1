@@ -136,8 +136,9 @@ function Get-LiveDispatchOwnership {
   Assert-CensusDigest $census 'unknown (ownership census incomplete)'
   $census.activeLanes=$savedLanes
   foreach($code in 'duplicate-live-ownership','future-unclassified-diagnostic') {
-    $census.health.diagnostics=@(@{code=$code})
-    Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+    $census.health.diagnostics=@(@{code=$code;lane='synthetic private lane';path='C:/synthetic/private'})
+    $reason=if($code -ceq 'duplicate-live-ownership'){$code}else{'unclassified-diagnostic'}
+    Assert-CensusDigest $census "unknown (ownership census incomplete: $reason)"
   }
   $census.health.diagnostics=$null
   Assert-CensusDigest $census 'unknown (ownership census incomplete)'
@@ -177,13 +178,27 @@ function Get-LiveDispatchOwnership {
   )
   [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
   Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound)'
+  $oldLine=@{transcript='old';ts=$costYesterday;usd=97;costSource='stream-json'}|ConvertTo-Json -Compress
+  [IO.File]::WriteAllLines($costFixture,([string[]](@($oldLine)*5001)))
+  [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
+  Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound)'
   $zeroLine=@{transcript='zero';ts=$costToday;usd=0;costSource='stream-json'}|ConvertTo-Json -Compress
   [IO.File]::WriteAllLines($costFixture,([string[]](@($zeroLine)*5000)))
   Assert-CostDigest 'USD 0.00 (stream-reported)'
   [IO.File]::AppendAllText($costFixture,"$zeroLine`n")
-  Assert-CostDigest 'unknown (cost history exceeds 5,000 rows)'
-  [IO.File]::WriteAllText($costFixture,'{malformed')
+  Assert-CostDigest 'unknown (UTC-day cost exceeds 5,000 rows)'
+  $largeDayRow=@{transcript='oversize';ts=$costToday;note=('x' * 8MB);usd=1;costSource='stream-json'}|ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($costFixture,"$largeDayRow`n")
+  Assert-CostDigest 'unknown (UTC-day cost exceeds 8 MiB)'
+  $largeDayRow=$null
+  [IO.File]::WriteAllText($costFixture,('x' * 16MB)+"`n")
+  [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
+  Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound; bounded ledger tail)'
+  [IO.File]::AppendAllText($costFixture,"{malformed`n")
   Assert-CostDigest 'unknown (malformed cost history)'
+  [IO.File]::WriteAllText($costFixture,$zeroLine)
+  Assert-CostDigest 'unknown (unterminated cost history)'
+  [IO.File]::WriteAllText($costFixture,"{malformed`n")
   $deployLog=Join-Path $root 'deploy-history.jsonl'
   foreach($case in @(
     @{name='staging-only';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified';outcome='PASS';note='SYNTHETIC staging-only smoke; actual deployment not checked'}},
@@ -218,14 +233,14 @@ function Get-LiveDispatchOwnership {
   Assert-CensusDigest $census 'unknown (ownership census incomplete)'
   $census.Remove('extraOutput')
   $census.health.status='partial'
-  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+  Assert-CensusDigest $census 'unknown (ownership census incomplete: partial status)'
   $census.health.status='ok'
   $counts.active=3
   Assert-CensusDigest $census 'unknown (ownership census incomplete)'
   $counts.active=4
   foreach($field in 'legacyLiveOwners','lingeringAttempts','rejected','probeFailures','truncated'){
     $counts[$field]=1
-    Assert-CensusDigest $census 'unknown (ownership census incomplete)'
+    Assert-CensusDigest $census "unknown (ownership census incomplete: $field)"
     $counts[$field]=0
   }
   $counts.examined=3
@@ -238,6 +253,9 @@ function Get-LiveDispatchOwnership {
   $census.activeLanes=@()
   $census.health.diagnostics=@(@{code='dispatch-owner-exited'})
   Assert-CensusDigest $census '0 active'
+  $census.health.status='partial'
+  $census.health.diagnostics+=@{code='worktree-outside-container';lane='synthetic private lane';path='C:/synthetic/private'}
+  Assert-CensusDigest $census 'unknown (ownership census incomplete: worktree-outside-container)'
   Assert-CensusDigest @{fail=$true} 'unknown (ownership census unavailable)'
   Assert-CensusDigest @{} 'unknown (ownership census incomplete)'
   Rename-Item -LiteralPath (Join-Path $root 'dispatch-ownership.ps1') -NewName 'dispatch-ownership.missing'

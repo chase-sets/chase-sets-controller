@@ -324,18 +324,26 @@ function Get-DigestLaneText {
   }
   $unknown = 'unknown (ownership census incomplete)'
   if ($census -isnot [pscustomobject] -or $census.health.status -isnot [string] -or
-      $census.health.status -cne 'ok' -or $census.activeLanes -isnot [array] -or
+      $census.activeLanes -isnot [array] -or
       $census.health.diagnostics -isnot [array]) { return $unknown }
+  $knownCodes = Get-LaneDiagnosticSeverityTable
+  $blocking = [Collections.Generic.List[string]]::new()
   foreach ($diagnostic in $census.health.diagnostics) {
     if ($diagnostic.code -isnot [string]) { return $unknown }
+    $code = $diagnostic.code
+    if (-not $knownCodes.ContainsKey($code)) { $code = 'unclassified-diagnostic' }
+    elseif ($knownCodes[$code] -ceq 'advisory') { continue }
+    if ($blocking.Count -lt 3 -and -not $blocking.Contains($code)) { $blocking.Add($code) }
   }
-  if ((Get-LaneHealthStatus $census.health.diagnostics) -cne 'ok') { return $unknown }
+  if ($blocking.Count) { return "unknown (ownership census incomplete: $($blocking -join ', '))" }
+  if ($census.health.status -ceq 'partial') { return 'unknown (ownership census incomplete: partial status)' }
+  if ($census.health.status -cne 'ok') { return $unknown }
   $counts = $census.health.counts
   $unresolved = @('legacyLiveOwners', 'lingeringAttempts', 'rejected', 'probeFailures', 'truncated')
   foreach ($name in @('candidates', 'examined', 'active', 'inactive') + $unresolved) {
     $value = $counts.$name
     if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0) { return $unknown }
-    if ($name -cin $unresolved -and $value -ne 0) { return $unknown }
+    if ($name -cin $unresolved -and $value -ne 0) { return "unknown (ownership census incomplete: $name)" }
   }
   if ($counts.candidates -ne $counts.examined -or $counts.examined -ne ($counts.active + $counts.inactive) -or
       $counts.active -ne $census.activeLanes.Count) { return $unknown }
@@ -347,23 +355,63 @@ function Get-DigestLaneText {
   return "$($counts.active) active"
 }
 function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
+  $maxTailBytes = 16MB
+  $maxDayBytes = 8MB
+  $maxDayRows = 5000
   try {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'unknown (cost telemetry unavailable)' }
-    $lines = @(Get-Content -LiteralPath $Path -Tail 5001 -ErrorAction Stop)
+    $filePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $stream = [IO.File]::Open($filePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      $length = $stream.Length
+      if ($length -eq 0) { return 'unknown (no valid cost rows for UTC day)' }
+      $clipped = $length -gt $maxTailBytes
+      # Capture EOF before reading and include one byte before a clipped tail to find its first whole row.
+      $count = [int][Math]::Min($length, ($maxTailBytes + 1))
+      [void]$stream.Seek(($length - $count), [IO.SeekOrigin]::Begin)
+      $bytes = [byte[]]::new($count)
+      $stream.ReadExactly($bytes, 0, $count)
+    } finally { $stream.Dispose() }
   } catch {
     return 'unknown (cost telemetry unavailable)'
   }
-  if ($lines.Count -eq 5001) { return 'unknown (cost history exceeds 5,000 rows)' }
+  if ($bytes[-1] -ne 10) { return 'unknown (unterminated cost history)' }
 
+  $offset = 0
+  if ($clipped) {
+    $offset = [Array]::IndexOf($bytes, [byte]10) + 1
+    if ($offset -eq $bytes.Length) { return 'unknown (no complete cost rows in bounded ledger tail)' }
+  } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { $offset = 3 }
+  # Cost timestamps are transcript times, not append times. Older dates do not
+  # terminate the read: a backfill can supersede a current-day row.
+  $utf8 = [Text.UTF8Encoding]::new($false, $true)
+  $culture = [Globalization.CultureInfo]::InvariantCulture
   $latestByTranscript = @{}
-  foreach ($line in $lines) {
-    if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    try { $row = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -DateKind String -ErrorAction Stop }
-    catch { return 'unknown (malformed cost history)' }
+  $dayRows = 0
+  $dayBytes = 0
+  while ($offset -lt $bytes.Length) {
+    $lf = [Array]::IndexOf($bytes, [byte]10, $offset)
+    $rowBytes = $lf - $offset + 1
+    try {
+      $line = $utf8.GetString($bytes, $offset, ($rowBytes - 1))
+      $offset = $lf + 1
+      if ([string]::IsNullOrWhiteSpace($line)) { continue }
+      $row = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -DateKind String -ErrorAction Stop
+    } catch { return 'unknown (malformed cost history)' }
+    $instant = [datetimeoffset]::MinValue
+    $today = $row -is [System.Collections.IDictionary] -and $row.ts -is [string] -and
+      $row.ts -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$' -and
+      [datetimeoffset]::TryParse($row.ts, $culture, [Globalization.DateTimeStyles]::None, [ref]$instant) -and
+      $instant.UtcDateTime.Date -eq $UtcDay
+    if ($today) {
+      $dayRows++
+      $dayBytes += $rowBytes
+      if ($dayRows -gt $maxDayRows) { return 'unknown (UTC-day cost exceeds 5,000 rows)' }
+      if ($dayBytes -gt $maxDayBytes) { return 'unknown (UTC-day cost exceeds 8 MiB)' }
+    }
     if ($row -isnot [System.Collections.IDictionary] -or $row.transcript -isnot [string] -or
         [string]::IsNullOrWhiteSpace($row.transcript)) { continue }
-    # Match the cost producer's final append per transcript, even across UTC days.
-    $latestByTranscript[$row.transcript] = $row
+    if ($today) { $latestByTranscript[$row.transcript] = $row }
+    else { $latestByTranscript.Remove($row.transcript) }
   }
 
   $sourceLabels = [ordered]@{
@@ -372,13 +420,8 @@ function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
     'token-derived-long-upper-bound' = 'token-derived upper bound'
   }
   $usedSources = @{}
-  $culture = [Globalization.CultureInfo]::InvariantCulture
   $subtotal = 0.0
   foreach ($row in $latestByTranscript.Values) {
-    $instant = [datetimeoffset]::MinValue
-    if ($row.ts -isnot [string] -or $row.ts -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$' -or
-        -not [datetimeoffset]::TryParse($row.ts, $culture, [Globalization.DateTimeStyles]::None, [ref]$instant) -or
-        $instant.UtcDateTime.Date -ne $UtcDay) { continue }
     $source = $row.costSource
     if ($source -isnot [string] -or $source -cnotin $sourceLabels.Keys) { continue }
     $usd = $row.usd
@@ -389,10 +432,14 @@ function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
     $subtotal += $amount
     $usedSources[$source] = $true
   }
-  if ($usedSources.Count -eq 0) { return 'unknown (no valid cost rows for UTC day)' }
+  if ($usedSources.Count -eq 0) {
+    if ($clipped) { return 'unknown (no valid UTC-day cost rows in bounded ledger tail)' }
+    return 'unknown (no valid cost rows for UTC day)'
+  }
   if (-not [double]::IsFinite($subtotal)) { return 'unknown (cost subtotal out of range)' }
   $labels = @($sourceLabels.Keys | Where-Object { $usedSources.ContainsKey($_) } | ForEach-Object { $sourceLabels[$_] })
-  return "USD $($subtotal.ToString('N2', $culture)) ($($labels -join ', '))"
+  $scope = if ($clipped) { '; bounded ledger tail' } else { '' }
+  return "USD $($subtotal.ToString('N2', $culture)) ($($labels -join ', ')$scope)"
 }
 $observedAt=[datetime]::UtcNow
 $queueText=Get-DigestQueueText
