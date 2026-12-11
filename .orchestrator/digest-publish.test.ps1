@@ -28,6 +28,22 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
   # Keep the canonical classifier but replace census collection with fixtures.
   $publisher=Join-Path $root 'digest-publish.ps1'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'digest-publish.ps1') -Destination $publisher
+  $readStub=Join-Path $root 'fake-delivery.ps1'
+  @'
+$fixture=if ($args[0] -ceq 'api' -and $args[1] -ceq 'graphql' -and
+    $args -ccontains 'owner=synthetic' -and $args -ccontains 'name=chase-sets' -and
+    ($args -clike 'query=*mergeQueue(branch:"main")*totalCount*hasNextPage*title*').Count -eq 1) { 'queue' }
+elseif ($args[0] -ceq 'run' -and $args[1] -ceq 'list' -and
+    ($args[2..11] -join '|') -ceq '-R|synthetic/chase-sets|--workflow|Platform Deploy|--event|workflow_dispatch|--branch|main|--limit|20') { 'runs' }
+elseif ($args[0] -ceq 'api' -and $args[1] -cmatch '^/repos/synthetic/chase-sets/actions/runs/([0-9]+)/attempts/([0-9]+)/jobs\?per_page=100$') {
+  "jobs-$($Matches[1])-$($Matches[2])"
+} else { exit 65 }
+$path=Join-Path $PSScriptRoot "$fixture.json"
+if (-not (Test-Path -LiteralPath $path)) { exit 66 }
+Get-Content -LiteralPath $path -Raw
+exit 0
+'@ | Set-Content -LiteralPath $readStub
+  $readArgs=@{Repo='synthetic/chase-sets';GhCommand=$readStub}
   $reducer=Join-Path $root 'dispatch-ownership.ps1'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ownership.ps1') -Destination $reducer
   @'
@@ -43,7 +59,7 @@ function Get-LiveDispatchOwnership {
 }
 '@ | Add-Content -LiteralPath $reducer -Encoding utf8
   '{}' | Set-Content -LiteralPath (Join-Path $root 'census.json')
-  $body=& $publisher -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+  $body=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
   Assert-Digest ($body.Contains('**Waiting on Todd:** #909229 lists every packaged operator action') -and -not $body.Contains('Open for Todd')) 'digest does not link the synthetic pinned Waiting-on-Todd issue'
   # SYNTHETIC refused-sync and absent-assignment controls (#9228 F1): the digest
   # carries no synchronization evidence, so it links the pinned issue but never
@@ -56,19 +72,19 @@ function Get-LiveDispatchOwnership {
   & (Join-Path $PSScriptRoot 'log-event.ps1') -Log dispatch -Kind todd-action -ActionId 'synthetic-absent-assignment' -Issue 909232 -ActionState now -Action 'SYNTHETIC step whose assignment is absent' -ActionTime 'synthetic minutes' -Unblocks '#909233' -OutFile $absent -NoBoard|Out-Null
   $planned=(& (Join-Path $PSScriptRoot 'waiting-on-todd.ps1') @sync -DispatchLog $absent|Out-String)|ConvertFrom-Json
   Assert-Digest ((@($planned.adds)-join',') -ceq '909232' -and $planned.dryRun) 'synthetic Now issue was not left unassigned by the dry-run sync'
-  $absentBody=& $publisher -Tracking 4388 -DryRun -DispatchLog $absent -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+  $absentBody=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $absent -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
   foreach($control in @(@{name='refused-sync';text=$body},@{name='absent-assignment';text=$absentBody})){
     Assert-Digest ($control.text.Contains('**Waiting on Todd:** #909229 lists every packaged operator action.') -and $control.text -notmatch '(?i)assign') "$($control.name) digest asserts an assignment no synchronization evidence supports"
   }
-  foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& $publisher -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
+  foreach($bad in @((Join-Path $root 'absent.psd1'),$cost)){$refused=$false;try{& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $bad|Out-Null}catch{$refused=$true};Assert-Digest $refused 'digest rendered without a pinned Waiting-on-Todd issue'}
   $spendUnknown='| Spend today | unknown (daily completeness unavailable) |'
   Assert-Digest ($body.Contains($spendUnknown) -and $body.Contains('| Recorded cost, partial | USD 12.50 (stream-reported) |')) 'a cost row is partial evidence, not complete daily spend'
   $breakerUnknown='| Open breakers | unknown (no current breaker snapshot) |'
   $decisionUnknown='**Open decisions:** unknown (no current decision snapshot).'
   Assert-Digest ($body.Contains($breakerUnknown)) 'an in-tail breaker-open event is not current breaker authority'
   Assert-Digest ($body.Contains($decisionUnknown) -and -not $body.Contains('#4388')) 'identified and unidentified decision filings are not current operator tasks'
-  $deployUnknown='| Real deploy | unknown (no current deploy snapshot) |'
-  $queueUnknown='| Merge queue | unknown (no current queue snapshot) |'
+  $deployUnknown='| Real deploy | unknown (Platform Deploy run list request failed) |'
+  $queueUnknown='| Merge queue | unknown (merge queue request failed) |'
   Assert-Digest ($body.Contains($queueUnknown)) 'a literal enqueue receipt does not establish current queue occupancy'
   $ownershipLog=Join-Path $root 'historical-dispatch.jsonl'
   [IO.File]::WriteAllLines($ownershipLog,@(1..105|ForEach-Object{[ordered]@{kind='dispatch';lane="historic-$_";ts=$now.ToString('o')}|ConvertTo-Json -Compress}))
@@ -87,7 +103,7 @@ function Get-LiveDispatchOwnership {
     ConvertTo-Json -InputObject $Fixture -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'census.json')
     $trace=Join-Path $root 'census-calls'
     $before=if(Test-Path -LiteralPath $trace){@(Get-Content -LiteralPath $trace).Count}else{0}
-    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    $render=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
     Assert-Digest ($render.Contains($queueUnknown)) 'confirmed fallback receipts are not a current queue count'
     Assert-Digest ($render.Contains($breakerUnknown) -and $render.Contains($decisionUnknown)) 'no breaker or decision rows in the tail does not prove zero'
     Assert-Digest ($render.Contains("| Lanes | $Expected |")) "expected lane cell '$Expected', got '$(@($render -split '\r?\n' -match '^\| Lanes')[0])'"
@@ -112,7 +128,7 @@ function Get-LiveDispatchOwnership {
   $costYesterday=$now.AddDays(-1).ToString('o')
   $costTodayAtNegativeOffset=([datetimeoffset]::new($now.UtcDateTime.Date,[TimeSpan]::Zero)).ToOffset([TimeSpan]::FromHours(-2)).ToString('o')
   function Assert-CostDigest([string]$Expected){
-    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $costFixture -WaitingOnToddConfig $waiting|Out-String
+    $render=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $costFixture -WaitingOnToddConfig $waiting|Out-String
     Assert-Digest ($render.Contains($spendUnknown) -and $render.Contains("| Recorded cost, partial | $Expected |")) "expected partial cost '$Expected' without claiming complete spend"
     Assert-Digest ($render.Contains('| Lanes | 4 active |')) 'missing or degraded cost suppressed healthy independent ownership'
   }
@@ -156,7 +172,7 @@ function Get-LiveDispatchOwnership {
     @{name='blank';rows=$rows+@{ts=$now.ToString('o');kind='deploy-verified';outcome='  '}}
   )){
     [IO.File]::WriteAllLines($deployLog,@($case.rows|ForEach-Object{$_|ConvertTo-Json -Compress}))
-    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $deployLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    $render=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $deployLog -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
     Assert-Digest ($render.Contains($deployUnknown)) "$($case.name) must report Real deploy unknown without an unbound historical outcome"
     Assert-Digest ($render.Contains('| Lanes | 4 active |')) "$($case.name) deploy evidence suppressed healthy independent ownership"
   }
@@ -170,7 +186,7 @@ function Get-LiveDispatchOwnership {
     $lifecycleFixture=Join-Path $root "lifecycle-$($case.name).jsonl"
     if($null -ne $case.content){[IO.File]::WriteAllText($lifecycleFixture,$case.content)}
     $before=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
-    $render=& $publisher -Tracking 4388 -DryRun -DispatchLog $lifecycleFixture -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
+    $render=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $lifecycleFixture -CostLedger $cost -WaitingOnToddConfig $waiting|Out-String
     $after=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
     Assert-Digest ($render.Contains('| Lanes | 4 active |') -and $render.Contains($deployUnknown)) "$($case.name) history suppressed healthy lanes or supplied current deploy authority"
     $headerStamp=Get-DigestHeaderStamp $render
@@ -207,9 +223,135 @@ function Get-LiveDispatchOwnership {
   Rename-Item -LiteralPath (Join-Path $root 'dispatch-ownership.ps1') -NewName 'dispatch-ownership.missing'
   Assert-CensusDigest $census 'unknown (ownership census unavailable)' $false
 
+  function Save-DeliveryFixture([string]$Name, $Value) {
+    ConvertTo-Json -InputObject $Value -Depth 12 | Set-Content -LiteralPath (Join-Path $root "$Name.json")
+  }
+  function Get-DeliveryRows {
+    (& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting) -split '\r?\n' |
+      Where-Object { $_ -match '^\| (Merge queue|Real deploy) \|' }
+  }
+  $entries=@{totalCount=0;pageInfo=@{hasNextPage=$false};nodes=@()}
+  $queue=@{data=@{repository=@{nameWithOwner='synthetic/chase-sets';mergeQueue=@{entries=$entries}}}}
+  Save-DeliveryFixture queue $queue
+  $queueRow,$deployRow=Get-DeliveryRows
+  Assert-Digest ($queueRow -ceq '| Merge queue | empty (observed) |' -and $deployRow -ceq $deployUnknown) 'a complete empty queue is not unknown, even with no deploy evidence'
+  $entries.nodes=@(
+    @{id='second';position=2;state='QUEUED';pullRequest=@{number=909242;title='Another change'}},
+    @{id='first';position=1;state='AWAITING_CHECKS';pullRequest=@{number=909241;title="Fix [preview] | `n @team"}}
+  )
+  $entries.totalCount=2
+  Save-DeliveryFixture queue $queue
+  $queueRow,$deployRow=Get-DeliveryRows
+  Assert-Digest ($queueRow -ceq '| Merge queue | 1. [#909241 Fix &#91;preview&#93; &#124; &#64;team](https://github.com/synthetic/chase-sets/pull/909241) (AWAITING_CHECKS)<br>2. [#909242 Another change](https://github.com/synthetic/chase-sets/pull/909242) (QUEUED) |') 'complete queue includes sorted positions, escaped titles, exact PR links and provider states'
+  $entries.pageInfo.hasNextPage=$true
+  Save-DeliveryFixture queue $queue
+  Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (incomplete merge queue census) |') 'partial queue did not render any entries'
+  $entries.pageInfo.hasNextPage=$false
+  $entries.totalCount=3
+  Save-DeliveryFixture queue $queue
+  Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (incomplete merge queue census) |') 'a count mismatch did not establish queue completeness'
+  $entries.totalCount=2
+  $entries.nodes[0].position=1
+  Save-DeliveryFixture queue $queue
+  Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (invalid or duplicate merge queue entry) |') 'duplicate position was not a valid queue'
+  $entries.nodes=@()
+  $entries.totalCount='0'
+  Save-DeliveryFixture queue $queue
+  Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (malformed merge queue census) |') 'string count did not establish observed empty'
+  $entries.totalCount=0
+  $queue.errors=@(@{message='synthetic partial GraphQL response'})
+  Save-DeliveryFixture queue $queue
+  Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (native main merge queue unavailable) |') 'GraphQL errors did not become observed empty'
+  $queue.Remove('errors')
+  '{malformed' | Set-Content -LiteralPath (Join-Path $root 'queue.json')
+  Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (merge queue malformed response) |') 'invalid GraphQL JSON did not become observed empty'
+  Save-DeliveryFixture queue $queue
+
+  function New-DeployRun([long]$Id,[int]$Second,[string]$Head,[string]$Conclusion='success',[string]$Status='completed') {
+    @{databaseId=$Id;attempt=2;headBranch='main';headSha=$Head;status=$Status;conclusion=$Conclusion;createdAt=('2026-12-08T15:51:{0:00}Z' -f $Second)}
+  }
+  function Save-DeployJobs([hashtable]$Run,[string]$Staging,[string]$Production) {
+    $jobs = @(
+      @{id=($Run.databaseId * 10 + 1);name='Deploy Staging';conclusion=$Staging},
+      @{id=($Run.databaseId * 10 + 2);name='Deploy Production';conclusion=$Production}
+    )
+    foreach ($job in $jobs) {
+      $job.run_id=$Run.databaseId; $job.run_attempt=$Run.attempt; $job.head_sha=$Run.headSha; $job.status='completed'
+      $job.steps=@()
+      if ($job.conclusion -cne 'skipped') { $job.steps=@(@{name='Synthetic deploy'}) }
+    }
+    $inventory=@{total_count=$jobs.Count;jobs=$jobs}
+    Save-DeliveryFixture "jobs-$($Run.databaseId)-$($Run.attempt)" $inventory
+    return $inventory
+  }
+  $green=New-DeployRun 9100 0 ('a'*40)
+  $null=Save-DeployJobs $green success success
+  Save-DeliveryFixture runs @($green)
+  $queueRow,$deployRow=Get-DeliveryRows
+  $actions='https://github.com/synthetic/chase-sets/actions/runs'
+  Assert-Digest ($queueRow -ceq '| Merge queue | empty (observed) |' -and
+    $deployRow -ceq "| Real deploy | [run 9100 attempt 2]($actions/9100/attempts/2) (workflow head $($green.headSha)): [Deploy Staging]($actions/9100/job/91001): success; [Deploy Production]($actions/9100/job/91002): success |") 'both executed jobs must be linked to the exact successful run, attempt and head'
+  $red=New-DeployRun 9101 1 ('b'*40) failure
+  $redJobs=Save-DeployJobs $red success failure
+  Save-DeliveryFixture runs @($red,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains($red.headSha) -and $deployRow.Contains("[Deploy Production]($actions/9101/job/91012): failure") -and
+    -not $deployRow.Contains($green.headSha)) 'a newer actual production failure is not hidden behind the prior green'
+  Save-DeliveryFixture runs @($green,$red)
+  Assert-Digest ((Get-DeliveryRows)[1] -ceq '| Real deploy | unknown (invalid Platform Deploy run identity or order) |') 'disordered completed runs must not yield an older green'
+  $pending=New-DeployRun 9102 2 ('c'*40) '' in_progress
+  Save-DeliveryFixture runs @($pending,$red,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains($red.headSha) -and $deployRow.Contains(': failure; newer:') -and
+    $deployRow.Contains("[run 9102 attempt 2]($actions/9102/attempts/2) in flight") -and -not $deployRow.Contains($pending.headSha)) 'in-flight successor does not replace a completed red'
+  $skips=@(3..5 | ForEach-Object {
+    $skip=New-DeployRun (9100+$_) $_ ('d'*40)
+    $null=Save-DeployJobs $skip skipped skipped
+    $skip
+  } | Sort-Object databaseId -Descending)
+  Save-DeliveryFixture runs ($skips + @($green))
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains($green.headSha) -and ($deployRow.Split('no deploy needed').Count-1) -eq 3 -and
+    -not $deployRow.Contains($skips[0].headSha)) 'three newer skip-only runs do not hide an older actual deploy or imply digest equality'
+  $failedBeforeDeploy=New-DeployRun 9106 6 ('e'*40) failure
+  $null=Save-DeployJobs $failedBeforeDeploy skipped skipped
+  Save-DeliveryFixture runs @($failedBeforeDeploy,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains($green.headSha) -and $deployRow.Contains('no deploy jobs executed (workflow failure)') -and
+    -not $deployRow.Contains('no deploy needed')) 'a failed workflow with skipped jobs is not a successful no-deploy-needed decision'
+  $unavailable=New-DeployRun 9107 7 ('f'*40)
+  Save-DeliveryFixture runs @($unavailable,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.StartsWith('| Real deploy | unknown (deploy job list request failed') -and
+    -not $deployRow.Contains($green.headSha)) 'an unreadable newer completed run cannot silently fall back to older green'
+  Save-DeliveryFixture runs @($red,$green)
+  $redJobs.jobs[1].run_attempt=1
+  Save-DeliveryFixture jobs-9101-2 $redJobs
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.StartsWith('| Real deploy | unknown (invalid or ambiguous deploy job evidence') -and
+    -not $deployRow.Contains($green.headSha)) 'cross-attempt evidence does not grant current success or reveal older green as current'
+  $redJobs.jobs=@($redJobs.jobs[0])
+  $redJobs.total_count=1
+  Save-DeliveryFixture jobs-9101-2 $redJobs
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains('Deploy Production unknown (job missing)') -and -not $deployRow.Contains($green.headSha)) 'unobservable production cannot be inferred from executed staging'
+  $redJobs.total_count=2
+  Save-DeliveryFixture jobs-9101-2 $redJobs
+  Assert-Digest ((Get-DeliveryRows)[1].StartsWith('| Real deploy | unknown (incomplete deploy job list')) 'partial job list cannot establish a deploy verdict'
+  $greenJobs=Save-DeployJobs $green success success
+  $greenJobs.jobs[1].steps=@($null)
+  Save-DeliveryFixture jobs-9100-2 $greenJobs
+  Save-DeliveryFixture runs @($green)
+  Assert-Digest ((Get-DeliveryRows)[1].StartsWith('| Real deploy | unknown (invalid deploy step evidence')) 'a nonempty but malformed step list is not execution evidence'
+  $null=Save-DeployJobs $green success success
+
   # Synthetic capture only: never call the real GitHub CLI in this control.
   $postStub=Join-Path $root 'fake-publish.ps1'
   @'
+if ($args[0] -cin @('api','run')) {
+  & (Join-Path $PSScriptRoot 'fake-delivery.ps1') @args
+  exit $LASTEXITCODE
+}
 if($args.Count -ne 7 -or ($args[0..5] -join ' ') -cne 'issue comment 909230 --repo synthetic/chase-sets --body-file'){exit 64}
 $bodyPath=$args[6]
 [IO.File]::AppendAllLines((Join-Path $PSScriptRoot 'post-calls'),[string[]]@($bodyPath))
@@ -228,6 +370,8 @@ exit 0
   Assert-Digest ($postResult.ok -eq $true -and $postResult.tracking -eq 909230) 'accepted synthetic publication did not report success'
   $actualPost=[IO.File]::ReadAllText($postedBody)
   Assert-Digest (Test-SameDigestPublication $dryBody $actualPost $postResult.ts) 'normal digest differed beyond observation time or did not match its receipt'
+  Assert-Digest ($actualPost.Contains('| Merge queue | empty (observed) |') -and
+    $actualPost.Contains("[Deploy Production]($actions/9100/job/91002): success")) 'normal publication did not contain both observed delivery cells'
   $stamp=Get-DigestHeaderStamp $actualPost
   $otherStamp=if($stamp.Value -ceq '2000-01-01T00:00:00Z'){'2000-01-01T00:00:01Z'}else{'2000-01-01T00:00:00Z'}
   $laterPost=$actualPost.Remove($stamp.Index,$stamp.Length).Insert($stamp.Index,$otherStamp)
@@ -249,5 +393,5 @@ exit 0
   $calls=@(Get-Content -LiteralPath $postCalls)
   Assert-Digest ($postFailure -eq 'digest post failed: synthetic publish rejected' -and $failureOutput.Count -eq 0 -and $calls.Count -eq 2 -and -not (Test-Path -LiteralPath $calls[1])) 'failed publication was hidden, retried, or left its temporary body'
 
-  Write-Output 'PASS digest renders canonical ownership or unknown independently of lifecycle history and preserves spend and Waiting-on-Todd evidence'
+  Write-Output 'PASS digest renders native merge queue and exact deploy jobs, canonical ownership and partial spend without inferring current state from lifecycle history'
 }finally{if(Test-Path -LiteralPath $root){Remove-Item -LiteralPath $root -Recurse -Force}}
