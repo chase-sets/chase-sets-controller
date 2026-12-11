@@ -204,12 +204,13 @@ if (($TestRuntimeRoot -or $TestTempRoot -or $TestClaudeManagedPolicyRoot) -and -
   throw "dispatch-lane: isolated runtime roots require the testing-only -ExecutablePath override"
 }
 $watchdogContinuation = $false
-if ($nextWorkRequested -or $rankedImplementation -or $WatchdogRelaunchCount -gt 0) {
+if ($nextWorkRequested -or $rankedImplementation -or
+    ($WatchdogRelaunchCount -gt 0 -and -not $InterruptedIntegrationResumePath)) {
   Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
-  if ($WatchdogRelaunchCount -gt 0) {
+  if ($WatchdogRelaunchCount -gt 0 -and -not $InterruptedIntegrationResumePath) {
     if ($LaneRole -cne 'implementation') { throw 'NEXT_WORK_RELAUNCH_UNBOUND' }
     Assert-NextWorkWatchdogRelaunch $runtimeRoot $tempRoot $Label $Worktree $ResumeOfLaunchId $SemanticAttemptId `
-      $WatchdogRelaunchCount $StartRequestIdentity ([bool]$InterruptedIntegrationResumePath)
+      $WatchdogRelaunchCount $StartRequestIdentity $false
     $watchdogContinuation = $true
   }
   if ($rankedImplementation -and -not $watchdogContinuation -and -not $nextWorkRequested -and
@@ -593,13 +594,14 @@ foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
   }
 }
 $nextWorkSelection = if ($nextWorkRequested) {
+  $readNextWorkCensus = {
+    Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container `
+      -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) -ProductCensus -IncludeAttachedProduct
+  }
   if ($nextWorkFailed) {
-    Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable -RuntimeRoot $runtimeRoot
+    Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable -RuntimeRoot $runtimeRoot -Issue $Issue -ReadCensus $readNextWorkCensus
   } else {
-    Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus {
-      Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container `
-        -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) -ProductCensus -IncludeAttachedProduct
-    }
+    Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus $readNextWorkCensus
   }
 }
 $providerCredentialNames = @(
@@ -832,6 +834,13 @@ if ($InterruptedIntegrationResumePath) {
   # the watchdog's automatic relaunch never carries it.
   $successorResume = $integrationResume.schemaVersion -ceq 'interrupted-canonical-integration/v3'
   if ($successorResume -and $WatchdogRelaunchCount -gt 0) { throw 'INTEGRATION_RESUME_SUCCESSOR: host-only successor dispatch' } # SUCCESSOR_GUARD_HOST_ONLY
+  if (-not $successorResume -and $WatchdogRelaunchCount -gt 0) {
+    if ($LaneRole -cne 'implementation') { throw 'NEXT_WORK_RELAUNCH_UNBOUND' }
+    Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+    Assert-NextWorkWatchdogRelaunch $runtimeRoot $tempRoot $Label $Worktree $ResumeOfLaunchId $SemanticAttemptId `
+      $WatchdogRelaunchCount $StartRequestIdentity $true
+    $watchdogContinuation = $true
+  }
   if ($ordinaryResume) {
     if ($SemanticAttemptId -and $SemanticAttemptId -cne [string]$integrationResume.sources.attemptId) { throw 'INTEGRATION_RESUME_BINDING: semantic attempt mismatch' }
     $SemanticAttemptId = [string]$integrationResume.sources.attemptId

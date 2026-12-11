@@ -165,6 +165,19 @@ Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $l
 Assert-NextWork (@(Read-NextWorkRoutingRows -Path $ledger -LiveLabels @()).Count -eq 0) 'No live labels should need no history read'
 Write-Output 'next-work routing ledger checks passed'
 
+$selectorModule = Get-Module next-work-dispatch
+& $selectorModule {
+  $probes = [Collections.Generic.List[string]]::new()
+  function Get-Item { param($LiteralPath,[switch]$Force,$ErrorAction); $probes.Add($LiteralPath); throw 'unexpected file probe' }
+  $localLogs = Join-Path ([IO.Path]::GetTempPath()) 'synthetic-logs'
+  $paths = @((Join-Path ([IO.Path]::GetTempPath()) 'outside-next-work.json'), '\\synthetic.invalid\share\frontier.json', '\\?\C:\frontier.json')
+  if ($IsWindows) { $paths += [IO.Path]::Combine($localLogs,'NUL.stderr') }
+  foreach ($path in $paths) {
+    $refusal = try { Get-NextWorkLocalFile $localLogs $path } catch { $_.Exception.Message }
+    if ($refusal -cne 'NEXT_WORK_INVALID' -or $probes.Count -ne 0) { throw 'off-root or nonlocal path was probed' }
+  }
+}
+
 $runtime = Join-Path ([IO.Path]::GetTempPath()) ('next-work-candidate-' + [guid]::NewGuid().ToString('N'))
 $logs = Join-Path $runtime 'logs'
 [void][IO.Directory]::CreateDirectory($logs)
@@ -179,12 +192,22 @@ try {
   [IO.File]::SetLastWriteTimeUtc($stderr, $now.AddSeconds(-40).UtcDateTime)
   $capture=@{schemaVersion='next-work-producer-failure/v1';observedAt=$now.AddSeconds(-39).UtcDateTime.ToString('o');
     exitCode=9;stderrSha256=(Get-FileHash -LiteralPath $stderr).Hash.ToLowerInvariant()}
-  $failureArgs=@{Path=$stderr;RuntimeRoot=$runtime;Now=$now}
+  $failureArgs=@{Path=$stderr;RuntimeRoot=$runtime;Now=$now;Issue=11;ReadCensus={ New-Census @() }}
   Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @failureArgs }
   [IO.File]::WriteAllText($failure,($capture | ConvertTo-Json -Compress))
   $unavailable = Resolve-NextWorkUnavailableSelection @failureArgs
   Assert-NextWork ($unavailable.enforcement -ceq 'unavailable' -and $unavailable.producerExitCode -eq 9 -and
     $null -eq $unavailable.outOfOrderEvidence) 'empty stderr with observed nonzero exit did not qualify'
+  $outageOwner = New-RoutingRow 'outage-owner' 'outage-attempt' 11 'implementation' 'other-seat'
+  [IO.File]::WriteAllText($ledger,(($outageOwner | ConvertTo-Json -Compress -Depth 9)+"`n"))
+  $occupiedFailure=$failureArgs.Clone()
+  $occupiedFailure.ReadCensus={ New-Census @((New-LiveOwner 'outage-owner' 'implementation' 'other-seat')) }
+  Assert-Refuses 'NEXT_WORK_TARGET_ALREADY_ACTIVE' { Resolve-NextWorkUnavailableSelection @occupiedFailure }
+  $occupiedFailure.Issue=12
+  Assert-NextWork ((Resolve-NextWorkUnavailableSelection @occupiedFailure).enforcement -ceq 'unavailable') 'unrelated live ownership blocked producer outage'
+  $occupiedFailure.ReadCensus={ New-Census @() 'partial' }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Resolve-NextWorkUnavailableSelection @occupiedFailure }
+  [IO.File]::Delete($ledger)
   foreach ($edit in @(@{exitCode=0},@{exitCode='9'},@{observedAt=$now.AddSeconds(1).UtcDateTime.ToString('o')},@{stderrSha256=('f'*64)})) {
     $changed=$capture.Clone()
     foreach ($key in $edit.Keys) { $changed[$key]=$edit[$key] }
@@ -199,7 +222,7 @@ try {
   else { [void][IO.Directory]::CreateSymbolicLink($linkedLogs,$logs) }
   $linked=$failureArgs.Clone();$linked.RuntimeRoot=$linkedRuntime;$linked.Path=Join-Path $linkedLogs ([IO.Path]::GetFileName($stderr))
   Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @linked }
-  Write-Output 'next-work unavailable checks: exact nonzero exit, matching empty stderr, freshness, no reparse'
+  Write-Output 'next-work unavailable checks: exact nonzero exit, matching empty stderr, freshness, no reparse, complete census and duplicate-owner refusal'
   [IO.File]::WriteAllBytes($frontier, $fixtureBytes)
   $inputs = @{Path=$frontier;HistoryPath=$ledger;Now=$now;ReadCensus={ New-Census @() };
     ReadTarget={ throw 'no synthetic native target supplied' }}

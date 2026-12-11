@@ -272,15 +272,30 @@ function Read-NextWorkBoundedFile([string]$Path, [int]$MaxBytes, [switch]$AllowE
 
 function Get-NextWorkLocalFile([string]$Root, [string]$Path) {
   try {
-    $item = Get-Item -LiteralPath ([IO.Path]::GetFullPath($Path)) -Force -ErrorAction Stop
-    $parent = $item.Directory
-    if ($item -isnot [IO.FileInfo] -or -not (Test-DispatchSameCanonicalPath $parent.FullName $Root) -or
-        $item.Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,249}\z' -or
-        -not (Test-DispatchSameCanonicalPath $item.FullName ([IO.Path]::GetFullPath($Path)))) { throw 'not a local evidence file' }
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'reparse point' }
-    for (; $parent; $parent = $parent.Parent) {
-      if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'reparse point' }
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $directory = [IO.Path]::GetDirectoryName($fullPath)
+    $name = [IO.Path]::GetFileName($fullPath)
+    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if (($IsWindows -and ($fullPath -cnotmatch '\A[A-Za-z]:\\' -or
+        $name -imatch '\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|\z)')) -or
+        -not [string]::Equals($directory, [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Root)), $comparison) -or
+        $name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,249}\z') {
+      throw 'not a local evidence file'
     }
+    if ($IsWindows -and [IO.DriveInfo]::new([IO.Path]::GetPathRoot($fullPath)).DriveType -notin
+        @([IO.DriveType]::Fixed, [IO.DriveType]::Removable, [IO.DriveType]::Ram)) { throw 'not a local drive' }
+    # Check ancestors from the volume root down, before probing through them.
+    $parents = [Collections.Generic.Stack[string]]::new()
+    for ($parent = [IO.DirectoryInfo]::new($directory); $parent; $parent = $parent.Parent) {
+      $parents.Push($parent.FullName)
+    }
+    foreach ($ancestor in $parents) {
+      $item = Get-Item -LiteralPath $ancestor -Force -ErrorAction Stop
+      if ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'unsafe ancestor' }
+    }
+    $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+    if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        -not [string]::Equals($item.FullName, $fullPath, $comparison)) { throw 'unsafe evidence file' }
     $item
   } catch { throw 'NEXT_WORK_INVALID' }
 }
@@ -300,7 +315,8 @@ function Assert-NextWorkWatchdogRelaunch([string]$RuntimeRoot, [string]$TempRoot
     $priorWorktree = Get-DispatchCanonicalExistingPath $spec.worktree
     $requestedWorktree = Get-DispatchCanonicalExistingPath $Worktree
     if (-not (Test-NextWorkMembers $spec @('schemaVersion','label','launchId','laneRole','attemptId','relaunchCount',
-          'worktree','ownershipRecordPath','state','exitCode','partialReportPath')) -or
+          'worktree','ownershipRecordPath','state','exitCode','partialReportPath',
+          'launcherPid','launcherStartIdentity','childPid','childStartIdentity')) -or
         $spec.schemaVersion -isnot [string] -or $spec.schemaVersion -cnotin @('watchdog-lane/v1','watchdog-lane/v2','watchdog-lane/v3','watchdog-lane/v4') -or
         $spec.label -isnot [string] -or $spec.launchId -isnot [string] -or $spec.laneRole -isnot [string] -or
         $spec.attemptId -isnot [string] -or $spec.worktree -isnot [string] -or $spec.ownershipRecordPath -isnot [string] -or
@@ -309,7 +325,13 @@ function Assert-NextWorkWatchdogRelaunch([string]$RuntimeRoot, [string]$TempRoot
         $spec.attemptId -cne $Attempt -or -not (Test-DispatchJsonInteger $spec.relaunchCount 0) -or $spec.relaunchCount -ne ($Count-1) -or
         -not (Test-DispatchSameCanonicalPath $priorWorktree $requestedWorktree) -or
         -not (Test-DispatchSamePath $spec.ownershipRecordPath $ownerPath) -or
+        -not (Test-DispatchJsonInteger $spec.launcherPid 1) -or -not (Test-DispatchUtcRoundTripIdentity $spec.launcherStartIdentity) -or
         $spec.state -cnotin @('launching','running','exited') -or
+        ($spec.state -ceq 'launching' -and ($null -ne $spec.childPid -or $null -ne $spec.childStartIdentity -or $null -ne $spec.exitCode)) -or
+        ($spec.state -cin @('running','exited') -and (-not (Test-DispatchJsonInteger $spec.childPid 1) -or
+          -not (Test-DispatchUtcRoundTripIdentity $spec.childStartIdentity))) -or
+        ($spec.state -ceq 'running' -and $null -ne $spec.exitCode) -or
+        ($spec.state -ceq 'exited' -and -not (Test-DispatchJsonInteger $spec.exitCode)) -or
         ($spec.state -ceq 'exited' -and $spec.exitCode -eq 0 -and -not $Interrupted)) { throw 'prior launch mismatch' }
     if (Test-Path -LiteralPath $ownerPath) {
       $ownerFile = Get-NextWorkLocalFile $RuntimeRoot $ownerPath
@@ -321,6 +343,8 @@ function Assert-NextWorkWatchdogRelaunch([string]$RuntimeRoot, [string]$TempRoot
         throw 'retained owner mismatch'
       }
     }
+    if ((Get-WatchdogOwnerState $spec) -cne 'dead' -or (Get-WatchdogDescendantState $spec) -cne 'none' -or
+        (Get-WatchdogOwnerState $spec) -cne 'dead') { throw 'prior owner not proven dead and clear' }
     # An interrupted integration proves its request digest and prior binding
     # with Assert-InterruptedIntegrationResume before any launch.
     if (-not $Interrupted) {
@@ -338,6 +362,8 @@ function Assert-NextWorkWatchdogRelaunch([string]$RuntimeRoot, [string]$TempRoot
 
 function Resolve-NextWorkUnavailableSelection {
   param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$RuntimeRoot,
+    [Parameter(Mandatory)][ValidateRange(1,[int]::MaxValue)][int]$Issue,
+    [Parameter(Mandatory)][scriptblock]$ReadCensus,
     [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
 
   try {
@@ -370,6 +396,7 @@ function Resolve-NextWorkUnavailableSelection {
     if ($utf8.GetString($bytes).Contains([char]0)) { throw 'invalid diagnostic encoding' }
   } catch { throw 'NEXT_WORK_INVALID' }
 
+  $null = Get-NextWorkMappedOwners $Issue (Join-Path $RuntimeRoot 'dispatch-log.jsonl') $ReadCensus
   [ordered]@{
     enforcement='unavailable'; laneClass=$null; action=$null; frontierRank=$null
     nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null
@@ -625,6 +652,18 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
   }
 }
 
+function Get-NextWorkMappedOwners([int]$Issue, [string]$HistoryPath, [scriptblock]$ReadCensus) {
+  try { $census = & $ReadCensus } catch { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+  if ($census.health.status -cne 'ok' -or $census.activeLanes -isnot [array]) { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
+  $labels = @($census.activeLanes | ForEach-Object { $_.label })
+  $rows = @(Read-NextWorkRoutingRows -Path $HistoryPath -LiveLabels $labels)
+  $mapped = Get-NextWorkCoveredIssues $census $rows $true
+  foreach ($lane in $mapped.ActiveLanes) {
+    if ($lane.LaneRole -ceq 'implementation' -and $lane.Issue -eq $Issue) { throw 'NEXT_WORK_TARGET_ALREADY_ACTIVE' }
+  }
+  $mapped
+}
+
 function Resolve-NextWorkDispatchSelection {
   param(
     [Parameter(Mandatory)][string]$Path,
@@ -649,14 +688,7 @@ function Resolve-NextWorkDispatchSelection {
   $bytes = Read-NextWorkBoundedFile $file.FullName 16MB
   $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
 
-  try { $census = & $ReadCensus } catch { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
-  if ($census.health.status -cne 'ok' -or $census.activeLanes -isnot [array]) { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
-  $labels = @($census.activeLanes | ForEach-Object { $_.label })
-  $rows = @(Read-NextWorkRoutingRows -Path $HistoryPath -LiveLabels $labels)
-  $mapped = Get-NextWorkCoveredIssues $census $rows $true
-  foreach ($lane in $mapped.ActiveLanes) {
-    if ($lane.LaneRole -ceq 'implementation' -and $lane.Issue -eq $Issue) { throw 'NEXT_WORK_TARGET_ALREADY_ACTIVE' }
-  }
+  $mapped = Get-NextWorkMappedOwners $Issue $HistoryPath $ReadCensus
   $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
   if ($overrideRequested) {
     Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment $ReadBlocking $ReadTarget $HistoryPath $Now

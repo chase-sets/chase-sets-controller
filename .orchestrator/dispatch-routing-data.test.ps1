@@ -279,9 +279,11 @@ function Test-CapacityCases([string]$Name) {
       $source='synthetic-capacity-prior';$label="$source.wd1.aabb0011";$priorId=[guid]::NewGuid().ToString()
       $priorTranscript=Join-Path $runtime "$source.jsonl"
       [IO.File]::WriteAllText($priorTranscript,'{}')
+      $fixtureStart=[DateTime]::UtcNow.ToString('o')
       Write-Json (Join-Path $runtime "watchdog-lane-$source.json") @{
         schemaVersion='watchdog-lane/v2';label=$source;laneRole='implementation';launchId=$priorId
         attemptId='synthetic-resume';relaunchCount=0;worktree=$repo;state='exited';exitCode=1
+        launcherPid=2147483647;launcherStartIdentity=$fixtureStart;childPid=2147483646;childStartIdentity=$fixtureStart
         partialReportPath=$priorTranscript;ownershipRecordPath=(Join-Path $runtime "dispatch-launch-$priorId.json")
       }
       $observation="synthetic-resume`n$priorId`nOWNER_DEAD`n2"

@@ -67,28 +67,6 @@ function Test-WatchdogSourceRoutable([object]$Data,$Spec,$PoolStatus){
   return -not(Test-PoolModelExhausted $PoolStatus ([string]$Spec.harness) ([string]$Spec.model))
 }
 function Test-Instant($Value){$parsed=[datetimeoffset]::MinValue;return $Value-is[string]-and[datetimeoffset]::TryParse([string]$Value,[ref]$parsed)}
-function Get-IdentityState($PidValue,[string]$Start){
-  $pidNumber=0;$instant=[datetimeoffset]::MinValue
-  if(-not[int]::TryParse([string]$PidValue,[ref]$pidNumber)-or$pidNumber-lt1-or-not[datetimeoffset]::TryParse($Start,[ref]$instant)){return 'ambiguous'}
-  try{$candidate=@(Get-Process -Id $pidNumber -ErrorAction SilentlyContinue);if($candidate.Count-eq0){return 'dead'};if($candidate.Count-ne1){return 'ambiguous'};return $(if($candidate[0].StartTime.ToUniversalTime().Ticks-eq$instant.ToUniversalTime().Ticks){'live'}else{'reused'})}catch{return 'ambiguous'}
-}
-function Get-DescendantState($Spec){
-  try{
-    $recorded=[datetimeoffset]::Parse([string]$Spec.launcherStartIdentity).ToUniversalTime();$queue=[Collections.Generic.Queue[int]]::new();$seen=[Collections.Generic.HashSet[int]]::new()
-    foreach($pidValue in @($Spec.launcherPid,$Spec.childPid)){if($null-ne$pidValue-and$seen.Add([int]$pidValue)){$queue.Enqueue([int]$pidValue)}}
-    while($queue.Count-gt0){$parent=$queue.Dequeue();$children=@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parent" -ErrorAction Stop)
-      foreach($child in $children){$pidNumber=0;if(-not[int]::TryParse([string]$child.ProcessId,[ref]$pidNumber)-or$pidNumber-lt1){return 'ambiguous'}
-        $created=if($child.CreationDate-is[datetime]){([datetime]$child.CreationDate).ToUniversalTime()}else{[Management.ManagementDateTimeConverter]::ToDateTime([string]$child.CreationDate).ToUniversalTime()}
-        $exact=@(Get-CimInstance Win32_Process -Filter "ProcessId = $pidNumber" -ErrorAction Stop);if($exact.Count-ne1){return 'ambiguous'}
-        $exactCreated=if($exact[0].CreationDate-is[datetime]){([datetime]$exact[0].CreationDate).ToUniversalTime()}else{[Management.ManagementDateTimeConverter]::ToDateTime([string]$exact[0].CreationDate).ToUniversalTime()}
-        if($exactCreated.Ticks-ne$created.Ticks){return 'ambiguous'}
-        if($created.Ticks-ge$recorded.Ticks){return 'possible'}
-        if($seen.Add($pidNumber)){$queue.Enqueue($pidNumber)}
-      }
-    }
-    return 'none'
-  }catch{return 'ambiguous'}
-}
 function Get-Tail([string]$Path){if(-not(Test-Path -LiteralPath $Path -PathType Leaf)){return ''};$text=[IO.File]::ReadAllText($Path);return $text.Substring([Math]::Max(0,$text.Length-16384))}
 function Read-HostHold([string]$Path,$Spec,[string]$RuntimeRoot){
   if([string]::IsNullOrWhiteSpace($Path)){return $null}
@@ -666,14 +644,8 @@ if(-not$fixture-and(Test-Path -LiteralPath $expectedOwner -PathType Leaf)){
 }
 $partial=[IO.Path]::GetFullPath($(if($TranscriptPath){$TranscriptPath}else{[string]$spec.partialReportPath}))
 if(-not[string]::Equals($partial,[IO.Path]::GetFullPath([string]$spec.partialReportPath),[StringComparison]::OrdinalIgnoreCase)-or-not(Test-Path -LiteralPath $partial -PathType Leaf)){throw 'WATCHDOG_UNKNOWN_PARTIAL'}
-$ownerState=if($fixture){[string]$fixture.ownerState}else{
-  $launcher=Get-IdentityState $spec.launcherPid ([string]$spec.launcherStartIdentity)
-  if($null-eq$spec.childPid){$launcher}else{
-    $child=Get-IdentityState $spec.childPid ([string]$spec.childStartIdentity)
-    if($launcher-ceq'dead'-and$child-ceq'dead'){'dead'}elseif($launcher-ceq'live'-or$child-ceq'live'){'live'}elseif($launcher-ceq'reused'-or$child-ceq'reused'){'reused'}else{'ambiguous'}
-  }
-}
-$descendantState=if($fixture){[string]$fixture.descendantState}else{Get-DescendantState $spec}
+$ownerState=if($fixture){[string]$fixture.ownerState}else{Get-WatchdogOwnerState $spec}
+$descendantState=if($fixture){[string]$fixture.descendantState}else{Get-WatchdogDescendantState $spec}
 $stopped=if($fixture){$fixture.transcriptStopped-eq$true}else{$true}
 $pendingAgentPoolsEnd = -not $fixture -and $spec.state -cin @('running','exited') -and $ownerState -ceq 'dead' -and $descendantState -ceq 'none' -and $stopped -and
   [IO.File]::Exists((Join-Path $runtimeFull "agentpools-lane-end-$($spec.launchId).receipt"))

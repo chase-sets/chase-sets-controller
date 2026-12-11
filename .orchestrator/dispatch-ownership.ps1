@@ -483,6 +483,59 @@ function Get-DispatchProcessIdentityState([int]$ProcessId, [string]$StartIdentit
   }
 }
 
+function Get-WatchdogProcessIdentityState($PidValue, [string]$Start) {
+  $pidNumber = 0
+  $instant = [DateTimeOffset]::MinValue
+  if (-not [int]::TryParse([string]$PidValue, [ref]$pidNumber) -or $pidNumber -lt 1 -or
+      -not [DateTimeOffset]::TryParse($Start, [ref]$instant)) { return 'ambiguous' }
+  try {
+    $candidate = @(Get-Process -Id $pidNumber -ErrorAction SilentlyContinue)
+    if ($candidate.Count -eq 0) { return 'dead' }
+    if ($candidate.Count -ne 1) { return 'ambiguous' }
+    if ($candidate[0].StartTime.ToUniversalTime().Ticks -eq $instant.ToUniversalTime().Ticks) { return 'live' }
+    return 'reused'
+  } catch { return 'ambiguous' }
+}
+
+function Get-WatchdogOwnerState($Spec) {
+  $launcher = Get-WatchdogProcessIdentityState $Spec.launcherPid $Spec.launcherStartIdentity
+  if ($null -eq $Spec.childPid) { return $launcher }
+  $child = Get-WatchdogProcessIdentityState $Spec.childPid $Spec.childStartIdentity
+  if ($launcher -ceq 'dead' -and $child -ceq 'dead') { return 'dead' }
+  if ($launcher -ceq 'live' -or $child -ceq 'live') { return 'live' }
+  if ($launcher -ceq 'reused' -or $child -ceq 'reused') { return 'reused' }
+  return 'ambiguous'
+}
+
+function Get-WatchdogDescendantState($Spec) {
+  try {
+    $recorded = [DateTimeOffset]::Parse([string]$Spec.launcherStartIdentity).ToUniversalTime()
+    $queue = [Collections.Generic.Queue[int]]::new()
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    foreach ($pidValue in @($Spec.launcherPid, $Spec.childPid)) {
+      if ($null -ne $pidValue -and $seen.Add([int]$pidValue)) { $queue.Enqueue([int]$pidValue) }
+    }
+    while ($queue.Count -gt 0) {
+      $parent = $queue.Dequeue()
+      $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parent" -ErrorAction Stop)
+      foreach ($child in $children) {
+        $pidNumber = 0
+        if (-not [int]::TryParse([string]$child.ProcessId, [ref]$pidNumber) -or $pidNumber -lt 1) { return 'ambiguous' }
+        $created = if ($child.CreationDate -is [datetime]) { $child.CreationDate.ToUniversalTime() }
+          else { [Management.ManagementDateTimeConverter]::ToDateTime([string]$child.CreationDate).ToUniversalTime() }
+        $exact = @(Get-CimInstance Win32_Process -Filter "ProcessId = $pidNumber" -ErrorAction Stop)
+        if ($exact.Count -ne 1) { return 'ambiguous' }
+        $exactCreated = if ($exact[0].CreationDate -is [datetime]) { $exact[0].CreationDate.ToUniversalTime() }
+          else { [Management.ManagementDateTimeConverter]::ToDateTime([string]$exact[0].CreationDate).ToUniversalTime() }
+        if ($exactCreated.Ticks -ne $created.Ticks) { return 'ambiguous' }
+        if ($created.Ticks -ge $recorded.Ticks) { return 'possible' }
+        if ($seen.Add($pidNumber)) { $queue.Enqueue($pidNumber) }
+      }
+    }
+    return 'none'
+  } catch { return 'ambiguous' }
+}
+
 function Get-DispatchProcessIdentitySnapshot([int[]]$ProcessIds) {
   $wanted = [Collections.Generic.HashSet[int]]::new()
   foreach ($processId in @($ProcessIds)) {

@@ -69,8 +69,12 @@ try {
   if($errors.Count){throw 'launcher parse failed'}
   $selector=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkDispatchSelection'},$true))
   Assert-True ($selector.Count -eq 1) 'ranked launch must have one selection call'
-  $readers=@($selector[0].CommandElements | Where-Object { $_ -is [Management.Automation.Language.ScriptBlockExpressionAst] })
-  Assert-True ($readers.Count -eq 1) 'ranked launch must have one census callback'
+  $fallback=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkUnavailableSelection'},$true))
+  $readers=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -ceq '$readNextWorkCensus'},$true))
+  Assert-True ($readers.Count -eq 1 -and $fallback.Count -eq 1 -and
+    $selector[0].Extent.Text.EndsWith('-ReadCensus $readNextWorkCensus') -and
+    $fallback[0].Extent.Text.EndsWith('-Issue $Issue -ReadCensus $readNextWorkCensus')) 'both next-work paths must bind the same census callback'
   $readback=& {
     $runtimeRoot=$routingRoot; $tempRoot=$routingRoot; $container=$routingRoot
     . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
@@ -78,7 +82,7 @@ try {
       [pscustomobject]@{ product=[bool]$ProductCensus; attached=[bool]$IncludeAttachedProduct; roots=@($RuntimeRoot,$TempRoot,$ContainerRoot)
         proofBudget=(Invoke-ProductCensusEvaluation { param($budget) $budget.deadline } $DeadlineMs) }
     }
-    & ($readers[0].ScriptBlock.GetScriptBlock())
+    & (& ([scriptblock]::Create($readers[0].Right.Extent.Text)))
   }
   Assert-True ($readback.product -and $readback.attached -and $readback.roots.Count -eq 3 -and
     @($readback.roots | Where-Object { $_ -cne $routingRoot }).Count -eq 0) 'ranked launch must use the strict attached-product census for its own runtime roots'
@@ -133,7 +137,9 @@ try {
           nextWorkGeneratedAt='2026-12-04T22:00:00.000Z';nextWorkSha256=('b'*64);skippedAbove=@();outOfOrderReason=$null;outOfOrderEvidence=$null}
       } elseif($Case.mode -ceq 'unavailable'){
         Import-Module (Join-Path $routingScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
-        Resolve-NextWorkUnavailableSelection -Path $stderrPath -RuntimeRoot $evidenceRuntime
+        Resolve-NextWorkUnavailableSelection -Path $stderrPath -RuntimeRoot $evidenceRuntime -Issue 908526 -ReadCensus {
+          [pscustomobject]@{health=@{status='ok'};activeLanes=@()}
+        }
       }
       $capacity=[pscustomobject]@{forecastBytes=$null;capacityForecastStatus='not-evaluated';capacityDecisionDigest=$null;capacityFlip=$null;capacityShadowFlip=$null;capacityFlipSkip=$null}
       $dispatchRouting=[pscustomobject]@{policyGeneration=1L;registryAuthorityDigest='synthetic';family='sol';slot='explicit';usedLastKnownGood=$false}
@@ -296,8 +302,10 @@ try {
   $relaunchArgs.TestRuntimeRoot=$watchRuntime
   $priorTranscript=Join-Path $watchRuntime 'prior.jsonl'
   [IO.File]::WriteAllText($priorTranscript,'{}')
+  $fixtureStart=[DateTime]::UtcNow.ToString('o')
   $priorSpec=@{schemaVersion='watchdog-lane/v2';label='prior';laneRole='implementation';launchId=$relaunchArgs.ResumeOfLaunchId
     attemptId=$relaunchArgs.SemanticAttemptId;relaunchCount=0;worktree=$guardRoot;state='exited';exitCode=1
+    launcherPid=2147483647;launcherStartIdentity=$fixtureStart;childPid=2147483646;childStartIdentity=$fixtureStart
     partialReportPath=$priorTranscript;ownershipRecordPath=(Join-Path $watchRuntime "dispatch-launch-$($relaunchArgs.ResumeOfLaunchId).json")}
   $priorSpecPath=Join-Path $watchRuntime 'watchdog-lane-prior.json'
   [IO.File]::WriteAllText($priorSpecPath,($priorSpec | ConvertTo-Json -Compress))
@@ -314,6 +322,12 @@ try {
   }
   [IO.File]::WriteAllText($priorSpecPath,($priorSpec | ConvertTo-Json -Compress))
   & $assertBoundary 'dispatch-lane: prompt file not found:*' $relaunchArgs
+  $priorSpec.state='running'
+  $priorSpec.exitCode=$null
+  $priorSpec.launcherPid=$PID
+  $priorSpec.launcherStartIdentity=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+  [IO.File]::WriteAllText($priorSpecPath,($priorSpec | ConvertTo-Json -Compress))
+  & $assertBoundary 'NEXT_WORK_RELAUNCH_UNBOUND' $relaunchArgs
   Write-Output 'PASS product issue and ranked evidence required except for a canonical watchdog continuation'
 } finally {
   if([IO.Path]::GetFullPath($routingRoot).StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $routingRoot -Recurse -Force}
