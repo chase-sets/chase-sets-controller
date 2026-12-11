@@ -1080,18 +1080,22 @@
           ],
           "replacement": [
             "  function Add-GraphStep($Queue,[string]$Name,[string[]]$QueryContains,$Variables,$Payload,[string]$Error=$null){",
-            "    if($QueryContains.Count-eq1-and$QueryContains[0]-ceq'mergeStateStatus changedFiles'){$QueryContains+=@('defaultBranchRef{target{oid}} pullRequest(number:$pr)')}"
+            "    if($QueryContains.Count-eq1-and$QueryContains[0]-ceq'mergeStateStatus changedFiles'){$QueryContains+=@('defaultBranchRef{target{oid}} pullRequest(number:$pr)','baseRefName baseRefOid')}"
           ]
         },
         {
-          "offset": 605,
-          "remove": 1,
+          "offset": 604,
+          "remove": 2,
           "original": [
+            "  function New-CorePayload($Pr,[string]$State,[string]$Head,[string]$Branch,[string]$Mergeable,[string]$MergeState,[long]$ChangedFiles){",
             "    [ordered]@{data=[ordered]@{repository=[ordered]@{pullRequest=[ordered]@{number=[long]$Pr;state=$State;headRefOid=$Head;headRefName=$Branch;mergeable=$Mergeable;mergeStateStatus=$MergeState;changedFiles=$ChangedFiles;milestone=$null}}}}"
           ],
           "replacement": [
+            "  function New-CorePayload($Pr,[string]$State,[string]$Head,[string]$Branch,[string]$Mergeable,[string]$MergeState,[long]$ChangedFiles,[string]$TargetBranch='main',[string]$TargetBase=$base){",
             "    $payload=[ordered]@{data=[ordered]@{repository=[ordered]@{pullRequest=[ordered]@{number=[long]$Pr;state=$State;headRefOid=$Head;headRefName=$Branch;mergeable=$Mergeable;mergeStateStatus=$MergeState;changedFiles=$ChangedFiles;milestone=$null}}}}",
             "    $payload.data.repository.defaultBranchRef=[ordered]@{target=[ordered]@{oid=$base}}",
+            "    $payload.data.repository.pullRequest.baseRefName=$TargetBranch",
+            "    $payload.data.repository.pullRequest.baseRefOid=$TargetBase",
             "    return $payload"
           ]
         },
@@ -1166,6 +1170,19 @@
             "  $cleanOnMovedBase=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1",
             "  $cleanOnMovedBase.data.repository.defaultBranchRef.target.oid=$movedBase",
             "  Invoke-GraphControl 'merge-state-settle-base-moves' (Add-MergeSettleSteps $baseDrift 910001 @($cleanOnMovedBase,$cleanOnMovedBase)) $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=settle fields=baseOid values=$base/$movedBase\"",
+            "  $retarget=New-GraphQueue -TargetFileCount 1",
+            "  ($retarget|Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'",
+            "  ($retarget|Where-Object name -CEQ 'target-910001-after').payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1",
+            "  $peerBaseBranch='synthetic/base'",
+            "  $cleanOnOtherBranch=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1 $peerBaseBranch $movedBase",
+            "  $branchValues=(@('main',$peerBaseBranch)|ForEach-Object{",
+            "    'REF_SHA256:'+([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))).ToLowerInvariant()",
+            "  }) -join '/'",
+            "  Invoke-GraphControl 'merge-state-settle-pr-retargeted' (Add-MergeSettleSteps $retarget 910001 @($cleanOnOtherBranch,$cleanOnOtherBranch)) $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=settle fields=baseRefName,baseRefOid values=$branchValues,$base/$movedBase\"",
+            "  $stableOtherBranch=New-GraphQueue -TargetFileCount 1",
+            "  ($stableOtherBranch|Where-Object name -CEQ 'target-910001-before').payload=$cleanOnOtherBranch",
+            "  ($stableOtherBranch|Where-Object name -CEQ 'target-910001-after').payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1 $peerBaseBranch $movedBase",
+            "  Invoke-GraphControl 'merge-state-settles-on-stable-non-main-base' (Add-MergeSettleSteps $stableOtherBranch 910001 @($cleanOnOtherBranch,$cleanOnOtherBranch)) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason INTERSECTING",
             "  foreach($phase in 'before','after'){",
             "    $bracket=New-GraphQueue -TargetFileCount 1",
             "    ($bracket|Where-Object name -CEQ \"target-910001-$phase\").payload=$cleanOnMovedBase",
