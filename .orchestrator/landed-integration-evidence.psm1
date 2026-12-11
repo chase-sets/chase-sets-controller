@@ -2,6 +2,7 @@
 # runtime directory is the existing trusted controller store. Hashes bind bytes;
 # they do not authenticate an administrator who can rewrite that store.
 . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
+Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
 
 function Get-RebaseHash([byte[]]$Bytes) {
   [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
@@ -369,12 +370,15 @@ function Complete-RebaseOwner($Obligation,[string]$Runtime,[string]$RecordPath) 
 function Get-RebaseRecoveryEvidence($References,$Obligation,[string]$Runtime,[string]$Launch,[string]$Result,[string]$Tree,[switch]$Retained) {
   if ($References -isnot [array] -or $References.Count -ne 5) { throw 'OWED_REBASE_PROOF_MISSING: five causal sources required' }
   $sources = @{}; $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $routingPath = [IO.Path]::GetFullPath((Join-Path $Runtime 'dispatch-log.jsonl'))
   foreach ($reference in $References) {
     Assert-RebaseKeys $reference @('path','sha256','recordIdentity')
     Assert-RebaseSha $reference.sha256 64; Assert-RebaseSha $reference.recordIdentity 64
     if (-not (Test-DispatchFullyQualifiedPath $reference.path) -or -not (Test-DispatchSamePath (Split-Path -Parent $reference.path) $Runtime) -or -not $seen.Add($reference.path)) { throw 'OWED_REBASE_PROOF_INVALID: recovery path' }
     if (-not $Retained -and -not (Test-Path -LiteralPath $reference.path -PathType Leaf)) { throw 'OWED_REBASE_PROOF_MISSING: recovery source' }
-    $bytes = if ($Retained) { Read-RebaseBytes $Runtime $reference.sha256 } else { [IO.File]::ReadAllBytes($reference.path) }
+    [byte[]]$bytes = if ($Retained) { Read-RebaseBytes $Runtime $reference.sha256 }
+      elseif (Test-DispatchSamePath $reference.path $routingPath) { Read-OrchestrationLogSnapshot $reference.path }
+      else { ,[IO.File]::ReadAllBytes($reference.path) }
     if ((Get-RebaseHash $bytes) -cne $reference.sha256) { throw 'OWED_REBASE_PROOF_INVALID: recovery bytes' }
     $text = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
     $sources[[IO.Path]::GetFullPath($reference.path)] = [pscustomobject]@{reference=$reference;bytes=$bytes;text=$text}
@@ -402,7 +406,6 @@ function Get-RebaseRecoveryEvidence($References,$Obligation,[string]$Runtime,[st
   Assert-RebaseInstant $w.updatedAt
   $identity=Get-RebaseObligationIdentity $Obligation
   $acceptPath=[IO.Path]::GetFullPath((Join-Path $Runtime "integration-owed-accept-$identity-$Launch.json"))
-  $routingPath=[IO.Path]::GetFullPath((Join-Path $Runtime 'dispatch-log.jsonl'))
   foreach ($path in @($acceptPath,$routingPath,$w.originalPromptPath,$w.partialReportPath)) {
     if (-not $sources.ContainsKey([IO.Path]::GetFullPath($path))) { throw 'OWED_REBASE_PROOF_MISSING: causal source' }
   }
@@ -831,7 +834,7 @@ function Get-InterruptedIntegrationSources($Obligation,[string]$Runtime,[string]
       -not (Test-DispatchSamePath $w.ownershipRecordPath (Join-Path $Runtime "dispatch-launch-$PriorLaunchId.json")) -or
       -not (Test-DispatchSamePath $w.originalPromptPath (Join-Path $Runtime "$PriorLabel.prompt.txt")) -or
       -not (Test-DispatchSamePath $w.partialReportPath (Join-Path $Runtime "$PriorLabel.jsonl"))) { throw 'INTEGRATION_RESUME_SOURCE: causal paths' }
-  $history = Read-RebaseJsonLines (Join-Path $Runtime 'dispatch-log.jsonl')
+  $history = Read-RebaseJsonLines (Join-Path $Runtime 'dispatch-log.jsonl') -Ledger
   $routes = @($history | Where-Object { $_.dispatchRoutingSchema -cin @('watchdog-dispatch-routing/v1','watchdog-dispatch-routing/v2','watchdog-dispatch-routing/v3') -and $_.label -ceq $PriorLabel })
   if ($routes.Count -ne 1) { throw 'INTEGRATION_RESUME_SOURCE: ambiguous routing' }
   $route = $routes[0]
@@ -882,10 +885,20 @@ function Get-InterruptedIntegrationSources($Obligation,[string]$Runtime,[string]
   }
 }
 
-function Read-RebaseJsonLines([string]$Path) {
-  foreach ($line in [IO.File]::ReadAllLines($Path,[Text.UTF8Encoding]::new($false,$true))) {
-    if ($line.Trim()) { ConvertFrom-RebaseJson $line }
+function Read-RebaseJsonLines([string]$Path, [switch]$Ledger) {
+  $encoding = [Text.UTF8Encoding]::new($false,$true)
+  if (-not $Ledger) {
+    foreach ($line in [IO.File]::ReadAllLines($Path,$encoding)) {
+      if ($line.Trim()) { ConvertFrom-RebaseJson $line }
+    }
+    return
   }
+  $reader = Read-OrchestrationLogSnapshot $Path -AsReader -Encoding $encoding
+  try {
+    while ($null -ne ($line=$reader.ReadLine())) {
+      if ($line.Trim()) { ConvertFrom-RebaseJson $line }
+    }
+  } finally { $reader.Dispose() }
 }
 
 function Assert-InterruptedIntegrationReplay($Obligation,$State) {
@@ -1350,7 +1363,7 @@ function Get-OrdinaryIntegrationSources($Obligation,[string]$Runtime,[string]$Pr
       -not (Test-DispatchSamePath $w.partialReportPath (Join-Path $Runtime "$PriorLabel.jsonl")) -or
       $w.originalPromptPath -isnot [string] -or -not (Test-DispatchFullyQualifiedPath $w.originalPromptPath) -or -not (Test-Path -LiteralPath $w.originalPromptPath -PathType Leaf) -or
       -not (Test-Path -LiteralPath $w.partialReportPath -PathType Leaf)) { throw 'INTEGRATION_RESUME_SOURCE: ordinary causal paths' }
-  $history = Read-RebaseJsonLines (Join-Path $Runtime 'dispatch-log.jsonl')
+  $history = Read-RebaseJsonLines (Join-Path $Runtime 'dispatch-log.jsonl') -Ledger
   $routes = @($history | Where-Object { $_.dispatchRoutingSchema -cin @('watchdog-dispatch-routing/v1','watchdog-dispatch-routing/v2','watchdog-dispatch-routing/v3') -and $_.label -ceq $PriorLabel })
   if ($routes.Count -ne 1) { throw 'INTEGRATION_RESUME_SOURCE: ambiguous routing' }
   $route = $routes[0]

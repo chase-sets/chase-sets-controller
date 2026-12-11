@@ -1618,8 +1618,7 @@ using System.IO;
 using System.Text.Json;
 namespace ChaseSets.HeavyAdmission {
   public static class RoutingHistory {
-    public static IEnumerable<string> RelevantRows(string path, string label, string transcript, Action checkExpiry) {
-      using (var reader = new StreamReader(path)) {
+    public static IEnumerable<string> RelevantRows(TextReader reader, string label, string transcript, Action checkExpiry) {
       checkExpiry();
       while (true) {
         string line = reader.ReadLine();
@@ -1637,7 +1636,6 @@ namespace ChaseSets.HeavyAdmission {
           if (relevant) yield return line;
         }
       }
-      }
     }
   }
 }
@@ -1645,35 +1643,38 @@ namespace ChaseSets.HeavyAdmission {
   }
   Assert-DispatchObservationTime
   $candidates = @()
-  foreach ($line in [ChaseSets.HeavyAdmission.RoutingHistory]::RelevantRows($path, $Record.label, (Split-Path -Leaf $Record.transcriptPath), [Action]{ Assert-DispatchObservationTime })) {
-    $row = ConvertFrom-DispatchClosedJson $line
-    if ($null -eq $row) { throw 'routing history malformed' }
-    $keys = @(Get-DispatchRoutingLedgerKeys $row.dispatchRoutingSchema $row)
-    $actual = @($row.PSObject.Properties.Name)
-    if (-not (Test-DispatchRoutingLedgerEvidence $row) -or $keys.Count -ne $actual.Count -or
-        @($keys | Where-Object { $_ -cnotin $actual }).Count -gt 0) { throw 'routing row invalid' }
-    $instant = [DateTimeOffset]::Parse([string]$row.ts).UtcTicks
-    # Historical reuse of a label is not this launch's authority.
-    if ($instant -lt [DateTimeOffset]::Parse($Record.launcherStartIdentity).UtcTicks -or
-        $instant -gt [DateTimeOffset]::Parse($Record.childStartIdentity).UtcTicks) { continue }
-    $number = 0
-    if ($row.kind -cne 'dispatch' -or $row.laneRole -cne 'implementation' -or
-        $row.label -cne $Record.label -or $row.lane -cne $Record.lane -or
-        $row.transcript -cne (Split-Path -Leaf $Record.transcriptPath) -or
-        -not (Test-DispatchSamePath $row.worktree $Record.worktree) -or
-        [string]$row.branch -cne [string]$Record.branch -or $row.head -cne $Record.head -or
-        [string]::IsNullOrWhiteSpace($row.attemptId) -or $row.harness -cnotin @('codex','claude') -or
-        [string]::IsNullOrWhiteSpace($row.model) -or [string]::IsNullOrWhiteSpace($row.effort) -or
-        $row.placement -cnotmatch '^(measured|provisional|override-[A-Za-z0-9._-]+)$' -or
-        -not [int]::TryParse([string]$row.row, [ref]$number) -or $number -lt 1 -or $number -gt 15) {
-      throw 'routing row differs from original dispatch identity'
+  $reader = Read-OrchestrationLogSnapshot $path -AsReader
+  try {
+    foreach ($line in [ChaseSets.HeavyAdmission.RoutingHistory]::RelevantRows($reader, $Record.label, (Split-Path -Leaf $Record.transcriptPath), [Action]{ Assert-DispatchObservationTime })) {
+      $row = ConvertFrom-DispatchClosedJson $line
+      if ($null -eq $row) { throw 'routing history malformed' }
+      $keys = @(Get-DispatchRoutingLedgerKeys $row.dispatchRoutingSchema $row)
+      $actual = @($row.PSObject.Properties.Name)
+      if (-not (Test-DispatchRoutingLedgerEvidence $row) -or $keys.Count -ne $actual.Count -or
+          @($keys | Where-Object { $_ -cnotin $actual }).Count -gt 0) { throw 'routing row invalid' }
+      $instant = [DateTimeOffset]::Parse([string]$row.ts).UtcTicks
+      # Historical reuse of a label is not this launch's authority.
+      if ($instant -lt [DateTimeOffset]::Parse($Record.launcherStartIdentity).UtcTicks -or
+          $instant -gt [DateTimeOffset]::Parse($Record.childStartIdentity).UtcTicks) { continue }
+      $number = 0
+      if ($row.kind -cne 'dispatch' -or $row.laneRole -cne 'implementation' -or
+          $row.label -cne $Record.label -or $row.lane -cne $Record.lane -or
+          $row.transcript -cne (Split-Path -Leaf $Record.transcriptPath) -or
+          -not (Test-DispatchSamePath $row.worktree $Record.worktree) -or
+          [string]$row.branch -cne [string]$Record.branch -or $row.head -cne $Record.head -or
+          [string]::IsNullOrWhiteSpace($row.attemptId) -or $row.harness -cnotin @('codex','claude') -or
+          [string]::IsNullOrWhiteSpace($row.model) -or [string]::IsNullOrWhiteSpace($row.effort) -or
+          $row.placement -cnotmatch '^(measured|provisional|override-[A-Za-z0-9._-]+)$' -or
+          -not [int]::TryParse([string]$row.row, [ref]$number) -or $number -lt 1 -or $number -gt 15) {
+        throw 'routing row differs from original dispatch identity'
+      }
+      foreach ($name in @('policyGeneration','registryAuthorityDigest','family','slot','usedLastKnownGood')) {
+        if ($Record.PSObject.Properties[$name] -and
+            (-not $row.PSObject.Properties[$name] -or $Record.$name -cne $row.$name)) { throw 'routing provenance mismatch' }
+      }
+      $candidates += [pscustomobject]@{ Row = $number; Raw = $line }
     }
-    foreach ($name in @('policyGeneration','registryAuthorityDigest','family','slot','usedLastKnownGood')) {
-      if ($Record.PSObject.Properties[$name] -and
-          (-not $row.PSObject.Properties[$name] -or $Record.$name -cne $row.$name)) { throw 'routing provenance mismatch' }
-    }
-    $candidates += [pscustomobject]@{ Row = $number; Raw = $line }
-  }
+  } finally { $reader.Dispose() }
   if ($candidates.Count -ne 1) { throw 'routing row missing or ambiguous for current launch' }
   return $candidates[0]
 }
@@ -1884,6 +1885,7 @@ function Get-HeavyCallerObservation($Evaluation, [long]$RemainingMs) {
     if ($matches.Count -eq 1) {
       $result.Record = $matches[0].Record; $result.Path = $matches[0].Path; $result.Raw = $matches[0].Raw
       if ($result.Record.laneRole -ceq 'implementation') {
+        Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
         $routing = Get-HeavyRoutingRow $result.Record $runtime
         Assert-DispatchObservationTime
         $result.Row = $routing.Row; $result.RoutingRaw = $routing.Raw

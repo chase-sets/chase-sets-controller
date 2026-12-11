@@ -13,6 +13,7 @@ param([switch]$Remove, [switch]$Json, [string]$ReportPath)
 $ErrorActionPreference = 'Stop'
 $entryTimer = [Diagnostics.Stopwatch]::StartNew()
 . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
+Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
 
 function Get-ReclamationPath([string]$Path) {
   [IO.Path]::GetFullPath($Path).TrimEnd('\','/')
@@ -228,7 +229,7 @@ function Get-ReclamationDispatch([string]$RuntimeRoot) {
   $reader=$null
   try {
     # The append order is authoritative: never fall back to an older recognizable row.
-    $reader=[IO.File]::OpenText((Join-Path $RuntimeRoot 'dispatch-log.jsonl'))
+    $reader=Read-OrchestrationLogSnapshot (Join-Path $RuntimeRoot 'dispatch-log.jsonl') -AsReader
     while($null-ne($line=$reader.ReadLine())){
       if([string]::IsNullOrWhiteSpace($line)){continue}
       $row=$line|ConvertFrom-Json -DateKind String

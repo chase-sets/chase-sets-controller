@@ -15,6 +15,7 @@ with -Backfill only when due. Dependencies are library-only hermetic test seams.
 [CmdletBinding()]
 param([switch]$Apply, [string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$Library)
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
 
 function Initialize-RetentionNative {
     if ('RuntimeRetention.Handle' -as [type]) { return }
@@ -200,10 +201,12 @@ function New-RetentionProtectionSets($Context,$Snapshot,$ReferenceMatches) {
 
 function Get-RetentionLedger([string]$Root) {
     $ledger=@{}
+    $reader=$null
     try {
         $path=Join-Path $Root '.orchestrator/cost-ledger.jsonl'
         if(Test-Path -LiteralPath $path) {
-            foreach($line in [IO.File]::ReadLines($path)) {
+            $reader=Read-OrchestrationLogSnapshot $path -AsReader
+            while($null -ne ($line=$reader.ReadLine())) {
                 if(-not $line.Trim()){continue}
                 $r=$line | ConvertFrom-Json
                 if([string]::IsNullOrEmpty($r.transcript)){throw 'invalid ledger'}
@@ -212,6 +215,7 @@ function Get-RetentionLedger([string]$Root) {
         }
         return $ledger
     } catch { return @{} }
+    finally { if($reader){$reader.Dispose()} }
 }
 function Invoke-RetentionHarvest([string]$Root) {
     & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $Root '.orchestrator/cost-harvest.ps1') -Backfill -TranscriptDir (Join-Path $Root '.orchestrator') -Ledger (Join-Path $Root '.orchestrator/cost-ledger.jsonl') *> $null

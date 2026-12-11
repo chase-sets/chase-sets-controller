@@ -13,6 +13,7 @@ function Read-Source([string]$Name) {
   return $lines -join "`n"
 }
 . ([scriptblock]::Create((Read-Source 'dispatch-ownership.ps1')))
+Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput((Read-Source 'invoke-heavy-verifier.ps1'), [ref]$tokens, [ref]$errors)
 Assert-True ($errors.Count -eq 0) 'guard source parses'

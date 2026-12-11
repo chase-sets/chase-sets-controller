@@ -4,7 +4,9 @@ param(
   # the unmutated candidate as the in-control arm, then requires each bound case
   # to fail on the mutant for the bound reason: KILLED.
   [ValidateSet('none', 'all', 'machine-name', 'module-dir-selector', 'leaf-selector', 'root-from-scriptroot', 'relative-base', 'omit-lock', 'container-hashed', 'archive-global', 'no-alias-fold')]
-  [string]$Mutant = 'none'
+  [string]$Mutant = 'none',
+  [switch]$ReaderSharingOnly,
+  [string]$ReaderRevision
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -30,6 +32,157 @@ $script:TestRoot = Join-Path ([IO.Path]::GetTempPath()) ('orchestration-log-lock
 $script:Transcripts = Join-Path $script:TestRoot 'transcripts'
 $script:Children = [Collections.Generic.List[object]]::new()
 $script:Checks = 0
+
+function Test-LedgerReaderSharing {
+  if (-not $IsWindows) { throw 'ledger sharing control requires Windows FileShare enforcement' }
+  function Get-SharingAst([string]$Name, [switch]$Current) {
+    $source = if ($ReaderRevision -and -not $Current) {
+      $result = @(& git -C $script:Controller show "${ReaderRevision}:.orchestrator/$Name")
+      if ($LASTEXITCODE -ne 0) { throw "cannot read $Name at $ReaderRevision" }
+      $result -join "`n"
+    } else { [IO.File]::ReadAllText((Join-Path $PSScriptRoot $Name)) }
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw "cannot parse $Name for reader sharing control" }
+    $ast
+  }
+  function Get-SharingFunction($Ast, [string]$Name) {
+    $matches = @($Ast.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $Name
+    }, $false))
+    if ($matches.Count -ne 1) { throw "expected one $Name definition" }
+    $matches[0].Extent.Text
+  }
+  function Edit-SharingAnchor([string]$Source, [string]$Old, [string]$New) {
+    if ([regex]::Matches($Source, [regex]::Escape($Old)).Count -ne 1) { throw "sharing control anchor drift: $Old" }
+    $Source.Replace($Old, $New)
+  }
+  # The legacy control exercises the real writer's sharing-violation retry path,
+  # with only the 30 s timeout shortened. Positive arms use the unmodified writer.
+  $writer = Get-SharingFunction (Get-SharingAst 'orchestration-log-lock.psm1' -Current) 'Open-OrchestrationLogAppendStream'
+  $writer = Edit-SharingAnchor $writer 'function Open-OrchestrationLogAppendStream' 'function Open-SharingControlAppendStream'
+  . ([scriptblock]::Create((Edit-SharingAnchor $writer '$budgetMilliseconds = 30000' '$budgetMilliseconds = 250')))
+
+  $reader = Get-SharingFunction (Get-SharingAst 'review-head-contract.psm1' -Current) 'Read-OrchestrationLogSnapshot'
+  # Instrument the exact copy at captured EOF, while its native handle is live.
+  # No production test switch, schedules, delays or polling are needed.
+  . ([scriptblock]::Create((Edit-SharingAnchor $reader '$length = $source.Length' '$length = $source.Length; Invoke-SharingAppend $Path')))
+  function Invoke-SharingAppend([string]$Path) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $Path) -Body {
+      $append = Open-OrchestrationLogAppendStream -Path $Path
+      try { $append.Write($tail, 0, $tail.Length); $append.Flush($true) }
+      finally { $append.Dispose() }
+    }
+    if ($timer.ElapsedMilliseconds -ge 2000) { throw 'append did not finish within the short bound' }
+    $writes[$Path] = 1 + [int]$writes[$Path]
+  }
+  $prefix = [Text.UTF8Encoding]::new($true)
+  $tail = [Text.Encoding]::UTF8.GetBytes("`n{malformed`n")
+  $writes = @{}
+  $fixture = Join-Path $script:TestRoot 'reader-sharing'
+  $runtime = Join-Path $fixture '.orchestrator'
+  $null = [IO.Directory]::CreateDirectory($runtime)
+  $dispatch = Join-Path $runtime 'dispatch-log.jsonl'
+  $cost = Join-Path $runtime 'cost-ledger.jsonl'
+  function Reset-SharingLedger([string]$Path, [string]$Row) {
+    [IO.File]::WriteAllText($Path, $Row, $prefix)
+    $writes[$Path] = 0
+  }
+  function Assert-SharingAppend([string]$Path, [string]$Case) {
+    if ($writes[$Path] -ne 1 -or -not [IO.File]::ReadAllText($Path).EndsWith("`n{malformed`n")) {
+      throw "${Case}: append did not persist while that reader held its captured prefix"
+    }
+    "PASS ledger reader sharing: $Case"
+  }
+  Reset-SharingLedger $dispatch '{}'
+  $legacy = [IO.File]::OpenText($dispatch)
+  $refused = $false
+  try {
+    Invoke-WithOrchestrationLogLock -Root $runtime -Body {
+      $append = Open-SharingControlAppendStream -Path $dispatch
+      $append.Dispose()
+    }
+  } catch { $refused = $_.FullyQualifiedErrorId -like 'ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED*' }
+  finally { $legacy.Dispose() }
+  if (-not $refused -or [IO.File]::ReadAllText($dispatch) -cne '{}') { throw 'legacy read-share-only control must block append without a write' }
+  'PASS ledger reader sharing: legacy native open refused'
+
+  $subjects = [ordered]@{
+    'cleanup-orphan-worktree-dirs.ps1' = @('Get-ReclamationDispatch')
+    'platform-scorecard.ps1' = @('Read-ScorecardLedgers', 'Add-ScorecardGap', 'Test-ScorecardInteger', 'Test-ScorecardNumber')
+    'runtime-retention.ps1' = @('Get-RetentionLedger')
+    'landed-integration-evidence.psm1' = @('Read-RebaseJsonLines', 'ConvertFrom-RebaseJson', 'Get-RebaseRecoveryEvidence', 'Assert-RebaseKeys', 'Assert-RebaseSha', 'Get-RebaseHash')
+    'invoke-heavy-verifier.ps1' = @('Get-HeavyRoutingRow', 'Assert-DispatchObservationTime')
+  }
+  . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
+  foreach ($entry in $subjects.GetEnumerator()) {
+    $ast = Get-SharingAst $entry.Key
+    foreach ($name in $entry.Value) { . ([scriptblock]::Create((Get-SharingFunction $ast $name))) }
+  }
+  Reset-SharingLedger $dispatch '{}'
+  if (-not (Get-ReclamationDispatch $runtime).complete) { throw 'cleanup did not read a valid BOM-prefixed final line' }
+  Assert-SharingAppend $dispatch 'cleanup dispatch'
+
+  $script:ScorecardGaps = [Collections.Generic.List[string]]::new()
+  Reset-SharingLedger $dispatch '{"kind":"dispatch","issue":1}'
+  Reset-SharingLedger $cost '{"transcript":"lane.jsonl","usd":1}'
+  $scorecard = Read-ScorecardLedgers $fixture
+  if (-not $scorecard.dispatchComplete -or -not $scorecard.costComplete -or $scorecard.dispatches.Count -ne 1 -or $scorecard.costs.Count -ne 1) {
+    throw 'scorecard did not read its two valid prefixes'
+  }
+  Assert-SharingAppend $dispatch 'scorecard dispatch'
+  Assert-SharingAppend $cost 'scorecard cost'
+
+  Reset-SharingLedger $cost '{"transcript":"lane.jsonl","usd":1}'
+  if ((Get-RetentionLedger $fixture)['lane.jsonl'].usd -ne 1) { throw 'retention did not read its valid cost prefix' }
+  Assert-SharingAppend $cost 'retention cost'
+
+  $integration = Get-SharingAst 'landed-integration-evidence.psm1'
+  $routingReads = @($integration.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Read-RebaseJsonLines' -and
+      $node.Extent.Text.Contains("'dispatch-log.jsonl'")
+  }, $true))
+  if ($routingReads.Count -ne 2 -or @($routingReads.Where({ $_.Extent.Text -cnotmatch ' -Ledger$' })).Count) {
+    throw 'both integration routing reads must select the ledger path, not the transcript path'
+  }
+  Reset-SharingLedger $dispatch '{"key":"seed"}'
+  if ((Read-RebaseJsonLines $dispatch -Ledger).key -cne 'seed') { throw 'integration did not read its valid routing prefix' }
+  Assert-SharingAppend $dispatch 'integration routing'
+
+  Reset-SharingLedger $dispatch '{}'
+  $hash = Get-RebaseHash ([IO.File]::ReadAllBytes($dispatch))
+  $reason = ''
+  try {
+    $first = @{path=$dispatch; sha256=$hash; recordIdentity=('a'*64)}
+    Get-RebaseRecoveryEvidence @($first,@{},@{},@{},@{}) $null $runtime 'unused' 'unused' 'unused'
+  } catch { $reason = $_.Exception.Message }
+  if ($reason -cne 'OWED_REBASE_PROOF_INVALID: closed object') { throw "recovery ledger failed its exact prefix hash: $reason" }
+  Assert-SharingAppend $dispatch 'integration recovery hash'
+
+  Reset-SharingLedger $dispatch '{}'
+  $reason = ''
+  try {
+    $record = @{label='missing'; transcriptPath=(Join-Path $runtime 'missing.jsonl')}
+    Get-HeavyRoutingRow $record $runtime
+  } catch { $reason = $_.Exception.Message }
+  if ($reason -cne 'routing row missing or ambiguous for current launch') { throw "heavy routing did not finish its valid prefix: $reason" }
+  Assert-SharingAppend $dispatch 'heavy routing'
+
+  Reset-SharingLedger $dispatch "{}`n"
+  $harvestAst = Get-SharingAst 'harvest-observed-lanes.ps1'
+  $capture = @($harvestAst.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$bytes'
+  }, $false))
+  if ($capture.Count -ne 1) { throw 'expected one harvest history byte capture' }
+  $HistoryPath = $dispatch
+  . ([scriptblock]::Create($capture[0].Extent.Text))
+  if ($bytes.Length -ne ($prefix.GetPreamble().Length + 3) -or $bytes[-1] -ne 10) { throw 'harvest byte snapshot changed its BOM or EOF' }
+  Assert-SharingAppend $dispatch 'harvest dispatch EOF'
+}
 
 # ---- mutants and their bound cases -------------------------------------------
 function New-LockEdit([string]$File, [string]$Anchor, [string]$Replacement) {
@@ -748,6 +901,11 @@ $failed = $false
 $blocked = $false
 $routingScope = $null
 [void][IO.Directory]::CreateDirectory($script:TestRoot)
+if ($ReaderSharingOnly) {
+  try { Test-LedgerReaderSharing }
+  finally { Remove-LockTestRoot }
+  exit 0
+}
 try {
   $routingScope = Enter-RoutingDataTestScope
   $script:HolderScript = Join-Path $script:TestRoot 'holder.ps1'
@@ -764,6 +922,7 @@ try {
   $candidate = New-LockSubject 'candidate' @()
   $rawCases = @('AC4', 'AC6')
   if ($Mutant -ceq 'none') {
+    if ($IsWindows) { Test-LedgerReaderSharing }
     $static = New-LockResult 'static' 'candidate'
     Test-InProcessContract $static
     Test-WriterCallers $static

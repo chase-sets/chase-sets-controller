@@ -375,7 +375,7 @@ try {
   [IO.File]::WriteAllText($owed,($obligation|ConvertTo-Json -Compress))
   $source = Join-Path $parent 'subject'
   New-Item -ItemType Directory $source | Out-Null
-  foreach ($name in @('dispatch-ownership.ps1','landed-integration-evidence.psm1')) {
+  foreach ($name in @('dispatch-ownership.ps1','landed-integration-evidence.psm1'; if (-not $Baseline) { 'review-head-contract.psm1' })) {
     if ($Baseline) {
       $text = (& git -C (Split-Path -Parent $PSScriptRoot) show "f292db3c0c89aba867b7ae10da6fffd0fc2970ee:.orchestrator/$name") -join "`n"
       if ($LASTEXITCODE) { throw 'baseline source unavailable' }

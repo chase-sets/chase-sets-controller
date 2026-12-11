@@ -22,6 +22,7 @@ param(
     [switch]$FunctionsOnly
 )
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
 
 function Add-ScorecardGap([string]$Gap) { $null = $script:ScorecardGaps.Add($Gap) }
 
@@ -272,8 +273,10 @@ function Get-ScorecardParticipants([string[]]$Roots, [int]$Issue) {
 function Read-ScorecardLedgers([string]$Container) {
     $runtime=Join-Path $Container '.orchestrator'
     $dispatches=[Collections.Generic.List[object]]::new();$latest=@{};$dispatchComplete=$true;$costComplete=$true
+    $reader=$null
     try {
-        foreach($line in [IO.File]::ReadLines((Join-Path $runtime 'dispatch-log.jsonl'))){
+        $reader=Read-OrchestrationLogSnapshot (Join-Path $runtime 'dispatch-log.jsonl') -AsReader
+        while($null -ne ($line=$reader.ReadLine())){
             if(-not $line.Trim()){continue}
             $row=$line | ConvertFrom-Json -AsHashtable -DateKind String
             if($null -eq $row -or $row -isnot [System.Collections.IDictionary]){throw 'invalid dispatch row'}
@@ -283,14 +286,18 @@ function Read-ScorecardLedgers([string]$Container) {
             }
         }
     } catch {$dispatchComplete=$false;Add-ScorecardGap 'dispatch-ledger-unavailable'}
+    finally {if($reader){$reader.Dispose()}}
+    $reader=$null
     try {
-        foreach($line in [IO.File]::ReadLines((Join-Path $runtime 'cost-ledger.jsonl'))){
+        $reader=Read-OrchestrationLogSnapshot (Join-Path $runtime 'cost-ledger.jsonl') -AsReader
+        while($null -ne ($line=$reader.ReadLine())){
             if(-not $line.Trim()){continue}
             $row=$line | ConvertFrom-Json -AsHashtable -DateKind String
             if(-not $row.transcript){throw 'cost transcript missing'}
             $latest[$row.transcript] = $row
         }
     } catch {$costComplete=$false;Add-ScorecardGap 'cost-ledger-unavailable'}
+    finally {if($reader){$reader.Dispose()}}
     return @{dispatches=@($dispatches);costs=@($latest.Values);dispatchComplete=$dispatchComplete;costComplete=$costComplete}
 }
 function Get-ScorecardIncumbent($Ledgers, [int]$Issue) {

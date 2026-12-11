@@ -1,4 +1,24 @@
 $ErrorActionPreference = "Stop"
+
+function Read-OrchestrationLogSnapshot {
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [switch]$AsReader,
+    [Text.Encoding]$Encoding = [Text.Encoding]::UTF8
+  )
+  # Pin the append-only prefix, not the writer. Release the live handle before parsing.
+  $source = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+    [IO.FileShare]::ReadWrite, 65536, [IO.FileOptions]::SequentialScan)
+  try {
+    $length = $source.Length
+    if ($length -gt [Array]::MaxLength) { throw [IO.IOException]::new('Ledger snapshot is too large') }
+    $bytes = [byte[]]::new([int]$length)
+    $source.ReadExactly($bytes, 0, $bytes.Length)
+  } finally { $source.Dispose() }
+  if ($AsReader) { return [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), $Encoding, $true) }
+  return ,$bytes
+}
+
 function Get-ObservedLaneValue($Row, [string]$Name) {
   if ($null -ne $Row -and $null -ne $Row.PSObject.Properties[$Name]) { return $Row.$Name }
   return $null
@@ -2019,6 +2039,7 @@ function Reduce-ControllerReleaseReview {
 }
 
 Export-ModuleMember -Function @(
+  'Read-OrchestrationLogSnapshot'
   "Get-ObservedLaneValue",
   "Get-ObservedLaneTime",
   "ConvertTo-ObservedLaneUtc",
