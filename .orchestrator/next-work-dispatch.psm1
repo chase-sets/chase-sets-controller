@@ -515,6 +515,36 @@ query NextWorkRepairPr($pr:Int!, $issue:Int!) {
   ConvertFrom-DispatchClosedJson $lines[0]
 }
 
+function Get-NextWorkMarkdownPipeline([type]$MarkdownType = ('Markdig.Markdown' -as [type])) {
+  try {
+    if ($null -eq $MarkdownType -or $MarkdownType.FullName -cne 'Markdig.Markdown' -or
+        -not (Test-DispatchSamePath ([IO.Path]::GetDirectoryName($MarkdownType.Assembly.Location)) $PSHOME)) {
+      throw 'bundled Markdig unavailable'
+    }
+    [Markdig.MarkdownExtensions]::UsePreciseSourceLocation([Markdig.MarkdownPipelineBuilder]::new()).Build()
+  } catch {
+    throw 'NEXT_WORK_PR_REPAIR_MARKDOWN_UNAVAILABLE: use a supported pwsh with its bundled Markdown parser'
+  }
+}
+
+function Test-NextWorkIssueDirective([string]$Source, [regex]$Pattern, $Pipeline) {
+  $lineEndings = [char[]]"`r`n"
+  foreach ($block in [Markdig.Markdown]::Parse($Source, $Pipeline)) {
+    if ($block -isnot [Markdig.Syntax.ParagraphBlock]) { continue }
+    for ($inline = $block.Inline.FirstChild; $inline; $inline = $inline.NextSibling) {
+      if ($inline -isnot [Markdig.Syntax.Inlines.LiteralInline]) { continue }
+      $start = $inline.Span.Start
+      if ($start -gt 0 -and $Source[$start - 1] -cnotin $lineEndings) { continue }
+      # The AST proves the directive starts in visible top-level text. Match
+      # original line text so the exact link label and target still have to agree.
+      $end = $Source.IndexOfAny($lineEndings, $start)
+      if ($end -lt 0) { $end = $Source.Length }
+      if ($Pattern.IsMatch($Source.Substring($start, $end - $start))) { return $true }
+    }
+  }
+  return $false
+}
+
 function Resolve-NextWorkRepairSelection {
   param(
     [Parameter(Mandatory)][ValidateRange(1,[int]::MaxValue)][int]$Pr,
@@ -526,6 +556,7 @@ function Resolve-NextWorkRepairSelection {
     [scriptblock]$ReadRepairPr = ${function:Read-NextWorkRepairPr}
   )
 
+  $pipeline = Get-NextWorkMarkdownPipeline
   try {
     $response = & $ReadRepairPr $Pr $Issue
     $null = Get-NextWorkTargetLabelsFromResponse $Issue $response
@@ -538,10 +569,12 @@ function Resolve-NextWorkRepairSelection {
         $pull.headRefOid -isnot [string] -or $pull.headRefOid -cnotmatch '\A[a-f0-9]{40}\z' -or
         $pull.title -isnot [string] -or $pull.body -isnot [string]) { throw 'native identity' }
 
-    # An unindented directive line, not a generic mention of the issue.
+    # Markdig ships with PowerShell. Parse source locations to reject hidden
+    # comments, code and nested Markdown without guessing delimiter state.
     $reference = "(?:#$Issue|\[#$Issue(?: [^\]\r\n]+)?\]\(https://github\.com/chase-sets/chase-sets/issues/$Issue\))"
-    $pattern = "(?m)^(?i:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of|refs)[ \t]+$reference[.!]?[ \t]*\r?$"
-    if ($pull.title -cnotmatch $pattern -and $pull.body -cnotmatch $pattern) { throw 'no exact issue directive' }
+    $pattern = [regex]"\A(?i:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of|refs)[ \t]+$reference[.!]?[ \t]*\z"
+    if (-not (Test-NextWorkIssueDirective $pull.title $pattern $pipeline) -and
+        -not (Test-NextWorkIssueDirective $pull.body $pattern $pipeline)) { throw 'no visible exact issue directive' }
     $null = & $AssertPublishedAncestor $pull.headRefOid
   } catch {
     throw 'NEXT_WORK_PR_REPAIR_INVALID: require an open same-repository PR for this open product-owned issue and its local head branch with the published head in history'

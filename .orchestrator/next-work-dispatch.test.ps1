@@ -244,6 +244,10 @@ try {
   $prRepair = @{Pr=113;Issue=13;Branch='codex/repair-13';HistoryPath=$ledger;ReadCensus=$inputs.ReadCensus;
     ReadRepairPr={param($pr,$issue) if ($pr -ne 113 -or $issue -ne 13) {throw 'wrong native request'}; $nativeRepair};
     AssertPublishedAncestor={param($head) if ($head -cne ('d'*40)) {throw 'wrong native head'}}}
+  $noParser = 'NEXT_WORK_PR_REPAIR_MARKDOWN_UNAVAILABLE: use a supported pwsh with its bundled Markdown parser'
+  foreach ($type in @($null, [string])) {
+    Assert-Refuses $noParser { & $selectorModule { param($candidate) Get-NextWorkMarkdownPipeline $candidate } $type }
+  }
   $prRepairReceipt = Resolve-NextWorkRepairSelection @prRepair
   Assert-NextWork ($prRepairReceipt.enforcement -ceq 'exempt:pr-repair' -and $prRepairReceipt.repairPr -eq 113 -and
     $prRepairReceipt.repairPrHead -ceq ('d'*40) -and $null -eq $prRepairReceipt.frontierRank -and
@@ -265,6 +269,31 @@ try {
     $nativePull.body=$reference
     Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @prRepair }
   }
+  $hiddenReferences = [ordered]@{
+    'multiline comment' = "<!--`nPart of #13`n-->"
+    'inline comment' = "Context <!-- note`nRefs #13`n--> more context"
+    'unterminated comment' = "<!--`nPart of #13"
+    'backtick fence' = ('```markdown' + "`r`nPart of #13`r`n" + '```')
+    'tilde fence' = "~~~markdown`nRefs #13`n~~~"
+    'unterminated fence' = "~~~markdown`nPart of #13"
+    'short closing fence' = "~~~~`n~~~`nRefs #13`n~~~~"
+    'indented code' = "Context`n`n    Part of #13"
+    'blockquote' = '> Part of #13'
+    'lazy blockquote continuation' = "> Quoted context`nPart of #13"
+    'lazy list continuation' = "- Item context`nPart of #13"
+  }
+  $acceptedHidden = foreach ($case in $hiddenReferences.GetEnumerator()) {
+    $nativePull.body = $case.Value
+    $observed = try { (Resolve-NextWorkRepairSelection @prRepair).enforcement } catch { $_.Exception.Message }
+    if ($observed -cne $invalidRepair) { "$($case.Key): $observed" }
+  }
+  Assert-NextWork (-not $acceptedHidden) "Hidden issue directives did not refuse: $($acceptedHidden -join '; ')"
+  foreach ($case in @('multiline comment','inline comment','backtick fence','tilde fence','short closing fence','indented code','blockquote')) {
+    $nativePull.body = "$($hiddenReferences[$case])`n`nPart of #13"
+    Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) "visible directive after $case refused"
+  }
+  $nativePull.body = "~~~`n<!--`n~~~`n`nRefs #13"
+  Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) 'comment opener inside fence hid visible directive'
   $nativePull.body='Part of #13'
   foreach ($case in @(
       @{Object=$nativePull; Key='state'; Value='CLOSED'},

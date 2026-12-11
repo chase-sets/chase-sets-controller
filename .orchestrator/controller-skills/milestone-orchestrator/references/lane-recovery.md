@@ -78,11 +78,12 @@ is not an outage and cannot activate the fallback.
 To repair a published product PR, supply `-RepairPr <PR number> -Issue <issue number>`
 instead of ranked or producer-failure inputs. The runtime checks the open
 same-repository PR (drafts qualify), open issue and native ownership labels.
-Its title or body must contain a standalone unindented directive such as
+Its title or body must contain a visible top-level, unindented directive such as
 `Part of #N`, `Refs #N` or `Fixes #N`. A Markdown link may replace `#N` when its
 text starts with the same `#N` and its target is exactly
 `https://github.com/chase-sets/chase-sets/issues/N`. An optional final period or
-exclamation mark is accepted. Use the PR's local head branch in a clean
+exclamation mark is accepted. Comments, code and blockquotes do not count.
+Use the PR's local head branch in a clean
 product worktree containing the published head; commit partial edits first.
 Duplicate live owners still refuse. This exempts rank only, not other launch
 checks; the adjacent `exempt:pr-repair` receipt records the PR and published head.
