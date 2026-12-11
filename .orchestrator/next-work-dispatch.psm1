@@ -91,17 +91,24 @@ function Get-NextWorkDispatchOrder {
   $covered = [Collections.Generic.HashSet[int]]::new([int[]]@($CoveredIssues))
   foreach ($lane in @('product','ops','other')) {
     $skipped = [Collections.Generic.List[int]]::new()
+    $notDispatchable = [ordered]@{}
     foreach ($entry in $Artifact.Classes.$lane) {
       if ($entry.issue -eq $Issue) {
         if ($entry.action -cnotin @('implement','readiness-check','pr-open')) { throw 'NEXT_WORK_ACTION_MISMATCH' }
         $priority = if (Test-NextWorkMembers $entry @('priority')) { $entry.priority }
         return [pscustomobject]@{
           LaneClass = $lane; Action = $entry.action; FrontierRank = $entry.rank; Priority = $priority
-          SkippedAbove = $skipped.ToArray(); RequiresReason = ($entry.action -cne 'pr-open' -and $skipped.Count -gt 0)
+          SkippedAbove = $skipped.ToArray(); NotDispatchableAbove = $notDispatchable
+          RequiresReason = ($entry.action -cne 'pr-open' -and $skipped.Count -gt 0)
         }
       }
       if ($entry.action -cin @('implement','readiness-check') -and -not $covered.Contains($entry.issue)) {
         $skipped.Add($entry.issue)
+      } elseif (-not $covered.Contains($entry.issue) -and $entry.action -ceq 'planning-repair' -and
+          $entry.readiness -is [string] -and $entry.readiness -ceq 'not-ready' -and
+          $entry.reasons -is [array] -and $entry.reasons.Count -eq 1 -and
+          $entry.reasons[0] -is [string] -and $entry.reasons[0] -ceq 'STRUCTURAL_NOT_READY') {
+        $notDispatchable[[string]$entry.issue] = 'STRUCTURAL_NOT_READY'
       }
     }
   }
@@ -249,12 +256,12 @@ function Get-NextWorkCoveredIssues {
   [pscustomobject]@{ ActiveLanes = $mapped.ToArray(); CoveredIssues = [int[]]@($covered | Sort-Object) }
 }
 
-function Read-NextWorkBoundedFile([string]$Path, [int]$MaxBytes) {
+function Read-NextWorkBoundedFile([string]$Path, [int]$MaxBytes, [switch]$AllowEmpty) {
   try {
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
       $length = $stream.Length
-      if ($length -le 0 -or $length -gt $MaxBytes) { throw 'evidence size' }
+      if (($length -eq 0 -and -not $AllowEmpty) -or $length -gt $MaxBytes) { throw 'evidence size' }
       $bytes = [byte[]]::new([int]$length)
       $stream.ReadExactly($bytes)
       if ($stream.ReadByte() -ne -1) { throw 'evidence moved' }
@@ -263,23 +270,110 @@ function Read-NextWorkBoundedFile([string]$Path, [int]$MaxBytes) {
   } catch { throw 'NEXT_WORK_INVALID' }
 }
 
-function Resolve-NextWorkUnavailableSelection {
-  param([Parameter(Mandatory)][string]$Path)
-
-  # The caller observes the producer exit. Do not infer an outage from a
-  # rejected frontier, or copy raw provider diagnostics into the ledger.
-  $bytes = Read-NextWorkBoundedFile $Path 1MB
+function Get-NextWorkLocalFile([string]$Root, [string]$Path) {
   try {
-    $stderr = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
-    if ([string]::IsNullOrWhiteSpace($stderr.TrimStart([char]0xfeff)) -or $stderr.Contains([char]0)) {
-      throw 'empty or invalid diagnostic'
+    $item = Get-Item -LiteralPath ([IO.Path]::GetFullPath($Path)) -Force -ErrorAction Stop
+    $parent = $item.Directory
+    if ($item -isnot [IO.FileInfo] -or -not (Test-DispatchSameCanonicalPath $parent.FullName $Root) -or
+        $item.Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,249}\z' -or
+        -not (Test-DispatchSameCanonicalPath $item.FullName ([IO.Path]::GetFullPath($Path)))) { throw 'not a local evidence file' }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'reparse point' }
+    for (; $parent; $parent = $parent.Parent) {
+      if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'reparse point' }
     }
+    $item
+  } catch { throw 'NEXT_WORK_INVALID' }
+}
+
+function Assert-NextWorkWatchdogRelaunch([string]$RuntimeRoot, [string]$TempRoot,
+    [string]$Label, [string]$Worktree, [string]$LaunchId, [string]$Attempt, [int]$Count,
+    [string]$Request, [bool]$Interrupted) {
+  try {
+    $labelMatch = [regex]::Match($Label, "\A([A-Za-z0-9][A-Za-z0-9._-]{0,199})\.wd$Count\.[a-f0-9]{8}\z")
+    if (-not $labelMatch.Success -or $Label.Length -gt 200 -or $Count -lt 1 -or
+        $LaunchId -cnotmatch '\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z' -or -not $Attempt -or
+        $Request -cnotmatch '\A[a-f0-9]{64}\z') { throw 'request shape' }
+    $sourceLabel = $labelMatch.Groups[1].Value
+    $specFile = Get-NextWorkLocalFile $RuntimeRoot (Join-Path $RuntimeRoot "watchdog-lane-$sourceLabel.json")
+    $spec = ConvertFrom-DispatchClosedJson ([Text.UTF8Encoding]::new($false, $true).GetString((Read-NextWorkBoundedFile $specFile.FullName 64KB)))
+    $ownerPath = Join-Path $RuntimeRoot "dispatch-launch-$LaunchId.json"
+    $priorWorktree = Get-DispatchCanonicalExistingPath $spec.worktree
+    $requestedWorktree = Get-DispatchCanonicalExistingPath $Worktree
+    if (-not (Test-NextWorkMembers $spec @('schemaVersion','label','launchId','laneRole','attemptId','relaunchCount',
+          'worktree','ownershipRecordPath','state','exitCode','partialReportPath')) -or
+        $spec.schemaVersion -isnot [string] -or $spec.schemaVersion -cnotin @('watchdog-lane/v1','watchdog-lane/v2','watchdog-lane/v3','watchdog-lane/v4') -or
+        $spec.label -isnot [string] -or $spec.launchId -isnot [string] -or $spec.laneRole -isnot [string] -or
+        $spec.attemptId -isnot [string] -or $spec.worktree -isnot [string] -or $spec.ownershipRecordPath -isnot [string] -or
+        $spec.state -isnot [string] -or $spec.partialReportPath -isnot [string] -or
+        $spec.label -cne $sourceLabel -or $spec.launchId -cne $LaunchId -or $spec.laneRole -cne 'implementation' -or
+        $spec.attemptId -cne $Attempt -or -not (Test-DispatchJsonInteger $spec.relaunchCount 0) -or $spec.relaunchCount -ne ($Count-1) -or
+        -not (Test-DispatchSameCanonicalPath $priorWorktree $requestedWorktree) -or
+        -not (Test-DispatchSamePath $spec.ownershipRecordPath $ownerPath) -or
+        $spec.state -cnotin @('launching','running','exited') -or
+        ($spec.state -ceq 'exited' -and $spec.exitCode -eq 0 -and -not $Interrupted)) { throw 'prior launch mismatch' }
+    if (Test-Path -LiteralPath $ownerPath) {
+      $ownerFile = Get-NextWorkLocalFile $RuntimeRoot $ownerPath
+      $owner = Get-ValidatedDispatchOwnershipRecord $ownerFile.FullName $RuntimeRoot $TempRoot
+      if ($null -eq $owner -or $owner.label -cne $sourceLabel -or $owner.laneRole -cne 'implementation' -or
+          -not (Test-DispatchSamePath $owner.worktree $spec.worktree) -or
+          $owner.launcherPid -ne $spec.launcherPid -or $owner.launcherStartIdentity -cne $spec.launcherStartIdentity -or
+          ($owner.state -ceq 'started' -and ($owner.childPid -ne $spec.childPid -or $owner.childStartIdentity -cne $spec.childStartIdentity))) {
+        throw 'retained owner mismatch'
+      }
+    }
+    # An interrupted integration proves its request digest and prior binding
+    # with Assert-InterruptedIntegrationResume before any launch.
+    if (-not $Interrupted) {
+      $transcript = Get-NextWorkLocalFile $RuntimeRoot (Join-Path $RuntimeRoot "$sourceLabel.jsonl")
+      if (-not (Test-DispatchSamePath $spec.partialReportPath $transcript.FullName)) { throw 'prior transcript mismatch' }
+      foreach ($signature in @('OWNER_DEAD','STREAM_DISCONNECTED','CODE_MODE_HOST_CLOSED','PROVIDER_QUOTA','SESSION_LIMIT')) {
+        $observation = "$Attempt`n$LaunchId`n$signature`n$($transcript.Length)"
+        $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($observation))).ToLowerInvariant()
+        if ($digest -ceq $Request) { return }
+      }
+      throw 'unbound request identity'
+    }
+  } catch { throw 'NEXT_WORK_RELAUNCH_UNBOUND' }
+}
+
+function Resolve-NextWorkUnavailableSelection {
+  param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$RuntimeRoot,
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+
+  try {
+    $logs = Join-Path $RuntimeRoot 'logs'
+    $file = Get-NextWorkLocalFile $logs $Path
+    if ($file.Name -cnotmatch '\Anext-work-[0-9]{8}T[0-9]{13}Z\.stderr\z') { throw 'capture name' }
+    $receiptPath = [IO.Path]::ChangeExtension($file.FullName, '.failure.json')
+    $receipt = Get-NextWorkLocalFile $logs $receiptPath
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $capture = ConvertFrom-DispatchClosedJson ($utf8.GetString((Read-NextWorkBoundedFile $receipt.FullName 4KB)))
+    if (-not (Test-NextWorkMembers $capture @('schemaVersion','observedAt','exitCode','stderrSha256')) -or
+        @($capture.PSObject.Properties).Count -ne 4 -or $capture.schemaVersion -isnot [string] -or
+        $capture.schemaVersion -cne 'next-work-producer-failure/v1' -or
+        -not (Test-DispatchUtcRoundTripIdentity $capture.observedAt) -or
+        -not (Test-DispatchJsonInteger $capture.exitCode) -or $capture.exitCode -eq 0 -or
+        $capture.stderrSha256 -isnot [string] -or $capture.stderrSha256 -cnotmatch '\A[a-f0-9]{64}\z') {
+      throw 'invalid producer outcome'
+    }
+    $observedAt = [DateTimeOffset]$capture.observedAt
+    $startedAt = [DateTimeOffset]::ParseExact($file.Name.Substring(10,23), "yyyyMMdd'T'HHmmssfffffff'Z'",
+      [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal)
+    if ($observedAt -lt $startedAt -or $observedAt -gt $Now -or $Now - $startedAt -gt [TimeSpan]::FromMinutes(30) -or
+        $file.LastWriteTimeUtc -lt $startedAt.UtcDateTime -or $file.LastWriteTimeUtc -gt $observedAt.UtcDateTime) {
+      throw 'stale or unbound producer capture'
+    }
+    $bytes = Read-NextWorkBoundedFile $file.FullName 1MB -AllowEmpty
+    if ($capture.stderrSha256 -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()) {
+      throw 'unbound producer capture'
+    }
+    if ($utf8.GetString($bytes).Contains([char]0)) { throw 'invalid diagnostic encoding' }
   } catch { throw 'NEXT_WORK_INVALID' }
 
   [ordered]@{
     enforcement='unavailable'; laneClass=$null; action=$null; frontierRank=$null
     nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null
-    outOfOrderReason=$null; outOfOrderEvidence=$null
+    outOfOrderReason=$null; outOfOrderEvidence=$null; producerExitCode=$capture.exitCode
   }
 }
 
@@ -327,6 +421,77 @@ function Test-NextWorkCompleteConnection($Connection, [int]$Limit) {
     (Test-DispatchJsonInteger $Connection.totalCount 0) -and
     $Connection.nodes -is [array] -and $Connection.nodes.Count -eq $Connection.totalCount -and
     $Connection.totalCount -le $Limit
+}
+
+function Read-NextWorkTarget([int]$Issue) {
+  $query = @'
+query NextWorkTarget($number:Int!) {
+  repository(owner:"chase-sets", name:"chase-sets") {
+    nameWithOwner
+    issue(number:$number) {
+      number state
+      labels(first:100) { totalCount pageInfo { hasNextPage } nodes { name } }
+    }
+  }
+}
+'@
+  $lines = @(& gh api graphql --hostname github.com --method POST -f "query=$query" -F "number=$Issue" 2>$null)
+  if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1 -or $lines[0].Length -gt 64KB) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  ConvertFrom-DispatchClosedJson $lines[0]
+}
+
+function Get-NextWorkTargetLabels([int]$Issue, [scriptblock]$ReadTarget) {
+  try { $response = & $ReadTarget $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  $repo = $response.data.repository
+  $target = $repo.issue
+  if ($response -isnot [pscustomobject] -or $response.PSObject.Properties['errors'] -or
+      $repo.nameWithOwner -isnot [string] -or $repo.nameWithOwner -cne 'chase-sets/chase-sets' -or
+      -not (Test-DispatchJsonInteger $target.number 1) -or $target.number -ne $Issue -or
+      $target.state -isnot [string] -or $target.state -cne 'OPEN' -or
+      -not (Test-NextWorkCompleteConnection $target.labels 100)) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($label in $target.labels.nodes) {
+    if ($label.name -isnot [string] -or -not $label.name.Length -or -not $names.Add($label.name)) {
+      throw 'NEXT_WORK_OVERRIDE_INVALID'
+    }
+  }
+  if ($names.Contains('dispatch:platform') -or $names.Contains('dispatch:platform-return')) {
+    throw 'NEXT_WORK_OVERRIDE_INVALID'
+  }
+  return ,$names
+}
+
+function Assert-NextWorkOpenBreaker([int]$Issue, [string]$Path, [DateTimeOffset]$Now) {
+  try {
+    Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -DisableNameChecking
+    $history = Read-ExactHeadReviewHistory -Path $Path
+  } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  if ($history.complete -isnot [bool] -or -not $history.complete -or $history.rows -isnot [array]) {
+    throw 'NEXT_WORK_OVERRIDE_INVALID'
+  }
+  # A clear closes only the same pipeline (issue, PR) key. This dispatch
+  # exception is not permission to operate or clear the landing breaker.
+  $latest = @{}
+  foreach ($entry in $history.rows) {
+    $row = $entry.value
+    if ($row.kind -cnotin @('breaker-open','breaker-clear')) { continue }
+    $scope = if ($row.PSObject.Properties['breakerScope']) { $row.breakerScope } else { 'pipeline' }
+    if ($scope -isnot [string] -or $scope -cnotin @('pipeline','artifact') -or
+        ($row.PSObject.Properties['issue'] -and -not (Test-DispatchJsonInteger $row.issue 1))) {
+      throw 'NEXT_WORK_OVERRIDE_INVALID'
+    }
+    if ($scope -cne 'pipeline' -or $row.issue -ne $Issue) { continue }
+    $instant = [DateTimeOffset]::MinValue
+    if ($row.ts -isnot [string] -or $row.ts -cnotmatch '\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\z' -or
+        -not [DateTimeOffset]::TryParse($row.ts, [ref]$instant) -or $instant -gt $Now -or
+        ($row.PSObject.Properties['pr'] -and -not (Test-DispatchJsonInteger $row.pr 1))) {
+      throw 'NEXT_WORK_OVERRIDE_INVALID'
+    }
+    $key = [string]$row.pr
+    if ($latest.ContainsKey($key) -and $latest[$key].At -gt $instant) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+    $latest[$key] = @{ At=$instant; Kind=$row.kind }
+  }
+  if (-not @($latest.Values | Where-Object { $_.Kind -ceq 'breaker-open' }).Count) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
 }
 
 function Assert-NextWorkProductUnblock([int]$Issue, [string]$Evidence, [scriptblock]$ReadBlocking) {
@@ -377,13 +542,15 @@ function Assert-NextWorkProductUnblock([int]$Issue, [string]$Evidence, [scriptbl
 }
 
 function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [string]$Reason, [string]$Evidence,
-    [scriptblock]$ReadToddComment, [scriptblock]$ReadBlocking) {
-  if (-not $Order.RequiresReason) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+    [scriptblock]$ReadToddComment, [scriptblock]$ReadBlocking, [scriptblock]$ReadTarget,
+    [string]$HistoryPath, [DateTimeOffset]$Now) {
+  if (-not $Order.RequiresReason -and $Reason -cne 'not-dispatchable') { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  $labels = if (-not $Order.LaneClass -or $Reason -ceq 'breaker-repair') { ,(Get-NextWorkTargetLabels $Issue $ReadTarget) }
   switch -CaseSensitive ($Reason) {
     'footprint-conflict' {
       # The host observes the conflict; every cited issue must still belong
       # to a live implementation lane in the same authoritative census.
-      if ($Order.SkippedAbove.Count -eq 0 -or $Evidence -cnotmatch '\A[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9})*\z') {
+      if ($Evidence -cnotmatch '\A[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9})*\z') {
         throw 'NEXT_WORK_OVERRIDE_INVALID'
       }
       $owned = [Collections.Generic.HashSet[int]]::new()
@@ -399,8 +566,32 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
       }
       break
     }
+    'breaker-repair' {
+      if ($Evidence -cne [string]$Issue) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+      Assert-NextWorkOpenBreaker $Issue $HistoryPath $Now
+      break
+    }
+    'not-dispatchable' {
+      # The current producer removes proven structural failures from the
+      # actionable set. A receipt can explain that exclusion, not bypass an
+      # unresolved readiness check or any other still-actionable candidate.
+      if (-not $Order.LaneClass -or $Order.Action -ceq 'pr-open' -or $Order.SkippedAbove.Count -ne 0 -or
+          $Evidence -cnotmatch '\A[1-9][0-9]{0,9}:STRUCTURAL_NOT_READY(?:,[1-9][0-9]{0,9}:STRUCTURAL_NOT_READY)*\z') {
+        throw 'NEXT_WORK_OVERRIDE_INVALID'
+      }
+      $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      foreach ($pair in $Evidence.Split(',')) {
+        $number, $code = $pair.Split(':')
+        if (-not $seen.Add($number) -or $Order.NotDispatchableAbove[$number] -cne $code) {
+          throw 'NEXT_WORK_OVERRIDE_INVALID'
+        }
+      }
+      break
+    }
     'p0-emergency' {
-      if ($Evidence -cne [string]$Issue -or -not (Test-DispatchJsonInteger $Order.Priority 0) -or $Order.Priority -ne 0) {
+      $p0 = if ($Order.LaneClass) { (Test-DispatchJsonInteger $Order.Priority 0) -and $Order.Priority -eq 0 }
+      else { $labels.Contains('priority:p0') }
+      if ($Evidence -cne [string]$Issue -or -not $p0) {
         throw 'NEXT_WORK_OVERRIDE_INVALID'
       }
       break
@@ -409,8 +600,7 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
       $link = [regex]::Match($Evidence, '\Ahttps://github\.com/chase-sets/chase-sets/issues/([1-9][0-9]{0,9})#issuecomment-([1-9][0-9]{0,18})\z')
       $sourceIssue = 0
       $commentId = 0L
-      # Unranked issues lack even the fresh frontier's ownership/action check.
-      if (-not $Order.LaneClass -or -not $link.Success -or
+      if (-not $link.Success -or
           -not [int]::TryParse($link.Groups[1].Value, [ref]$sourceIssue) -or
           -not [long]::TryParse($link.Groups[2].Value, [ref]$commentId)) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
       try { $comment = & $ReadToddComment $commentId $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
@@ -425,7 +615,9 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
       break
     }
     'unblocks-product' {
-      if ($Order.LaneClass -cne 'ops') { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+      if ($Order.LaneClass -cne 'ops' -and ($Order.LaneClass -or -not $labels.Contains('kind:ops'))) {
+        throw 'NEXT_WORK_OVERRIDE_INVALID'
+      }
       Assert-NextWorkProductUnblock $Issue $Evidence $ReadBlocking
       break
     }
@@ -443,16 +635,18 @@ function Resolve-NextWorkDispatchSelection {
     [string]$OutOfOrderReason,
     [string]$OutOfOrderEvidence,
     [scriptblock]$ReadToddComment = ${function:Read-NextWorkToddComment},
-    [scriptblock]$ReadBlocking = ${function:Read-NextWorkBlocking}
+    [scriptblock]$ReadBlocking = ${function:Read-NextWorkBlocking},
+    [scriptblock]$ReadTarget = ${function:Read-NextWorkTarget}
   )
 
   $overrideRequested = $PSBoundParameters.ContainsKey('OutOfOrderReason') -or $PSBoundParameters.ContainsKey('OutOfOrderEvidence')
   if ($overrideRequested -and
-      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named','unblocks-product') -or
+      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named','unblocks-product','breaker-repair','not-dispatchable') -or
        [string]::IsNullOrWhiteSpace($OutOfOrderEvidence) -or $OutOfOrderEvidence.Length -gt 4096)) {
     throw 'NEXT_WORK_OVERRIDE_INVALID'
   }
-  $bytes = Read-NextWorkBoundedFile $Path 16MB
+  $file = Get-NextWorkLocalFile (Join-Path (Split-Path -Parent $HistoryPath) 'logs') $Path
+  $bytes = Read-NextWorkBoundedFile $file.FullName 16MB
   $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
 
   try { $census = & $ReadCensus } catch { throw 'NEXT_WORK_CENSUS_INCOMPLETE' }
@@ -460,9 +654,12 @@ function Resolve-NextWorkDispatchSelection {
   $labels = @($census.activeLanes | ForEach-Object { $_.label })
   $rows = @(Read-NextWorkRoutingRows -Path $HistoryPath -LiveLabels $labels)
   $mapped = Get-NextWorkCoveredIssues $census $rows $true
+  foreach ($lane in $mapped.ActiveLanes) {
+    if ($lane.LaneRole -ceq 'implementation' -and $lane.Issue -eq $Issue) { throw 'NEXT_WORK_TARGET_ALREADY_ACTIVE' }
+  }
   $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
   if ($overrideRequested) {
-    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment $ReadBlocking
+    Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment $ReadBlocking $ReadTarget $HistoryPath $Now
   } elseif ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
 
   [ordered]@{
@@ -473,4 +670,4 @@ function Resolve-NextWorkDispatchSelection {
   }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection,Test-NextWorkControllerCheckout
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection,Test-NextWorkControllerCheckout,Assert-NextWorkWatchdogRelaunch

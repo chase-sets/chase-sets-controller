@@ -117,16 +117,14 @@ function Get-DispatchBlockingDiagnostics($Ownership) {
 
 # The projection proves only membership of the one canonical platform repository,
 # never process capabilities, ownership transfer, or vacancy for other consumers.
+function Get-DispatchFleetCensusDeadlineMs { return 60000 }
+
 function Invoke-ProductCensusEvaluation([scriptblock]$Evaluate, [int]$DeadlineMs = 5000) {
   # Exactly one fresh evaluation, only for the closed Git-deadline outcome.
-  # Keep the original 5000 ms bound per evaluation (10000 ms total metered
-  # proof allowance); a smaller caller deadline stays smaller. No load guess,
-  # per-record reset, cached anchors, or authority failure earns extra time.
-  # Two-seat baseline Git segments were 1615/2325 ms (13/14 calls), not a
-  # measured p95. Retain that original bound instead of inventing a load
-  # threshold; only an observed deadline earns the second evaluation.
+  # The default remains 5000 ms. An explicit fleet caller can use the same
+  # bounded budget as pacing. No per-record reset or cached anchors.
   for ($evaluation = 0; $evaluation -lt 2; $evaluation++) {
-    $budget = @{ watch=[Diagnostics.Stopwatch]::new(); deadline=[Math]::Min(5000, $DeadlineMs) }
+    $budget = @{ watch=[Diagnostics.Stopwatch]::new(); deadline=[Math]::Min((Get-DispatchFleetCensusDeadlineMs), $DeadlineMs) }
     try { return & $Evaluate $budget }
     catch {
       if ($_.Exception.Message -cne 'git-deadline' -or $evaluation -eq 1) { throw }

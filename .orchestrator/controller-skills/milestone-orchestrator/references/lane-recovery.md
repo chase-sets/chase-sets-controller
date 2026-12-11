@@ -43,8 +43,19 @@ outputs under the product container's `.orchestrator/logs`. From the container:
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
 $frontier = ".orchestrator/logs/next-work-$stamp.json"
 $diagnostics = ".orchestrator/logs/next-work-$stamp.stderr"
-node ./main/scripts/next-work.mjs --json $frontier 2> $diagnostics
+$failure = ".orchestrator/logs/next-work-$stamp.failure.json"
+New-Item -ItemType File -Path $diagnostics -ErrorAction Stop | Out-Null
+& (Get-Command node -CommandType Application -ErrorAction Stop).Source ./main/scripts/next-work.mjs --json $frontier 2>> $diagnostics
 $producerExit = $LASTEXITCODE
+if ($producerExit -ne 0) {
+  $observedAt = [DateTime]::UtcNow.ToString('o')
+  @{
+    schemaVersion = 'next-work-producer-failure/v1'
+    observedAt = $observedAt
+    exitCode = $producerExit
+    stderrSha256 = (Get-FileHash -LiteralPath $diagnostics -Algorithm SHA256).Hash.ToLowerInvariant()
+  } | ConvertTo-Json -Compress | Set-Content -LiteralPath $failure -Encoding utf8NoBOM -ErrorAction Stop
+}
 ```
 
 The producer reads the live platform labels. Do not pass `--exclude-milestone`:
@@ -56,16 +67,23 @@ cycle. Request readiness for higher `readiness-check` entries before moving
 below them; `pr-open` repairs need not wait behind uncovered implementation.
 Use the next fresh frontier after readiness changes. A current structural
 failure is `planning-repair` and no longer blocks lower implementation by rank.
+If citing the exclusion, use `-OutOfOrderReason not-dispatchable` with comma-separated
+`<issue>:STRUCTURAL_NOT_READY` pairs for those higher-ranked entries only.
 Missing, stale or unknown readiness remains `readiness-check`: do not edit the
 artifact or claim `not-dispatchable` to skip it.
 Refresh after 30 minutes. Missing, malformed or stale output after exit zero
 is not an outage and cannot activate the fallback.
 
-Only an observed nonzero producer exit and its nonempty captured stderr are
-grounds to pass `-NextWorkUnavailable` instead. File the matched controller
+Only an observed nonzero producer exit with its exact paired failure receipt
+allows `-NextWorkUnavailable <stderr path>` instead. Empty stderr is valid for
+a recorded failure. The launcher checks the local pair, its age and hash,
+and logs `producerExitCode` only, not stderr. File the matched controller
 ops repair that cycle (bounded symptom and exit code, no raw stderr). Use this
 fallback only for otherwise qualified work; quota, readiness, ownership and
 safety still bind. Do not reuse stderr from a prior run or fabricate evidence.
+A `breaker-repair` override names the dispatch target as the issue carrying
+an open canonical pipeline breaker. An issue missing from the frontier must
+still be natively open, product-owned and supported by its named exception.
 Planning, integration, resume and watchdog relaunch do not consume the frontier.
 Leave the adjacent selection receipt to the runtime; never log it separately.
 

@@ -65,7 +65,30 @@ function Test-NextWorkSelectionPair {
   $planningRows = @(Get-Content -LiteralPath $pairPath -Tail 2 | ForEach-Object { $_ | ConvertFrom-Json -DateKind String })
   Assert-Log ($planningRows[0].kind -ceq 'dispatch' -and $planningRows[1].enforcement -ceq 'exempt:planning' -and
     $null -eq $planningRows[1].issue -and $null -eq $planningRows[1].skippedAbove) 'planning exemption has an adjacent row and explicit nulls'
+  $structural = $sample.Clone(); $structural.skippedAbove=@(); $structural.outOfOrderReason='not-dispatchable'
+  $structural.outOfOrderEvidence='90:STRUCTURAL_NOT_READY'
+  $routeArgs.NextWorkSelection=$structural|ConvertTo-Json -Compress
+  & $logger @routeArgs | Out-Null
+  $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
+  Assert-Log ($recorded.outOfOrderReason -ceq 'not-dispatchable' -and $recorded.skippedAbove.Count -eq 0) 'structural exclusion is not an actionable skip'
+  $unavailable = $planningSelection.Clone(); $unavailable.enforcement='unavailable'; $unavailable.producerExitCode=17
+  $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
+  & $logger @routeArgs | Out-Null
+  $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
+  Assert-Log ($recorded.enforcement -ceq 'unavailable' -and $recorded.producerExitCode -eq 17 -and
+    $null -eq $recorded.outOfOrderEvidence) 'unavailable receipt records exit only'
   $before = (Get-FileHash -LiteralPath $pairPath).Hash
+  foreach ($code in @(0,'17',$null)) {
+    $unavailable.producerExitCode=$code
+    $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
+    Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  }
+  $unavailable.Remove('producerExitCode')
+  $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  $structural.skippedAbove=@(89)
+  $routeArgs.NextWorkSelection=$structural|ConvertTo-Json -Compress
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
   foreach ($edit in @(@{untrustedExtra='value'}, @{frontierRank='2'}, @{skippedAbove=90}, @{skippedAbove=@(123)},
       @{outOfOrderEvidence=$null}, @{enforcement='enfor'+[char]0x00ad+'ced'}, @{nextWorkSha256='unbound'},
       @{frontierRank=1;skippedAbove=@()}, @{action='pr-open'})) {
@@ -79,7 +102,7 @@ function Test-NextWorkSelectionPair {
   Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
   Assert-Refused { & $logger -Log dispatch -Kind next-work-selection -OutFile $pairPath -NoBoard | Out-Null } 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
   Assert-Log ((Get-FileHash -LiteralPath $pairPath).Hash -ceq $before) 'refused selections leave both rows unwritten'
-  Write-Output 'PASS next-work selection: exact adjacent routing pair, null planning evidence, twelve zero-append refusals'
+  Write-Output 'PASS next-work selection: exact adjacent routing pairs and zero-append refusal controls'
 }
 function Test-StrictControllerWriter {
   Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Force -DisableNameChecking

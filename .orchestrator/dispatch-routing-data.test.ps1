@@ -258,10 +258,13 @@ function Test-CapacityCases([string]$Name) {
     }
     'capacity-exemptions' {
       # Row 0, relaunches and launch resumes stay exempt before the forecast is read.
-      foreach($extra in @(@{LaneRole='review';Row=0},@{LaneRole='planning';Row=0},@{WatchdogRelaunchCount=1},@{ResumeOfLaunchId=[guid]::NewGuid().ToString()})) {
+      foreach($extra in @(@{LaneRole='review';Row=0},@{LaneRole='planning';Row=0})) {
         $args=$explicit.Clone();foreach($key in $extra.Keys){$args[$key]=$extra[$key]}
         Assert-Unchanged (Plan $args) 'not-evaluated'
       }
+      Refuses ($explicit + @{WatchdogRelaunchCount=1}) 'NEXT_WORK_RELAUNCH_UNBOUND'
+      $unbound=$explicit + @{ResumeOfLaunchId=[guid]::NewGuid().ToString()}
+      Assert-True ((Plan $unbound).capacityForecastStatus -ceq 'in-force') 'a bare prior launch ID did not earn an exemption'
       # Planning and review lanes are eligible; without a bound issue or a named review artifact their history is unknown and the skip grants nothing.
       foreach($extra in @(@{LaneRole='review';Row=11},@{LaneRole='planning';Row=8},@{LaneRole='review';Row=11;Issue=900001})) {
         $args=$explicit.Clone();foreach($key in $extra.Keys){$args[$key]=$extra[$key]}
@@ -273,13 +276,26 @@ function Test-CapacityCases([string]$Name) {
       $p=Plan @{Harness='claude';Model='claude-opus-5-5';Effort='medium';Placement='override-Todd'}
       Assert-True ($p.harness -ceq 'claude' -and $p.routing.model -ceq 'claude-opus-5-5' -and $p.capacityForecastStatus -ceq 'in-force' -and
         $null -eq $p.capacityFlip -and $null -eq $p.capacityFlipSkip) 'already-Claude selection is not flipped'
-      $label='synthetic-capacity-resume';$request='a'*64;$ackPath=Join-Path $runtime "dispatch-start-$request.json"
+      $source='synthetic-capacity-prior';$label="$source.wd1.aabb0011";$priorId=[guid]::NewGuid().ToString()
+      $priorTranscript=Join-Path $runtime "$source.jsonl"
+      [IO.File]::WriteAllText($priorTranscript,'{}')
+      Write-Json (Join-Path $runtime "watchdog-lane-$source.json") @{
+        schemaVersion='watchdog-lane/v2';label=$source;laneRole='implementation';launchId=$priorId
+        attemptId='synthetic-resume';relaunchCount=0;worktree=$repo;state='exited';exitCode=1
+        partialReportPath=$priorTranscript;ownershipRecordPath=(Join-Path $runtime "dispatch-launch-$priorId.json")
+      }
+      $observation="synthetic-resume`n$priorId`nOWNER_DEAD`n2"
+      $request=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($observation))).ToLowerInvariant()
+      $ackPath=Join-Path $runtime "dispatch-start-$request.json"
       & $LauncherPath -Harness codex -Model gpt-6.1-sol -Effort high -Placement provisional -Row 4 -LaneRole implementation `
-        -WatchdogRelaunchCount 1 -SemanticAttemptId synthetic-resume -StartRequestIdentity $request -StartAcknowledgementPath $ackPath `
+        -WatchdogRelaunchCount 1 -ResumeOfLaunchId $priorId -SemanticAttemptId synthetic-resume -StartRequestIdentity $request -StartAcknowledgementPath $ackPath `
         -PromptFile $prompt -Worktree $repo -Label $label -ExecutablePath (Join-Path $PSHOME 'pwsh.exe') `
         -TestRuntimeRoot $runtime -TestTempRoot $providerTemp -TestArgumentList @('-NoProfile','-NonInteractive','-Command','Write-Output SYNTHETIC_CAPACITY_RESUME') | Out-Null
       $ack=Get-Content $ackPath -Raw|ConvertFrom-Json -DateKind String
       $record=Get-Content (Join-Path $runtime 'dispatch-log.jsonl') -Tail 1|ConvertFrom-Json -DateKind String
+      $selection=$record
+      $record=Get-Content (Join-Path $runtime 'dispatch-log.jsonl') -Tail 2|Select-Object -First 1|ConvertFrom-Json -DateKind String
+      Assert-True ($selection.enforcement -ceq 'exempt:relaunch' -and $selection.attemptId -ceq $record.attemptId) 'bound relaunch receipt was not adjacent'
       Assert-True ($ack.harness -ceq 'codex' -and $ack.model -ceq 'gpt-6.1-sol' -and $ack.effort -ceq 'high' -and
         $record.capacityForecastStatus -ceq 'not-evaluated' -and $record.attemptId -ceq 'synthetic-resume') 'relaunch acknowledgement matches unchanged route and semantic attempt'
       Write-Output 'PASS capacity role/row/relaunch exemptions'

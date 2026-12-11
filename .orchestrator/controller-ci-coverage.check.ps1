@@ -29,6 +29,12 @@ $conservationRetirements=@{
     'CommandAst:Assert-True ($null -ne (Plan @{Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional'';Row=6}).capacityFlip) ''row 6 from Sol flips to its own Claude slot''',
     'BinaryExpressionAst:$null -ne (Plan @{Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional'';Row=6}).capacityFlip',
     'CommandAst:Plan @{Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional'';Row=6}',
+    # #134: replace the arbitrary watchdog request with a retained launch and transcript-bound request.
+    'BinaryExpressionAst:''a''*64',
+    ('CommandAst:& $LauncherPath -Harness codex -Model gpt-6.1-sol -Effort high -Placement provisional -Row 4 -LaneRole implementation `' + "`n" +
+      '        -WatchdogRelaunchCount 1 -SemanticAttemptId synthetic-resume -StartRequestIdentity $request -StartAcknowledgementPath $ackPath `' + "`n" +
+      '        -PromptFile $prompt -Worktree $repo -Label $label -ExecutablePath (Join-Path $PSHOME ''pwsh.exe'') `' + "`n" +
+      '        -TestRuntimeRoot $runtime -TestTempRoot $providerTemp -TestArgumentList @(''-NoProfile'',''-NonInteractive'',''-Command'',''Write-Output SYNTHETIC_CAPACITY_RESUME'')'),
     # #244: two capacity mutant seams retarget the decision-aware review line in routing-data.ps1 (d0c63bb).
     'HashtableAst:@{name=''code-exclusion-dropped'';file=''routing-data.ps1'';case=''capacity-roles'';old="    if (`$role -ceq ''implementation'') { return ''code'' }`n    if (`$role -ceq ''planning'') { return ''brief'' }`n    if (`$role -ceq ''review'') { return `$null }";new="    if (`$role -ceq ''implementation'') { return `$null }`n    if (`$role -ceq ''planning'') { return ''brief'' }`n    if (`$role -ceq ''review'') { return `$null }"}',
     'HashtableAst:@{name=''brief-authors-merged'';file=''routing-data.ps1'';case=''capacity-roles'';old="    if (`$role -ceq ''planning'') { return ''brief'' }`n    if (`$role -ceq ''review'') { return `$null }";new="    if (`$role -ceq ''planning'') { return ''code'' }`n    if (`$role -ceq ''review'') { return `$null }"}'
@@ -327,7 +333,9 @@ $dispatchAssertionMoves=[ordered]@{
 }
 # The unscoped review block retains its 15 replacements, adds seven paced-route controls
 # and 15 product-review work-advice controls (#295).
-$dispatchAssertionParts=@{'unscoped'=142;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
+# #134 binds ranked and unavailable selection, the strict census budget and
+# product-side issue/relaunch refusals in the existing dispatch foundation.
+$dispatchAssertionParts=@{'unscoped'=142;'dispatch-foundation'=23;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline

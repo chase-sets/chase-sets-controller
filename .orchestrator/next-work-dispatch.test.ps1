@@ -165,10 +165,44 @@ Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Read-NextWorkRoutingRows -Path $l
 Assert-NextWork (@(Read-NextWorkRoutingRows -Path $ledger -LiveLabels @()).Count -eq 0) 'No live labels should need no history read'
 Write-Output 'next-work routing ledger checks passed'
 
-$frontier = [IO.Path]::GetTempFileName()
+$runtime = Join-Path ([IO.Path]::GetTempPath()) ('next-work-candidate-' + [guid]::NewGuid().ToString('N'))
+$logs = Join-Path $runtime 'logs'
+[void][IO.Directory]::CreateDirectory($logs)
+$frontier = Join-Path $logs 'frontier.json'
+$ledger = Join-Path $runtime 'dispatch-log.jsonl'
+$stderr = Join-Path $logs 'next-work-20261204T2229000000000Z.stderr'
+$failure = [IO.Path]::ChangeExtension($stderr,'.failure.json')
+$linkedRuntime = Join-Path $runtime 'linked-runtime'
+$linkedLogs = Join-Path $linkedRuntime 'logs'
 try {
+  [IO.File]::WriteAllBytes($stderr,[byte[]]::new(0))
+  [IO.File]::SetLastWriteTimeUtc($stderr, $now.AddSeconds(-40).UtcDateTime)
+  $capture=@{schemaVersion='next-work-producer-failure/v1';observedAt=$now.AddSeconds(-39).UtcDateTime.ToString('o');
+    exitCode=9;stderrSha256=(Get-FileHash -LiteralPath $stderr).Hash.ToLowerInvariant()}
+  $failureArgs=@{Path=$stderr;RuntimeRoot=$runtime;Now=$now}
+  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @failureArgs }
+  [IO.File]::WriteAllText($failure,($capture | ConvertTo-Json -Compress))
+  $unavailable = Resolve-NextWorkUnavailableSelection @failureArgs
+  Assert-NextWork ($unavailable.enforcement -ceq 'unavailable' -and $unavailable.producerExitCode -eq 9 -and
+    $null -eq $unavailable.outOfOrderEvidence) 'empty stderr with observed nonzero exit did not qualify'
+  foreach ($edit in @(@{exitCode=0},@{exitCode='9'},@{observedAt=$now.AddSeconds(1).UtcDateTime.ToString('o')},@{stderrSha256=('f'*64)})) {
+    $changed=$capture.Clone()
+    foreach ($key in $edit.Keys) { $changed[$key]=$edit[$key] }
+    [IO.File]::WriteAllText($failure,($changed | ConvertTo-Json -Compress))
+    Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @failureArgs }
+  }
+  [IO.File]::WriteAllText($failure,($capture | ConvertTo-Json -Compress))
+  $oldFailure=$failureArgs.Clone(); $oldFailure.Now=$now.AddMinutes(30)
+  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @oldFailure }
+  [void][IO.Directory]::CreateDirectory($linkedRuntime)
+  if ($IsWindows) { [void](New-Item -Path $linkedLogs -ItemType Junction -Target $logs) }
+  else { [void][IO.Directory]::CreateSymbolicLink($linkedLogs,$logs) }
+  $linked=$failureArgs.Clone();$linked.RuntimeRoot=$linkedRuntime;$linked.Path=Join-Path $linkedLogs ([IO.Path]::GetFileName($stderr))
+  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @linked }
+  Write-Output 'next-work unavailable checks: exact nonzero exit, matching empty stderr, freshness, no reparse'
   [IO.File]::WriteAllBytes($frontier, $fixtureBytes)
-  $inputs = @{Path=$frontier;HistoryPath=$ledger;Now=$now;ReadCensus={ New-Census @() }}
+  $inputs = @{Path=$frontier;HistoryPath=$ledger;Now=$now;ReadCensus={ New-Census @() };
+    ReadTarget={ throw 'no synthetic native target supplied' }}
   $admitted = Resolve-NextWorkDispatchSelection @inputs -Issue 11
   Assert-NextWork ($admitted.enforcement -ceq 'enforced' -and $admitted.frontierRank -eq 1 -and
     $admitted.nextWorkSha256 -ceq $artifact.Sha256 -and $admitted.skippedAbove.Count -eq 0) 'top result did not bind the supplied artifact'
@@ -198,6 +232,20 @@ try {
   $readyBelowRepair = Resolve-NextWorkDispatchSelection @inputs -Issue 13
   Assert-NextWork ($readyBelowRepair.enforcement -ceq 'enforced' -and $readyBelowRepair.frontierRank -eq 3 -and
     $readyBelowRepair.skippedAbove.Count -eq 0 -and $null -eq $readyBelowRepair.outOfOrderReason) 'structural planning repair blocked or overrode the next implementation'
+  $excluded = Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason not-dispatchable -OutOfOrderEvidence '11:STRUCTURAL_NOT_READY'
+  Assert-NextWork ($excluded.outOfOrderReason -ceq 'not-dispatchable' -and $excluded.outOfOrderEvidence -ceq '11:STRUCTURAL_NOT_READY' -and
+    $excluded.skippedAbove.Count -eq 0) 'proven structural exclusion was not reported'
+  foreach ($wrong in @('12:STRUCTURAL_NOT_READY','11:STRUCTURAL_NOT_READY,11:STRUCTURAL_NOT_READY','11:UNKNOWN')) {
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+      Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason not-dispatchable -OutOfOrderEvidence $wrong
+    }
+  }
+  $readinessFrontier.classes.product[1].action = 'readiness-check'
+  $readinessFrontier.classes.product[1].readiness = 'unknown'
+  [IO.File]::WriteAllText($frontier, ($readinessFrontier | ConvertTo-Json -Depth 9), $encoding)
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason not-dispatchable -OutOfOrderEvidence '11:STRUCTURAL_NOT_READY'
+  }
   $opsFrontier = New-Fixture
   $opsFrontier.classes.ops += @{issue=22; rank=2; laneClass='ops'; action='implement'; unlockCount=1}
   [IO.File]::WriteAllText($frontier, ($opsFrontier | ConvertTo-Json -Depth 9), $encoding)
@@ -309,6 +357,56 @@ try {
   Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 13 }
   $toddInputs.OutOfOrderEvidence=$commentUrl
   Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 98 }
+  $target = [pscustomobject]@{ number=98; state='OPEN'; labels=[pscustomobject]@{
+    totalCount=1; pageInfo=[pscustomobject]@{hasNextPage=$false}; nodes=@([pscustomobject]@{name='priority:p0'})
+  }}
+  $targetReader = { param($number) if ($target.number -ne $number) { throw 'wrong target' }
+    [pscustomobject]@{data=[pscustomobject]@{repository=[pscustomobject]@{nameWithOwner='chase-sets/chase-sets';issue=$target}}}
+  }
+  $toddInputs.ReadTarget = $targetReader
+  $toddInputs.ReadToddComment = { param($id,$issue) if ($id -ne $commentId -or $issue -ne 98) { throw 'wrong target' }
+    [pscustomobject]@{ id=$commentId;html_url=$commentUrl;issue_url='https://api.github.com/repos/chase-sets/chase-sets/issues/80';
+      login='todd-skelton';kind='User';targetNamed=$true }
+  }
+  $classless = Resolve-NextWorkDispatchSelection @toddInputs -Issue 98
+  Assert-NextWork ($null -eq $classless.laneClass -and $classless.outOfOrderReason -ceq 'todd-named') 'verified Todd naming did not admit an open classless issue'
+  $classlessInputs = $inputs.Clone(); $classlessInputs.ReadTarget = $targetReader
+  $classless = Resolve-NextWorkDispatchSelection @classlessInputs -Issue 98 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '98'
+  Assert-NextWork ($null -eq $classless.laneClass -and $classless.outOfOrderReason -ceq 'p0-emergency') 'native P0 label did not admit an open classless issue'
+  foreach ($hold in @('dispatch:platform','dispatch:platform-return')) {
+    $target.labels.nodes[0].name = $hold
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 98 }
+  }
+  $target.labels.nodes[0].name = 'kind:product'
+  $target.state = 'CLOSED'
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 98 }
+  $target.state = 'OPEN'
+  $breakerInputs = $classlessInputs.Clone(); $target.number = 13
+  $breaker = [pscustomobject]@{kind='breaker-open';breakerScope='pipeline';issue=13;pr=50;ts='2026-12-04T22:20:00Z'}
+  $clear = [pscustomobject]@{kind='breaker-clear';breakerScope='pipeline';issue=13;pr=51;ts='2026-12-04T22:25:00Z'}
+  $writeBreaker = {
+    [IO.File]::WriteAllLines($ledger,[string[]]@(($breaker | ConvertTo-Json -Compress),($clear | ConvertTo-Json -Compress)),$encoding)
+  }
+  & $writeBreaker
+  $repair = Resolve-NextWorkDispatchSelection @breakerInputs -Issue 13 -OutOfOrderReason breaker-repair -OutOfOrderEvidence '13'
+  Assert-NextWork ($repair.outOfOrderEvidence -ceq '13' -and $repair.skippedAbove[0] -eq 11) 'an unrelated clear closed the exact live repair'
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @breakerInputs -Issue 13 -OutOfOrderReason breaker-repair -OutOfOrderEvidence '12'
+  }
+  $clear.pr = 50
+  & $writeBreaker
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @breakerInputs -Issue 13 -OutOfOrderReason breaker-repair -OutOfOrderEvidence '13'
+  }
+  $breaker.breakerScope = 'artifact'
+  & $writeBreaker
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @breakerInputs -Issue 13 -OutOfOrderReason breaker-repair -OutOfOrderEvidence '13'
+  }
+  [IO.File]::AppendAllText($ledger,'{"kind":',$encoding)
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
+    Resolve-NextWorkDispatchSelection @breakerInputs -Issue 13 -OutOfOrderReason breaker-repair -OutOfOrderEvidence '13'
+  }
   [IO.File]::WriteAllText($frontier,($overrideFrontier | ConvertTo-Json -Depth 9).Replace('"priority"','"Priority"'),$encoding)
   Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' {
     Resolve-NextWorkDispatchSelection @inputs -Issue 13 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '13'
@@ -345,13 +443,30 @@ try {
   [IO.File]::WriteAllText($ledger, (($original | ConvertTo-Json -Compress) + "`n"), $encoding)
   $coveredLower = Resolve-NextWorkDispatchSelection @inputs -Issue 13
   Assert-NextWork ($coveredLower.frontierRank -eq 3 -and $coveredLower.skippedAbove.Count -eq 0) 'exact covered owner did not unblock the next item'
+  Assert-Refuses 'NEXT_WORK_TARGET_ALREADY_ACTIVE' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
+  $otherWorktree = New-RoutingRow 'other-seat-pr' 'other-seat-attempt' 12 'implementation' 'other-seat'
+  $otherWorktree.worktree = 'C:/test/other-seat'
+  [IO.File]::AppendAllText($ledger, (($otherWorktree | ConvertTo-Json -Compress) + "`n"), $encoding)
+  $inputs.ReadCensus = { New-Census @((New-LiveOwner 'other-seat-pr' 'implementation' 'other-seat')) }
+  Assert-Refuses 'NEXT_WORK_TARGET_ALREADY_ACTIVE' { Resolve-NextWorkDispatchSelection @inputs -Issue 12 }
+  $outside = Join-Path $runtime 'outside-frontier.json'
+  [IO.File]::WriteAllBytes($outside, $fixtureBytes)
+  $outsideInputs = $inputs.Clone(); $outsideInputs.Path = $outside
+  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkDispatchSelection @outsideInputs -Issue 13 }
+  [IO.File]::Delete($outside)
   $inputs.Now = $now.AddMilliseconds(1)
   $inputs.ReadCensus = { throw 'must not read census after stale input' }
   Assert-Refuses 'NEXT_WORK_STALE' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
   [IO.File]::WriteAllBytes($frontier, [byte[]]::new(16MB + 1))
   Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
 } finally {
+  if ([IO.Directory]::Exists($linkedLogs)) { [IO.Directory]::Delete($linkedLogs) }
+  if ([IO.Directory]::Exists($linkedRuntime)) { [IO.Directory]::Delete($linkedRuntime) }
+  [IO.File]::Delete($failure)
+  [IO.File]::Delete($stderr)
   [IO.File]::Delete($ledger)
   [IO.File]::Delete($frontier)
+  [IO.Directory]::Delete($logs)
+  [IO.Directory]::Delete($runtime)
 }
 Write-Output 'next-work admission and receipt checks passed'

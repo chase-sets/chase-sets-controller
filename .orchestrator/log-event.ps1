@@ -1088,6 +1088,8 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
   $selectionFields = @('enforcement','laneClass','action','frontierRank','nextWorkGeneratedAt',
     'nextWorkSha256','skippedAbove','outOfOrderReason','outOfOrderEvidence')
   $selection = ConvertFrom-DispatchClosedJson $NextWorkSelection
+  $unavailable = $selection.enforcement -is [string] -and $selection.enforcement -ceq 'unavailable'
+  if ($unavailable) { $selectionFields += 'producerExitCode' }
   $names = [Collections.Generic.HashSet[string]]::new([string[]]$selectionFields, [StringComparer]::Ordinal)
   if ($selection -isnot [pscustomobject] -or -not $names.SetEquals([string[]]$selection.PSObject.Properties.Name) -or
       $selection.enforcement -isnot [string] -or
@@ -1116,8 +1118,11 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
       }
     }
     $requiresReason = -not $ranked -or ($selection.skippedAbove.Count -gt 0 -and $selection.action -cne 'pr-open')
+    $structuralExclusion = $ranked -and $selection.action -cne 'pr-open' -and $selection.skippedAbove.Count -eq 0 -and
+      $selection.outOfOrderReason -is [string] -and $selection.outOfOrderReason -ceq 'not-dispatchable'
     if ($null -ne $selection.outOfOrderReason) {
-      if (-not $requiresReason -or $selection.outOfOrderReason -isnot [string] -or
+      if ((-not $requiresReason -and -not $structuralExclusion) -or
+          ($selection.outOfOrderReason -ceq 'not-dispatchable' -and -not $structuralExclusion) -or $selection.outOfOrderReason -isnot [string] -or
           [Array]::IndexOf(@('footprint-conflict','breaker-repair','todd-named','not-dispatchable','unblocks-product','p0-emergency'), $selection.outOfOrderReason) -lt 0 -or
           $selection.outOfOrderEvidence -isnot [string] -or [string]::IsNullOrWhiteSpace($selection.outOfOrderEvidence) -or
           $selection.outOfOrderEvidence.Length -gt 4096 -or $selection.outOfOrderEvidence -match '[\x00-\x1f\x7f]') {
@@ -1125,10 +1130,11 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
       }
     } elseif ($requiresReason -or $null -ne $selection.outOfOrderEvidence) { throw 'NEXT_WORK_SELECTION_INVALID' }
   } else {
-    if ([string]::Equals($selection.enforcement, 'unavailable', 'Ordinal') -and -not (Test-DispatchJsonInteger $entry.issue 1)) {
+    if ($unavailable -and (-not (Test-DispatchJsonInteger $entry.issue 1) -or
+        -not (Test-DispatchJsonInteger $selection.producerExitCode) -or $selection.producerExitCode -eq 0)) {
       throw 'NEXT_WORK_SELECTION_INVALID'
     }
-    foreach ($name in $selectionFields | Where-Object { $_ -ne 'enforcement' }) {
+    foreach ($name in $selectionFields | Where-Object { $_ -cnotin @('enforcement','producerExitCode') }) {
       if ($null -ne $selection.$name) { throw 'NEXT_WORK_SELECTION_INVALID' }
     }
   }

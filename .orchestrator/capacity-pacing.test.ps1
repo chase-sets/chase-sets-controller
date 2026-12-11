@@ -97,12 +97,13 @@ function Test-LiveCensusBounds {
   }
   $source = [IO.File]::ReadAllText($reducer)
   if ($RemoveDeadline) {
-    $mutated = $source.Replace(' -DeadlineMs 60000','')
+    $mutated = $source.Replace(' -DeadlineMs (Get-DispatchFleetCensusDeadlineMs)','')
     if ($mutated -ceq $source) { throw 'live census deadline mutant is not anchored' }
     $source = $mutated
   }
   [IO.File]::WriteAllText((Join-Path $dir 'capacity-pacing.ps1'), $source)
   [IO.File]::WriteAllText((Join-Path $dir 'dispatch-ownership.ps1'), @'
+function Get-DispatchFleetCensusDeadlineMs { 60000 }
 function Get-LiveDispatchOwnership {
   param([string]$RuntimeRoot, [string]$TempRoot, [string]$ContainerRoot, [int]$MaxRecords=64, [int]$DeadlineMs=5000, [switch]$IncludeAttachedProduct)
   if ($DeadlineMs -ne 60000 -or $MaxRecords -ne 64 -or $PSBoundParameters.ContainsKey('MaxRecords') -or $IncludeAttachedProduct) { throw 'wrong bounds or scope' }

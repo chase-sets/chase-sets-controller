@@ -196,12 +196,27 @@ if (($nextWorkSupplied -and $nextWorkFailed) -or
     ($nextWorkRequested -and ($LaneRole -cne 'implementation' -or
     $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
     $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0))) { throw 'NEXT_WORK_INVALID' }
-$rankedImplementation = $LaneRole -ceq 'implementation' -and $ReviewTarget -ceq 'product' -and $Issue -gt 0 -and
+$rankedImplementation = $LaneRole -ceq 'implementation' -and $ReviewTarget -ceq 'product' -and
   -not ($LongProductGate -or $IntegrationTargetPath -or $InterruptedIntegrationResumePath)
-$watchdogContinuation = $WatchdogRelaunchCount -gt 0 -and $ResumeOfLaunchId -and $SemanticAttemptId -and $StartRequestIdentity
-if ($nextWorkRequested -or ($rankedImplementation -and -not $watchdogContinuation)) {
+$runtimeRoot = if ($TestRuntimeRoot) { [IO.Path]::GetFullPath($TestRuntimeRoot) } else { [IO.Path]::GetFullPath($PSScriptRoot) }
+$tempRoot = if ($TestTempRoot) { [IO.Path]::GetFullPath($TestTempRoot) } else { [IO.Path]::GetFullPath([IO.Path]::GetTempPath()) }
+if (($TestRuntimeRoot -or $TestTempRoot -or $TestClaudeManagedPolicyRoot) -and -not $ExecutablePath) {
+  throw "dispatch-lane: isolated runtime roots require the testing-only -ExecutablePath override"
+}
+$watchdogContinuation = $false
+if ($nextWorkRequested -or $rankedImplementation -or $WatchdogRelaunchCount -gt 0) {
   Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
-  if (-not $nextWorkRequested -and -not (Test-NextWorkControllerCheckout $container)) { throw 'NEXT_WORK_REQUIRED' }
+  if ($WatchdogRelaunchCount -gt 0) {
+    if ($LaneRole -cne 'implementation') { throw 'NEXT_WORK_RELAUNCH_UNBOUND' }
+    Assert-NextWorkWatchdogRelaunch $runtimeRoot $tempRoot $Label $Worktree $ResumeOfLaunchId $SemanticAttemptId `
+      $WatchdogRelaunchCount $StartRequestIdentity ([bool]$InterruptedIntegrationResumePath)
+    $watchdogContinuation = $true
+  }
+  if ($rankedImplementation -and -not $watchdogContinuation -and -not $nextWorkRequested -and
+      -not (Test-NextWorkControllerCheckout $container)) {
+    if ($Issue -lt 1) { throw 'NEXT_WORK_ISSUE_REQUIRED' }
+    throw 'NEXT_WORK_REQUIRED'
+  }
 }
 if ($PrepareRoute -and ($IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or $ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath)) {
   throw 'dispatch-lane: -PrepareRoute prepares fresh dispatch routes only'
@@ -560,7 +575,6 @@ if ($LaneRole -eq 'implementation' -and ($Row -lt 1 -or [string]::IsNullOrWhiteS
   throw 'dispatch-lane: implementation dispatch requires exact -Row and -Placement routing provenance'
 }
 . (Join-Path $PSScriptRoot "dispatch-claude-stream-audit.ps1"); Import-Module (Join-Path $PSScriptRoot "fleet-exclusive-admission.psm1") -Force -DisableNameChecking
-$runtimeRoot = if ($TestRuntimeRoot) { [IO.Path]::GetFullPath($TestRuntimeRoot) } else { [IO.Path]::GetFullPath($PSScriptRoot) }
 $lanePriority = Get-LanePriority (Join-Path $runtimeRoot 'lane-priority.json') $PriorityClass
 if ($integrationTarget -and (-not (Test-DispatchSamePath $integrationTarget.runtimeRoot $runtimeRoot) -or
     -not (Test-DispatchSamePath $IntegrationTargetPath (Join-Path $runtimeRoot "integration-request-$Label.json")) -or
@@ -573,10 +587,6 @@ if ($StartAcknowledgementPath) {
     throw 'dispatch-lane: start acknowledgement must be an exact runtime-root dispatch-start identity path'
   }
 }
-$tempRoot = if ($TestTempRoot) { [IO.Path]::GetFullPath($TestTempRoot) } else { [IO.Path]::GetFullPath([IO.Path]::GetTempPath()) }
-if (($TestRuntimeRoot -or $TestTempRoot -or $TestClaudeManagedPolicyRoot) -and -not $ExecutablePath) {
-  throw "dispatch-lane: isolated runtime roots require the testing-only -ExecutablePath override"
-}
 foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
   if (-not (Test-Path -LiteralPath $testRoot -PathType Container)) {
     throw "dispatch-lane: runtime root does not exist: $testRoot"
@@ -584,10 +594,11 @@ foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
 }
 $nextWorkSelection = if ($nextWorkRequested) {
   if ($nextWorkFailed) {
-    Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable
+    Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable -RuntimeRoot $runtimeRoot
   } else {
     Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus {
-      Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container -ProductCensus -IncludeAttachedProduct
+      Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container `
+        -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) -ProductCensus -IncludeAttachedProduct
     }
   }
 }
@@ -914,8 +925,8 @@ if ($ReviewTarget -ceq 'controller') {
 # Planning and review lanes are eligible (Todd 4388/6098327249); row 0,
 # relaunches, launch resumes, integration paths and a bound Todd override stay
 # exempt before the forecast is read.
-$capacityExempt=$Row -eq 0 -or $WatchdogRelaunchCount -gt 0 -or
-  [bool]$ResumeOfLaunchId -or [bool]$IntegrationTargetPath -or [bool]$InterruptedIntegrationResumePath -or $boundToddOverride
+$capacityExempt=$Row -eq 0 -or $watchdogContinuation -or
+  [bool]$IntegrationTargetPath -or [bool]$InterruptedIntegrationResumePath -or $boundToddOverride
 $capacityIssue=if ($PSBoundParameters.ContainsKey('Issue')) { [int]$Issue } elseif ($ReviewTarget -ceq 'controller') { [int]$ControllerIssue } else { 0 }
 $capacityReviewArtifact=if ($ReviewArtifact) { $ReviewArtifact } elseif ($LaneRole -ceq 'review' -and $ReviewTarget -ceq 'controller') { 'code' } else { '' }
 $capacity=Resolve-CapacityRouting -Selection $dispatchRouting -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath `
@@ -1275,7 +1286,7 @@ try {
     $routingSelection = @{}
     $selectionExemption = if ($LaneRole -ceq 'planning') { 'exempt:planning' }
     elseif ($LaneRole -ceq 'implementation') {
-      if ($WatchdogRelaunchCount -gt 0 -and $ResumeOfLaunchId -and $SemanticAttemptId -and $StartRequestIdentity) { 'exempt:relaunch' }
+      if ($watchdogContinuation) { 'exempt:relaunch' }
       elseif ($integrationResume) { 'exempt:resume' }
       elseif ($integrationTarget) { 'exempt:integration' }
     }
