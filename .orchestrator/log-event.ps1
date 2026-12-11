@@ -1453,7 +1453,8 @@ if ($Kind -ceq 'landed') {
     & $LandedIntegrationScript @censusArguments | Write-Output
   } catch {
     $cause = $_.Exception
-    $status = if ($cause.Message -ceq 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY') {
+    $status = if ($cause.Message -ceq 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY' -or
+        $cause.Message.StartsWith('CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=',[StringComparison]::Ordinal)) {
       'LANDED_ROW_RECORDED_CENSUS_DEFERRED'
     } else {
       'LANDED_ROW_RECORDED_CENSUS_FAILED'

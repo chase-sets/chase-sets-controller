@@ -402,6 +402,8 @@ if (Test-Path -LiteralPath $failure) { throw (Get-Content -LiteralPath $failure 
   $first=[IO.File]::ReadAllText($history)
   $row=$first|ConvertFrom-Json
   Assert-Log ($row.pr -eq $landingParams.Pr -and $row.head -ceq $landingParams.LandedHead) 'deferred census lost the landing'
+  Set-Content -LiteralPath $failure -Value 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=908102 fields=mergeStateStatus values=UNKNOWN'
+  Assert-Refused { & $logger @landingParams | Out-Null } '^LANDED_ROW_RECORDED_CENSUS_DEFERRED:.*pr=908102 fields=mergeStateStatus values=UNKNOWN'
 
   Set-Content -LiteralPath $failure -Value 'fixture TLS handshake failure'
   $failed=''
