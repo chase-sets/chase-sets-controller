@@ -1,6 +1,6 @@
 ---
 name: milestone-orchestrator
-description: "Product loop only (Chase Sets delivery from the product container): run the delivery loop — land committed outcomes through Codex/Claude lanes. Use to orchestrate milestones, manage lanes, land PRs or supervise the pipeline."
+description: "Product loop only (Chase Sets delivery from the product container): run the delivery loop — complete all committed, non-parked outcomes through Codex/Claude lanes. Use to orchestrate milestones, manage lanes, land PRs or supervise the pipeline."
 ---
 
 # Milestone Orchestrator (v2.118, 2026-11-12)
