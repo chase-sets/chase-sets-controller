@@ -511,16 +511,30 @@ try{
     }
     if('day-after-error-and-observation'-in$run8186){
       $P=$planningDead
-      $dayStub=Stub 'day-error-lane' ('if($Label-ceq'''+$A.label+'''){'+$fail19+'}'+"`n"+'& '''+$reducer.Replace("'","''")+''' @PSBoundParameters;exit $LASTEXITCODE')
+      # Poll-Clock already fixes sweep count. Hold process evidence fixed too:
+      # a PID from the earlier dead producer can be reused between sweeps.
+      # The real reducer still decides the role outcome; mixed-role-isolation
+      # exercises its native process reads separately.
+      $dayObservation=Join-Path $root 'day-planning-observation.json'
+      $dayInstant=[datetimeoffset]::UtcNow.ToString('o')
+      Json $dayObservation @{ownerState='dead';descendantState='none';transcriptStopped=$true;observedAt=$dayInstant;nowUtc=$dayInstant}
+      $dayStub=Stub 'day-error-lane' ('if($Label-ceq'''+$A.label+'''){'+$fail19+'}'+"`n"+'& '''+$reducer.Replace("'","''")+''' @PSBoundParameters -ObservationFixture '''+$dayObservation.Replace("'","''")+''';exit $LASTEXITCODE')
       $cycleEntry=Poll-Clock 'AC8186-two-cycles' 4
       $r=Batch @((Lane $A),(Lane $P)) 'AC8186-two-cycles' @('-ReducerScript',$dayStub) $cycleEntry 8 2
       Reducer-Failure $r 'REDUCER_EXIT' '8186 two cycles: error lane stays a contained, unresolved REDUCER_EXIT' 'WINDOW_EXPIRED' $A.label
-      $errorCycles=@(Events $r REDUCER_FAILURE $A.label).Count
-      $planningObservations=@(Events $r OBSERVATION $P.label)
-      $observationCycles=@($planningObservations|Where-Object status -ceq OBSERVATION_ONLY).Count
-      $errorLaneObservations=@(Events $r OBSERVATION $A.label).Count
-      Check ($errorCycles-ge2-and$observationCycles-ge2-and$planningObservations.Count-eq$observationCycles-and$errorLaneObservations-eq0) "8186 two cycles: error and observation-only lanes both stayed watched into a second cycle (errors=$errorCycles; planning=$observationCycles/$($planningObservations.Count); errorObservations=$errorLaneObservations)"
+      $twoCycles={
+        param($Result)
+        $errorCycles=@(Events $Result REDUCER_FAILURE $A.label).Count
+        $planningObservations=@(Events $Result OBSERVATION $P.label)
+        $observationCycles=@($planningObservations|Where-Object status -ceq OBSERVATION_ONLY).Count
+        $errorLaneObservations=@(Events $Result OBSERVATION $A.label).Count
+        Check ($errorCycles-ge2-and$observationCycles-ge2-and$planningObservations.Count-eq$observationCycles-and$errorLaneObservations-eq0) "8186 two cycles: error and observation-only lanes both stayed watched into a second cycle (errors=$errorCycles; planning=$observationCycles/$($planningObservations.Count); planningStatuses=$($planningObservations.status-join','); errorObservations=$errorLaneObservations)"
+      }
+      & $twoCycles $r
       Cadence $r 2
+      $statusMutant=[pscustomobject]@{events=($r.events|ConvertTo-Json -Depth 12|ConvertFrom-Json -DateKind String)}
+      (Events $statusMutant OBSERVATION $P.label)[1].status='OWNERSHIP_UNKNOWN'
+      Reject-Mutant 'unknown-second-planning-observation' {& $twoCycles $statusMutant}
       $mutant=Mutate 'mark-observation-terminal' "`$lane.terminal=`$result.status-cin@('TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP')" "`$lane.terminal=`$result.status-cin@('TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','OBSERVATION_ONLY')"
       $mutant=Poll-Clock 'AC8186-two-cycles-terminal-mutant' 4 $mutant
       $m=Batch @((Lane $A),(Lane $P)) 'AC8186-terminal-mutant' @('-ReducerScript',$dayStub) $mutant 8 2
