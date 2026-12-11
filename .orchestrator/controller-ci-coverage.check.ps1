@@ -118,8 +118,8 @@ function Assert-Conservation($Manifest,$Overrides=@{}) {
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1')
   $expectedMappings=@('test:dispatch-lane.test.ps1','test:dispatch-routing-data.test.ps1','test:board-hourly-scale.test.ps1','test:landed-integration-dispatch.test.ps1','test:invoke-heavy-verifier.test.ps1','test:heavy-verifier-priority.test.ps1','test:cleanup-orphan-worktree-dirs.test.ps1','test:long-product-gate.test.ps1','test:landed-integration-r3.test.ps1','test:codex-launch-boundary.test.ps1','test:dispatch-lane-installed-claude.test.ps1','test:dispatch-ownership.test.ps1')
   $expectedMappings += @('test:heavy-slot.test.ps1','test:host-heavy-verifier.test.ps1','test:invoke-heavy-verifier-fifo.test.ps1','test:issue-6254-fail-closed-guard-evidence.test.ps1')
-  $expectedMappings += 'test:diagnostic-admission.test.ps1'
-  Assert-Ci (@($Manifest.items).Count-eq19-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
+  $expectedMappings += @('test:diagnostic-admission.test.ps1','test:heavy-admission-preload.test.ps1')
+  Assert-Ci (@($Manifest.items).Count-eq20-and@($expectedMappings|Where-Object{$_-cnotin@($Manifest.items.identity)}).Count-eq0) 'missing/extra proof ownership'
   $inventory=@($Manifest.items|ForEach-Object{[pscustomobject]@{identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));restriction=$null}})
   Assert-CiManifest $inventory $Manifest $root
 }
@@ -1508,3 +1508,51 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
   }
 }
 Write-Output 'PASS fixture-owned post-entry evidence distinguishes inventory, staging and helper failures without raw output; unavailable or unbound evidence stays unknown'
+
+# Reconstruct the split from the pinned whole suite. Only selector guards and
+# the trailing parameter may change; preserve every fixture body and its order.
+$preloadParts=@('derived-routing','derived-protection','browser-probe','classifier','identity-gates','contention')
+$preloadPath=Join-Path $PSScriptRoot 'heavy-admission-preload.test.ps1'
+$preloadBaseline=ConvertTo-R3ProofText (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','55f69eef6b38a7372c6b9b9a61f4ca9cd9bd6282')))
+$preloadExpected=[Collections.Generic.List[string]]::new([string[]]$preloadBaseline.Split("`n"))
+$preloadExpected[0]=$preloadExpected[0].Substring(0,$preloadExpected[0].Length-1)+', [string]$Part)'
+$preloadExpected[1329]='  if (Test-SuitePart $Part ''classifier'') { Assert-FreshChildEnvironmentBoundary }'
+$preloadExpected[1341]='    try { Test-DerivedAdmission } catch { $derivedFailure = $_ }'
+$preloadGuards=[ordered]@{
+  2152=@('    }')
+  2049=@('    if (-not $Part -or $Part -ceq ''classifier'') {')
+  1988=@('  }')
+  1848=@('  }','  if (Test-SuitePart $Part ''contention'') {')
+  1831=@('  if (Test-SuitePart $Part ''identity-gates'') {')
+  1829=@('  }')
+  1476=@('  }','  if (Test-SuitePart $Part ''classifier'') {')
+  1347=@('  if (Test-SuitePart $Part ''browser-probe'') {')
+  1342=@('  }')
+  1341=@('  if (-not $Part -or $Part -cin @(''derived-routing'',''derived-protection'')) {')
+  1114=@('  }')
+  1034=@('  }','  if (Test-SuitePart $Part ''derived-protection'') {')
+  1000=@('  if (Test-SuitePart $Part ''derived-routing'') {')
+  3=@(
+    '. (Join-Path $PSScriptRoot ''suite-parts.ps1'')'
+    'Assert-SuiteSelection $Part @(''derived-routing'',''derived-protection'',''browser-probe'',''classifier'',''identity-gates'',''contention'') $PSBoundParameters @(''ClassifierOnly'',''IdentityOnly'',''DerivedOnly'',''LaneEvolutionOnly'',''E2eGateOnly'',''AcceptAnyHeadMutant'',''GuardRevision'',''NativeSpawnOnly'',''PassUnknownSpawnShapeMutant'')'
+  )
+}
+foreach($edit in $preloadGuards.GetEnumerator()){
+  $preloadExpected.InsertRange($edit.Key,[string[]]$edit.Value)
+}
+$preloadExpectedText=$preloadExpected -join "`n"
+function Assert-PreloadPartCoverage([string]$Source,$Item) {
+  Assert-Ci ($Item.selector -ceq '-Part' -and
+    ($Item.parts.name -join ',') -ceq ($preloadParts -join ',') -and
+    ($Item.ownership.parts -join ',') -ceq ($preloadParts -join ',')) 'preload part inventory drift'
+  Assert-Ci ((ConvertTo-R3ProofText $Source) -ceq $preloadExpectedText) 'preload proof bytes, order, or selector ownership changed'
+}
+$preloadSource=[IO.File]::ReadAllText($preloadPath)
+$preloadItem=$manifest.items|Where-Object identity -CEQ 'test:heavy-admission-preload.test.ps1'
+Assert-Ci (((Get-SuiteExpectedParts $preloadPath) -join ',') -ceq ($preloadParts -join ',')) 'preload selector census changed'
+Assert-PreloadPartCoverage $preloadSource $preloadItem
+$dropPreloadPart=[pscustomobject]@{selector=$preloadItem.selector;ownership=$preloadItem.ownership;parts=@($preloadItem.parts|Where-Object name -CNE 'contention')}
+Refuses-Coverage { Assert-PreloadPartCoverage $preloadSource $dropPreloadPart }
+Refuses-Coverage { Assert-PreloadPartCoverage ($preloadSource.Replace("Test-SuitePart `$Part 'contention'","Test-SuitePart `$Part 'classifier'")) $preloadItem }
+Refuses-Coverage { Assert-PreloadPartCoverage ($preloadSource.Replace('  Test-E2eGate','  # Test-E2eGate')) $preloadItem }
+Write-Output 'PASS preload split: six hosted parts cover the byte-exact whole suite; missing part, crossed ownership and dropped case refused'

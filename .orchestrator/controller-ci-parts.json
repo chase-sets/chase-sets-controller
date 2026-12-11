@@ -1,6 +1,21 @@
 {
   "items": [
     {
+      "identity": "test:heavy-admission-preload.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "derived-routing", "weight": 1 },
+        { "name": "derived-protection", "weight": 1 },
+        { "name": "browser-probe", "weight": 1 },
+        { "name": "classifier", "weight": 1 },
+        { "name": "identity-gates", "weight": 1 },
+        { "name": "contention", "weight": 1 }
+      ],
+      "ownership": {
+        "parts": ["derived-routing", "derived-protection", "browser-probe", "classifier", "identity-gates", "contention"]
+      }
+    },
+    {
       "identity": "test:dispatch-lane.test.ps1",
       "selector": "-Part",
       "parts": [

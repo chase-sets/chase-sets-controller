@@ -438,7 +438,7 @@ function Invoke-ReaderInventory {
   $fixtures=@{
     # 3242: the #99 sampler-transition-pause pre-fix Get-Content sampler (RED control).
     'controller-release-battery.test.ps1'=@(950,959,969,988,1593,1928,3242)
-    'heavy-admission-preload.test.ps1'=@(176,629,658,766,1060,1066,1159,1216,1363,1410,1950,1954)
+    'heavy-admission-preload.test.ps1'=@(178,631,660,768,1065,1071,1165,1222,1372,1419,1965,1969)
     'heavy-slot.test.ps1'=@(97,100,123,1916,2243,2420)
     # install-controller-skills.ps1 reads the installed release record, not heavy
     # owner state; the test-file sites compare fixture-retained owner bytes.
