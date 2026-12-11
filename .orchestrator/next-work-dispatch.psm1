@@ -527,7 +527,15 @@ function Get-NextWorkMarkdownPipeline([type]$MarkdownType = ('Markdig.Markdown' 
   }
 }
 
-$script:nextWorkDirectiveVisibility = 'NEXT_WORK_PR_REPAIR_DIRECTIVE_NOT_VISIBLE: use a plain directive paragraph and no raw HTML blocks except complete comments'
+$script:nextWorkDirectiveVisibility = 'NEXT_WORK_PR_REPAIR_DIRECTIVE_NOT_VISIBLE: use no raw HTML other than complete comments'
+$script:nextWorkCompleteComments = '\A[ \t\r\n]*(?:<!--(?>[\s\S]*?-->)[ \t\r\n]*)+\z'
+
+function Assert-NextWorkCommentOnlyInline($Inline) {
+  if ($null -eq $Inline) { return }
+  foreach ($html in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants[Markdig.Syntax.Inlines.HtmlInline]($Inline)) {
+    if ($html.Tag -cnotmatch $script:nextWorkCompleteComments) { throw $script:nextWorkDirectiveVisibility }
+  }
+}
 
 function Test-NextWorkIssueDirective([string]$Source, [regex]$Pattern, [Markdig.Syntax.MarkdownDocument]$Document) {
   $lineEndings = [char[]]"`r`n"
@@ -542,9 +550,7 @@ function Test-NextWorkIssueDirective([string]$Source, [regex]$Pattern, [Markdig.
       $end = $Source.IndexOfAny($lineEndings, $start)
       if ($end -lt 0) { $end = $Source.Length }
       if ($Pattern.IsMatch($Source.Substring($start, $end - $start))) {
-        if (@([Markdig.Syntax.MarkdownObjectExtensions]::Descendants[Markdig.Syntax.Inlines.HtmlInline]($block.Inline)).Count) {
-          throw $script:nextWorkDirectiveVisibility
-        }
+        Assert-NextWorkCommentOnlyInline $block.Inline
         return $true
       }
     }
@@ -577,12 +583,13 @@ function Resolve-NextWorkRepairSelection {
         $pull.title -isnot [string] -or $pull.body -isnot [string]) { throw 'native identity' }
 
     # Raw HTML can surround Markdown that the parser emits as sibling blocks.
-    # Refuse it anywhere in the body, except complete comment-only blocks.
+    # Walk every body leaf, including nested blocks, and each leaf's inlines.
     $body = [Markdig.Markdown]::Parse($pull.body, $pipeline)
-    foreach ($html in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants[Markdig.Syntax.HtmlBlock]($body)) {
-      if ($html.Lines.ToString() -cnotmatch '\A[ \t\r\n]*(?:<!--(?>[\s\S]*?-->)[ \t\r\n]*)+\z') {
+    foreach ($block in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants[Markdig.Syntax.LeafBlock]($body)) {
+      if ($block -is [Markdig.Syntax.HtmlBlock] -and $block.Lines.ToString() -cnotmatch $script:nextWorkCompleteComments) {
         throw $script:nextWorkDirectiveVisibility
       }
+      Assert-NextWorkCommentOnlyInline $block.Inline
     }
     $reference = "(?:#$Issue|\[#$Issue(?: [^\]\r\n]+)?\]\(https://github\.com/chase-sets/chase-sets/issues/$Issue\))"
     $pattern = [regex]"\A(?i:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of|refs)[ \t]+$reference[.!]?[ \t]*\z"

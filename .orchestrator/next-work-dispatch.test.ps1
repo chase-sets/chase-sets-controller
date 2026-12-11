@@ -269,7 +269,7 @@ try {
     $nativePull.body=$reference
     Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @prRepair }
   }
-  $htmlRefusal = 'NEXT_WORK_PR_REPAIR_DIRECTIVE_NOT_VISIBLE: use a plain directive paragraph and no raw HTML blocks except complete comments'
+  $htmlRefusal = 'NEXT_WORK_PR_REPAIR_DIRECTIVE_NOT_VISIBLE: use no raw HTML other than complete comments'
   $hiddenReferences = [ordered]@{
     'multiline comment' = "<!--`nPart of #13`n-->"
     'inline comment' = "Context <!-- note`nRefs #13`n--> more context"
@@ -302,6 +302,9 @@ try {
     'nested raw HTML block' = "> <details>`n>`n> Context.`n>`n> </details>`n`nRefs #13"
     'inline pre' = "Context <pre>`nPart of #13`n</pre> after"
     'inline span' = "Context <span hidden>`nPart of #13`n</span> after"
+    'inline collapsed detail across paragraphs' = "Context <details><summary>x</summary>`n`nPart of #13`n`nMore </details> context"
+    'inline HTML elsewhere' = "Refs #13`n`nThis is <strong>unrelated bold HTML</strong>."
+    'inline HTML nested in a quote and emphasis' = "> Example *prefix <em>markup</em>*`n`nRefs #13"
     'raw HTML after a leading match' = "Refs #13`n`n<details>Context</details>"
     'comment followed by raw HTML' = "<!-- template --> <span hidden>`n`nPart of #13"
   }
@@ -317,6 +320,8 @@ try {
   $nativePull.title='Repair unfinished work'
   $nativePull.body="<!-- template --> <!-- metadata -->`n`nPart of #13`n`n<!-- footer`nHidden -->"
   Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) 'complete template comments obscured a plain directive'
+  $nativePull.body="Context <!-- <details> template -->`nPart of #13`nContext <!-- </details> -->"
+  Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) 'complete inline comments obscured a plain directive'
   $nativePull.body='Part of #13'
   foreach ($case in @(
       @{Object=$nativePull; Key='state'; Value='CLOSED'},
