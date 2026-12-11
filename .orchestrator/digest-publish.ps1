@@ -14,47 +14,75 @@ $waitingPath=if($WaitingOnToddConfig){$WaitingOnToddConfig}else{Join-Path $PSScr
 $waitingIssue=if(Test-Path -LiteralPath $waitingPath -PathType Leaf){(Import-PowerShellDataFile -LiteralPath $waitingPath).PinnedIssue}
 if($waitingIssue -isnot [int] -or $waitingIssue -lt 1){throw "no pinned Waiting-on-Todd issue in $waitingPath"}
 function Invoke-DigestGhJson([string[]]$Arguments) {
+  if (-not $IsWindows) { return @{ reason = 'process containment unavailable on this host' } }
   $process = $null
-  $deadline = [Threading.CancellationTokenSource]::new($GhReadTimeoutSeconds * 1000)
+  $job = $null
+  $contained = $false
+  $deadline = $null
   try {
     $command = Get-Command $GhCommand -CommandType Application,ExternalScript -ErrorAction Stop | Select-Object -First 1
-    $start = [Diagnostics.ProcessStartInfo]::new($command.Source)
+    Import-Module (Join-Path $PSScriptRoot 'codex-launch-boundary.psm1') -Scope Local
+    $job = [ChaseSets.Controller.CodexBoundaryNative]::CreateKillOnCloseJob()
+
+    # This fixed gate cannot start gh before membership in the owned job is proven.
+    $gate = {
+      $ErrorActionPreference = 'Stop'
+      [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+      [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+      $line = [Console]::ReadLine()
+      if ($null -eq $line) { exit 125 }
+      $request = ConvertFrom-Json -InputObject $line
+      $argv = [string[]]$request.argv
+      $PSNativeCommandArgumentPassing = 'Standard'
+      $LASTEXITCODE = 0
+      & $request.executable @argv
+      exit $LASTEXITCODE
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($gate.ToString()))
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
     $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-    if ($command.CommandType -eq 'ExternalScript') {
-      $start.FileName = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
-      foreach ($arg in @('-NoProfile','-NonInteractive','-File',$command.Source)) { $start.ArgumentList.Add($arg) }
-    }
-    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded)) { $start.ArgumentList.Add($arg) }
+    $deadline = [Threading.CancellationTokenSource]::new($GhReadTimeoutSeconds * 1000)
     $process = [Diagnostics.Process]::Start($start)
+    [ChaseSets.Controller.CodexBoundaryNative]::AssignProcess($job,$process.Id)
+    $contained = $true
     $stdout = $process.StandardOutput.ReadToEndAsync($deadline.Token)
     $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null,8192,$deadline.Token)
+    $payload = @{executable=$command.Source;argv=$Arguments} | ConvertTo-Json -Compress
+    [void]$process.StandardInput.WriteLineAsync($payload).WaitAsync($deadline.Token).GetAwaiter().GetResult()
+    [void]$process.StandardInput.FlushAsync($deadline.Token).GetAwaiter().GetResult()
+    $process.StandardInput.Close()
     [void]$process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
     $raw = $stdout.WaitAsync($deadline.Token).GetAwaiter().GetResult()
     [void]$discard.WaitAsync($deadline.Token).GetAwaiter().GetResult()
     if ($process.ExitCode -ne 0) { return @{ reason = 'request failed' } }
   } catch {
-    if ($deadline.IsCancellationRequested) { return @{ reason = 'request timed out' } }
+    if ($deadline -and $deadline.IsCancellationRequested) { return @{ reason = 'request timed out' } }
     return @{ reason = 'request failed' }
   } finally {
+    # Keep ownership until both pipes finish; the job still owns descendants
+    # when the gate has already exited and no process-tree root can be walked.
+    if ($job) { $job.Dispose() }
     if ($null -ne $process) {
       try {
-        if (-not $process.HasExited) {
-          $process.Kill($true)
-          if (-not $process.WaitForExit(2000)) { Write-Warning 'digest GitHub read process did not exit after timeout' }
-        }
+        if (-not $contained -and -not $process.HasExited) { $process.Kill() }
+        if (-not $process.WaitForExit(2000)) { Write-Warning 'digest GitHub read process did not exit after cleanup' }
       } catch {
         if (-not $process.HasExited) { Write-Warning 'digest GitHub read process cleanup not confirmed' }
       } finally {
+        $process.StandardInput.Dispose()
         $process.StandardOutput.Dispose()
         $process.StandardError.Dispose()
         $process.Dispose()
       }
     }
-    $deadline.Dispose()
+    if ($deadline) { $deadline.Dispose() }
   }
   try {
     $value = ConvertFrom-Json -InputObject $raw -AsHashtable -NoEnumerate -DateKind String

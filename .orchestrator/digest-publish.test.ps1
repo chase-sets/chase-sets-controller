@@ -28,6 +28,7 @@ try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'disp
   # Keep the canonical classifier but replace census collection with fixtures.
   $publisher=Join-Path $root 'digest-publish.ps1'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'digest-publish.ps1') -Destination $publisher
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'codex-launch-boundary.psm1') -Destination $root
   $readStub=Join-Path $root 'fake-delivery.ps1'
   @'
 $fixture=if ($args[0] -ceq 'api' -and $args[1] -ceq 'graphql' -and
@@ -41,14 +42,19 @@ elseif ($args[0] -ceq 'api' -and $args[1] -cmatch '^/repos/synthetic/chase-sets/
   "attempt-$($Matches[1])-$($Matches[2])"
 } else { exit 65 }
 $timeoutPath=Join-Path $PSScriptRoot "timeout-$fixture.json"
-if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'simulate-timeout')) {
-  $start=@{FilePath=(Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }));
-    ArgumentList=@('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60');PassThru=$true}
-  if ($IsWindows) { $start.WindowStyle='Hidden' }
-  $child=Start-Process @start
+$timeoutMarker=Join-Path $PSScriptRoot 'simulate-timeout'
+if (Test-Path -LiteralPath $timeoutMarker) {
+  $mode=[IO.File]::ReadAllText($timeoutMarker)
+  $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })))
+  $start.UseShellExecute=$false
+  $start.CreateNoWindow=$true
+  foreach ($arg in @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60')) { $start.ArgumentList.Add($arg) }
+  # Leave stdout and stderr inherited so the descendant holds the digest pipes.
+  $child=[Diagnostics.Process]::Start($start)
   $owners=@([Diagnostics.Process]::GetCurrentProcess(),$child)
   $identities=@($owners | ForEach-Object { @{id=$_.Id;ticks=$_.StartTime.ToUniversalTime().Ticks} })
   [IO.File]::WriteAllText($timeoutPath,(ConvertTo-Json -InputObject $identities -Compress))
+  if ($mode -ceq 'exit-root') { exit 0 }
   Start-Sleep -Seconds 60
   exit 67
 }
@@ -398,28 +404,31 @@ function Get-LiveDispatchOwnership {
   $null=Save-DeployJobs $green success success
 
   $timeoutMarker=Join-Path $root 'simulate-timeout'
-  New-Item -ItemType File -Path $timeoutMarker | Out-Null
-  try {
-    $timer=[Diagnostics.Stopwatch]::StartNew()
-    $timed=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting -GhReadTimeoutSeconds 3
-    Assert-Digest ($timer.Elapsed.TotalSeconds -lt 20 -and $timed.Contains('| Merge queue | unknown (merge queue request timed out) |') -and
-      $timed.Contains('| Real deploy | unknown (Platform Deploy run list request timed out) |') -and
-      $timed.Contains('| Recorded cost, partial | USD 12.50 (stream-reported) |') -and
-      $timed.Contains('**Waiting on Todd:** #909229')) 'bounded GitHub observation timeouts must not suppress other digest rows'
-    foreach ($source in 'queue','runs') {
-      $owners=Get-Content -Raw -LiteralPath (Join-Path $root "timeout-$source.json") | ConvertFrom-Json
-      Assert-Digest ($owners.Count -eq 2) "$source timeout control did not start both owned processes"
-      foreach ($owner in $owners) {
-        $current=Get-Process -Id $owner.id -ErrorAction SilentlyContinue
-        Assert-Digest ($null -eq $current -or $current.StartTime.ToUniversalTime().Ticks -ne $owner.ticks) "$source timeout left an exact fixture process alive"
+  foreach ($mode in 'keep-root','exit-root') {
+    [IO.File]::WriteAllText($timeoutMarker,$mode)
+    try {
+      $timer=[Diagnostics.Stopwatch]::StartNew()
+      $timed=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting -GhReadTimeoutSeconds 3
+      Assert-Digest ($timer.Elapsed.TotalSeconds -lt 20 -and $timed.Contains('| Merge queue | unknown (merge queue request timed out) |') -and
+        $timed.Contains('| Real deploy | unknown (Platform Deploy run list request timed out) |') -and
+        $timed.Contains('| Recorded cost, partial | USD 12.50 (stream-reported) |') -and
+        $timed.Contains('**Waiting on Todd:** #909229')) "$mode GitHub observation timeouts must be bounded and not suppress other digest rows"
+      foreach ($source in 'queue','runs') {
+        $owners=Get-Content -Raw -LiteralPath (Join-Path $root "timeout-$source.json") | ConvertFrom-Json
+        Assert-Digest ($owners.Count -eq 2) "$mode/$source timeout control did not start both owned processes"
+        foreach ($owner in $owners) {
+          $current=Get-Process -Id $owner.id -ErrorAction SilentlyContinue
+          Assert-Digest ($null -eq $current -or $current.StartTime.ToUniversalTime().Ticks -ne $owner.ticks) "$mode/$source timeout left an exact fixture process alive"
+        }
       }
-    }
-  } finally {
-    Remove-Item -LiteralPath $timeoutMarker -Force
-    foreach ($file in (Get-ChildItem -LiteralPath $root -Filter 'timeout-*.json')) {
-      foreach ($owner in (Get-Content -Raw -LiteralPath $file.FullName | ConvertFrom-Json)) {
-        $current=Get-Process -Id $owner.id -ErrorAction SilentlyContinue
-        if ($null -ne $current -and $current.StartTime.ToUniversalTime().Ticks -eq $owner.ticks) { $current.Kill($true) }
+    } finally {
+      Remove-Item -LiteralPath $timeoutMarker -Force
+      foreach ($file in (Get-ChildItem -LiteralPath $root -Filter 'timeout-*.json')) {
+        foreach ($owner in (Get-Content -Raw -LiteralPath $file.FullName | ConvertFrom-Json)) {
+          $current=Get-Process -Id $owner.id -ErrorAction SilentlyContinue
+          if ($null -ne $current -and $current.StartTime.ToUniversalTime().Ticks -eq $owner.ticks) { $current.Kill($true) }
+        }
+        Remove-Item -LiteralPath $file.FullName -Force
       }
     }
   }
