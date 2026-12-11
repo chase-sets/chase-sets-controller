@@ -255,7 +255,7 @@ $dispatchBaseline=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob'
 # no-write preparation, v3 capacity evidence and consumed forecast bytes.
 $dispatchReviewRetirement=@{
   baselineSha256='011bfa85488aaefa4c4c8b3f852fbf60490cdc15c063b71dfb194cb9bedd2a31'
-  replacementSha256='feedc01e7bffb742120ad664b9314bcef22b1b3eec1a2e81cbe5520ac3847890'
+  replacementSha256='f77b9678c6aefb4d0116039efd592c6cb45a88adbb5b3447260ffc7493ac41d8'
   helpers=@('function:Set-StrictForecast','function:Get-StrictInventory','function:New-StrictPrelog','function:Complete-StrictRecovery')
 }
 function Get-DispatchReviewBlock([string]$Source,[string]$Start,[string]$End) {
@@ -275,7 +275,7 @@ function Get-DispatchReviewRetirement([string]$Source,[string]$Baseline,$Binding
   }
   $retired=Get-DispatchAssertionCensus $old
   $bound=Get-DispatchAssertionCensus $replacement
-  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 22) 'review retirement/replacement assertion census changed'
+  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 37) 'review retirement/replacement assertion census changed'
   $oldKeys=Get-DispatchCoverageKeys $old
   $newKeys=Get-DispatchCoverageKeys $Source
   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -325,8 +325,9 @@ $dispatchAssertionMoves=[ordered]@{
   'CommandAst:Assert-True ($claudeHelpProcess.ExitCode -eq 0) "installed Claude CLI accepts the exact disallowed-tool argument shape"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: installed Claude --help exit')
   'CommandAst:Assert-True ((Get-Content -Raw -LiteralPath $claudeHelpOutput) -match "--disallowedTools") "installed Claude help confirms the supported disallowed-tools option"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: hosted option check missing --disallowedTools')
 }
-# The unscoped review block retains its 15 replacements and adds seven paced-route controls.
-$dispatchAssertionParts=@{'unscoped'=127;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
+# The unscoped review block retains its 15 replacements, adds seven paced-route controls
+# and 15 product-review work-advice controls (#295).
+$dispatchAssertionParts=@{'unscoped'=142;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline
