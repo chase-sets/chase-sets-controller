@@ -519,6 +519,18 @@ try {
   $hit.rows[0].value.nested[0].ids[0] = -2
   $hit.rows[1].value | Add-Member synthetic $true
   Assert-True (((Read-ExactHeadReviewHistory $cachePath) | ConvertTo-Json -Compress -Depth 100) -ceq $uncached) 'warm results cannot mutate the cached graph'
+  # A root [] row decodes to AutomationNull; a forced hit must still read as $null.
+  $rootPath = Join-Path $testRoot 'cache-root-shapes.jsonl'
+  [IO.File]::WriteAllText($rootPath,'[]'+"`n"+'{"after":1}'+"`n"+'null'+"`n"+'[[]]'+"`n",$noBom)
+  $rootUncached = Read-ExactHeadReviewHistory $rootPath -NoCache
+  $null = Read-ExactHeadReviewHistory $rootPath
+  $rootHit = & $cacheFixtureModule {
+    param($Path)
+    function script:ConvertFrom-Json { throw 'a cache hit must not reparse JSON' }
+    try { Read-ExactHeadReviewHistory $Path } finally { Remove-Item -LiteralPath Function:ConvertFrom-Json }
+  } $rootPath
+  Assert-True ($rootHit.complete -and $null -eq $rootHit.rows[0].value -and $null -eq $rootUncached.rows[0].value -and
+    ($rootHit | ConvertTo-Json -Compress -Depth 100) -ceq ($rootUncached | ConvertTo-Json -Compress -Depth 100)) 'forced cache hit keeps root [] and null rows identical to a fresh parse'
 
   function Assert-HistoryCacheParity([string]$Reason, [hashtable]$ReadLimits = @{}) {
     $left = Read-ExactHeadReviewHistory $cachePath @ReadLimits -NoCache

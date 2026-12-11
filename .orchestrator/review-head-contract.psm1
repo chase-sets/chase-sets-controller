@@ -731,6 +731,9 @@ namespace ChaseSets.Controller {
     }
 
     private static object CopyValue(object value) {
+      // A row of root `[]` decodes to AutomationNull; keep the sentinel so a
+      // cache hit reads as $null exactly like a fresh parse.
+      if (object.ReferenceEquals(value, System.Management.Automation.Internal.AutomationNull.Value)) return value;
       if (value is PSObject wrapped) {
         if (wrapped.BaseObject is object[] wrappedArray) {
           return PSObject.AsPSObject(CopyRows(wrappedArray));
