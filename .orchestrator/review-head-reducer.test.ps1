@@ -504,24 +504,13 @@ try {
     $partialHistory=Read-ExactHeadReviewHistory -Path $sharedPath
     Assert-True ($partialHistory.reason-ceq'HISTORY_MALFORMED'-and$partialHistory.audit.bytes-eq(Get-Item -LiteralPath $sharedPath).Length) "a committed unterminated row still fails closed"
   } finally { $appender.Dispose() }
-  $snapshotModule=Get-Module review-head-contract
-  $sample=[Collections.Generic.List[byte]]::new()
-  $sample.AddRange([byte[]](0xEF,0xBB,0xBF))
-  $sample.AddRange([Text.Encoding]::UTF8.GetBytes("first`r`nsecond`rthird`n`nfourth caf$([char]0xE9) $([char]0x2603)`r`n"))
-  $sample.AddRange([Text.Encoding]::ASCII.GetBytes(('x'*(1048575-$sample.Count))+"`r`nafter-boundary`r"))
-  $sample.AddRange([Text.Encoding]::ASCII.GetBytes("`nlast-unterminated"))
-  $sampleBytes=$sample.ToArray()
-  Assert-True ($sampleBytes[1048575]-eq13-and$sampleBytes[1048576]-eq10) "fixture places CRLF across the read-chunk boundary"
-  $expected=[Collections.Generic.List[string]]::new()
-  $streamReader=[IO.StreamReader]::new([IO.MemoryStream]::new($sampleBytes),[Text.UTF8Encoding]::new($false),$true)
-  try { while($null-ne($expectedLine=$streamReader.ReadLine())){$expected.Add($expectedLine)} } finally { $streamReader.Dispose() }
-  $split=& $snapshotModule {param($b) Read-ReviewHistorySnapshotLines -Stream ([IO.MemoryStream]::new($b)) -Length $b.Length} $sampleBytes
-  $actualLines=@($split.lines)+@($split.tail)
-  Assert-True ($actualLines.Count-eq$expected.Count-and$split.tail-ceq'last-unterminated'-and$split.tailBytes-eq17) "snapshot split keeps the unterminated tail separate"
-  for($i=0;$i-lt$expected.Count;$i++){Assert-True ($actualLines[$i]-ceq$expected[$i]) "snapshot line $i matches StreamReader"}
-  $growing=[Text.Encoding]::ASCII.GetBytes("a`nb`npartial-more")
-  $bounded=& $snapshotModule {param($b) Read-ReviewHistorySnapshotLines -Stream ([IO.MemoryStream]::new($b)) -Length 7} $growing
-  Assert-True ($bounded.lines.Count-eq2-and$bounded.tail-ceq'par'-and$bounded.tailBytes-eq3) "snapshot reads only the bytes present at open"
+  # The parse reads the captured copy with File.OpenText's decoding, so BOM
+  # detection matches the write-exclusive baseline reader.
+  $utf16Path=Join-Path $testRoot 'utf16-history.jsonl'
+  [IO.File]::WriteAllText($utf16Path,($headAPass|ConvertTo-Json -Compress -Depth 6)+"`r`n",[Text.UnicodeEncoding]::new($false,$true))
+  $utf16=Read-ExactHeadReviewHistory -Path $utf16Path
+  $utf16Baseline=& $script:equivalenceBaseline {param($p) Read-ExactHeadReviewHistory -Path $p} $utf16Path
+  Assert-True ($utf16.reason-ceq$utf16Baseline.reason-and$utf16.reason-ceq'HISTORY_COMPLETE'-and$utf16.rows[0].rawSha256-ceq$utf16Baseline.rows[0].rawSha256) "a BOM-marked UTF-16 history reads as the baseline reads it"
   function New-StrictControllerRow([string]$Kind,[string]$Authority,[string]$Outcome="",[string]$Head=$headA,[int]$Issue=6335,[string]$Author="controller-author",[string]$Reviewer="controller-reviewer",[string]$Version="v1") {
     $row=[ordered]@{
       ts=$baseInstant.AddMinutes($(if($Kind-eq"dispatch"){10}else{11})).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
