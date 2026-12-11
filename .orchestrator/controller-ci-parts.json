@@ -1,6 +1,21 @@
 {
   "items": [
     {
+      "identity": "test:heavy-admission-preload.test.ps1",
+      "selector": "-Part",
+      "parts": [
+        { "name": "derived-routing", "weight": 10 },
+        { "name": "derived-protection", "weight": 34 },
+        { "name": "browser-probe", "weight": 21 },
+        { "name": "classifier", "weight": 2 },
+        { "name": "identity-gates", "weight": 18 },
+        { "name": "contention", "weight": 15 }
+      ],
+      "ownership": {
+        "parts": ["derived-routing", "derived-protection", "browser-probe", "classifier", "identity-gates", "contention"]
+      }
+    },
+    {
       "identity": "test:dispatch-lane.test.ps1",
       "selector": "-Part",
       "parts": [
@@ -832,6 +847,68 @@
           "original": [],
           "replacement": [
             "        if($row -eq 6){Assert-BrowserRowRefused @{Harness=$from;Model=$model;Effort='high';Placement=$(if($from -ceq 'codex'){'provisional'}else{'override-Todd'});Row=$row} \"matrix $toward k=$k row=6 on=$onToward refuses before planning\";$count++;continue}"
+          ]
+        },
+        {
+          "offset": 230,
+          "remove": 1,
+          "original": [
+            "      foreach($extra in @(@{LaneRole='review';Row=0},@{LaneRole='planning';Row=0},@{WatchdogRelaunchCount=1},@{ResumeOfLaunchId=[guid]::NewGuid().ToString()})) {"
+          ],
+          "replacement": [
+            "      foreach($extra in @(@{LaneRole='review';Row=0},@{LaneRole='planning';Row=0})) {"
+          ]
+        },
+        {
+          "offset": 234,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      Refuses ($explicit + @{WatchdogRelaunchCount=1}) 'NEXT_WORK_RELAUNCH_UNBOUND'",
+            "      $unbound=$explicit + @{ResumeOfLaunchId=[guid]::NewGuid().ToString()}",
+            "      Assert-True ((Plan $unbound).capacityForecastStatus -ceq 'in-force') 'a bare prior launch ID did not earn an exemption'"
+          ]
+        },
+        {
+          "offset": 245,
+          "remove": 1,
+          "original": [
+            "      $label='synthetic-capacity-resume';$request='a'*64;$ackPath=Join-Path $runtime \"dispatch-start-$request.json\""
+          ],
+          "replacement": [
+            "      $source='synthetic-capacity-prior';$label=\"$source.wd1.aabb0011\";$priorId=[guid]::NewGuid().ToString()",
+            "      $priorTranscript=Join-Path $runtime \"$source.jsonl\"",
+            "      [IO.File]::WriteAllText($priorTranscript,'{}')",
+            "      $fixtureStart=[DateTime]::UtcNow.ToString('o')",
+            "      Write-Json (Join-Path $runtime \"watchdog-lane-$source.json\") @{",
+            "        schemaVersion='watchdog-lane/v2';label=$source;laneRole='implementation';launchId=$priorId",
+            "        attemptId='synthetic-resume';relaunchCount=0;worktree=$repo;state='exited';exitCode=1",
+            "        launcherPid=2147483647;launcherStartIdentity=$fixtureStart;childPid=2147483646;childStartIdentity=$fixtureStart",
+            "        partialReportPath=$priorTranscript;ownershipRecordPath=(Join-Path $runtime \"dispatch-launch-$priorId.json\")",
+            "      }",
+            "      $observation=\"synthetic-resume`n$priorId`nOWNER_DEAD`n2\"",
+            "      $request=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($observation))).ToLowerInvariant()",
+            "      $ackPath=Join-Path $runtime \"dispatch-start-$request.json\""
+          ]
+        },
+        {
+          "offset": 247,
+          "remove": 1,
+          "original": [
+            "        -WatchdogRelaunchCount 1 -SemanticAttemptId synthetic-resume -StartRequestIdentity $request -StartAcknowledgementPath $ackPath `"
+          ],
+          "replacement": [
+            "        -WatchdogRelaunchCount 1 -ResumeOfLaunchId $priorId -SemanticAttemptId synthetic-resume -StartRequestIdentity $request -StartAcknowledgementPath $ackPath `"
+          ]
+        },
+        {
+          "offset": 252,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      $selection=$record",
+            "      $record=Get-Content (Join-Path $runtime 'dispatch-log.jsonl') -Tail 2|Select-Object -First 1|ConvertFrom-Json -DateKind String",
+            "      Assert-True ($selection.enforcement -ceq 'exempt:relaunch' -and $selection.attemptId -ceq $record.attemptId) 'bound relaunch receipt was not adjacent'"
           ]
         },
         {

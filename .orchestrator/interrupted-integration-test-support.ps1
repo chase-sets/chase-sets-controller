@@ -1536,7 +1536,7 @@ exit $LASTEXITCODE
         (Test-Path -LiteralPath $f.capturePath)){
       throw "9334 historical native resume did not preserve entry, lineage, clean completion or absent capture $($run.resultPath)"
     }
-    $rows=[IO.File]::ReadAllLines($ledgerPath)
+    $rows=@(Read-SyntheticNextWorkResumeLedger $ledgerPath)
     if($rows.Length-ne$priorRows.Length+1-or-not[string]::Equals(($rows[0..($priorRows.Length-1)]-join"`n"),($priorRows-join"`n"),[StringComparison]::Ordinal)){
       throw "9334 historical native resume changed prior ledger or appended unexpected authority $($run.resultPath)"
     }

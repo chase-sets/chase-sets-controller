@@ -67,34 +67,123 @@ try {
   $tokens=$null;$errors=$null
   $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'dispatch-lane.ps1'),[ref]$tokens,[ref]$errors)
   if($errors.Count){throw 'launcher parse failed'}
+  $selector=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkDispatchSelection'},$true))
+  Assert-True ($selector.Count -eq 1) 'ranked launch must have one selection call'
+  $fallback=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkUnavailableSelection'},$true))
+  $readers=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -ceq '$readNextWorkCensus'},$true))
+  Assert-True ($readers.Count -eq 1 -and $fallback.Count -eq 1 -and
+    $selector[0].Extent.Text.EndsWith('-ReadCensus $readNextWorkCensus') -and
+    $fallback[0].Extent.Text.EndsWith('-Issue $Issue -ReadCensus $readNextWorkCensus')) 'both next-work paths must bind the same census callback'
+  $readback=& {
+    $runtimeRoot=$routingRoot; $tempRoot=$routingRoot; $container=$routingRoot
+    . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
+    function Get-LiveDispatchOwnership([string]$RuntimeRoot,[string]$TempRoot,[string]$ContainerRoot,[int]$DeadlineMs,[switch]$ProductCensus,[switch]$IncludeAttachedProduct) {
+      [pscustomobject]@{ product=[bool]$ProductCensus; attached=[bool]$IncludeAttachedProduct; roots=@($RuntimeRoot,$TempRoot,$ContainerRoot)
+        proofBudget=(Invoke-ProductCensusEvaluation { param($budget) $budget.deadline } $DeadlineMs) }
+    }
+    & (& ([scriptblock]::Create($readers[0].Right.Extent.Text)))
+  }
+  Assert-True ($readback.product -and $readback.attached -and $readback.roots.Count -eq 3 -and
+    @($readback.roots | Where-Object { $_ -cne $routingRoot }).Count -eq 0) 'ranked launch must use the strict attached-product census for its own runtime roots'
+  Assert-True ($readback.proofBudget -eq 60000) 'ranked attached-product proof did not inherit the full fleet budget'
+  Write-Output 'PASS ranked launch census callback requests strict attached-product proof with fleet budget'
   $calls=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.Extent.Text.Contains('-DispatchRoutingSchema $routingSchema')},$true))
   if($calls.Count -ne 1){throw 'routing call must have one canonical owner'}
   $block=$calls[0].Parent
   while($block -isnot [Management.Automation.Language.IfStatementAst]){$block=$block.Parent}
   $routingScriptRoot=$PSScriptRoot
-  foreach($role in @('implementation','planning','review','decision')){
+  $evidenceRuntime=Join-Path $routingRoot 'evidence'
+  $evidenceLogs=Join-Path $evidenceRuntime 'logs'
+  [void][IO.Directory]::CreateDirectory($evidenceLogs)
+  $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
+  $stderrPath=Join-Path $evidenceLogs "next-work-$stamp.stderr"
+  $failurePath=Join-Path $evidenceLogs "next-work-$stamp.failure.json"
+  [IO.File]::WriteAllBytes($stderrPath,[byte[]]::new(0))
+  $failureReceipt=[ordered]@{schemaVersion='next-work-producer-failure/v1';observedAt=[DateTime]::UtcNow.ToString('o');
+    exitCode=17;stderrSha256=(Get-FileHash -LiteralPath $stderrPath).Hash.ToLowerInvariant()}
+  [IO.File]::WriteAllText($failurePath,($failureReceipt | ConvertTo-Json -Compress))
+  $cases=@(
+    @{role='implementation';mode='fresh';enforcement=$null},
+    @{role='implementation';mode='ranked';enforcement='enforced'},
+    @{role='implementation';mode='unavailable';enforcement='unavailable'},
+    @{role='implementation';mode='relaunch';enforcement='exempt:relaunch';noIssue=$true},
+    @{role='implementation';mode='incomplete-relaunch';enforcement=$null},
+    @{role='implementation';mode='resume';enforcement='exempt:resume'},
+    @{role='implementation';mode='integration-relaunch';enforcement='exempt:relaunch';noIssue=$true},
+    @{role='implementation';mode='integration';enforcement='exempt:integration'},
+    @{role='planning';mode='planning';enforcement='exempt:planning'},
+    @{role='review';mode='review';enforcement=$null},
+    @{role='decision';mode='decision';enforcement=$null}
+  )
+  foreach($case in $cases){
     & {
-      param($LaneRole)
+      param($Case)
+      $LaneRole=$Case.role
       $PSScriptRoot=$routingScriptRoot
       $runtimeRoot=$routingRoot;$worktreeResolved=$routingRoot;$admissionLane='synthetic-seat';$admissionBranch='synthetic/8526';$admissionHead='a'*40
-      $Label='123-impl-g1';$SemanticAttemptId='123-impl-g1';$stdoutPath=Join-Path $routingRoot "$Label.jsonl"
+      $Label="123-impl-g1-$($Case.mode)";$SemanticAttemptId='123-impl-g1';$stdoutPath=Join-Path $routingRoot "$Label.jsonl"
+      $integrationResume=$null;$integrationTarget=$null;$WatchdogRelaunchCount=0;$ResumeOfLaunchId='';$StartRequestIdentity=''
+      $watchdogContinuation=$Case.mode -cin @('relaunch','integration-relaunch')
+      if($Case.mode -cin @('relaunch','incomplete-relaunch','integration-relaunch')){$WatchdogRelaunchCount=1}
+      if($Case.mode -cin @('relaunch','integration-relaunch')){$ResumeOfLaunchId=[guid]::NewGuid().ToString();$StartRequestIdentity='b'*64}
+      if($Case.mode -ceq 'resume'){$integrationResume=[pscustomobject]@{sources=@{attemptId=$SemanticAttemptId}}}
+      if($Case.mode -cin @('integration','integration-relaunch')){$integrationTarget=[pscustomobject]@{repository='chase-sets/chase-sets'}}
       $Harness='codex';$Model='gpt-6.1-sol';$Effort='high';$Row=4;$Placement='provisional'
       if($LaneRole -cne 'implementation'){$Row=0;$Placement='';$admissionBranch=''}
       $Issue=908526;$PSBoundParameters['Issue']=$Issue
+      $nextWorkSelection=if($Case.mode -ceq 'ranked'){
+        [ordered]@{enforcement='enforced';laneClass='product';action='implement';frontierRank=1
+          nextWorkGeneratedAt='2026-12-04T22:00:00.000Z';nextWorkSha256=('b'*64);skippedAbove=@();outOfOrderReason=$null;outOfOrderEvidence=$null}
+      } elseif($Case.mode -ceq 'unavailable'){
+        Import-Module (Join-Path $routingScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+        Resolve-NextWorkUnavailableSelection -Path $stderrPath -RuntimeRoot $evidenceRuntime -Issue 908526 -ReadCensus {
+          [pscustomobject]@{health=@{status='ok'};activeLanes=@()}
+        }
+      }
       $capacity=[pscustomobject]@{forecastBytes=$null;capacityForecastStatus='not-evaluated';capacityDecisionDigest=$null;capacityFlip=$null;capacityShadowFlip=$null;capacityFlipSkip=$null}
       $dispatchRouting=[pscustomobject]@{policyGeneration=1L;registryAuthorityDigest='synthetic';family='sol';slot='explicit';usedLastKnownGood=$false}
       $RoutingStateRoot=$env:CHASE_SETS_ROUTING_DATA_ROOT;$RoutingLkgPath=$env:CHASE_SETS_ROUTING_LKG_PATH
+      $ledger=Join-Path $routingRoot 'dispatch-log.jsonl'
+      $before=if (Test-Path -LiteralPath $ledger) { @(Get-Content -LiteralPath $ledger).Count } else { 0 }
       $launcherStartedAt=[datetime]::UtcNow.ToString('o')
-      & ([scriptblock]::Create("param(`$Issue)`n`$PSScriptRoot='$($routingScriptRoot.Replace("'","''"))';`n"+$block.Extent.Text)) -Issue $Issue
+      $routeStatement=[scriptblock]::Create("param(`$Issue)`n`$PSScriptRoot='$($routingScriptRoot.Replace("'","''"))';`n"+$block.Extent.Text)
+      if($Case.noIssue){& $routeStatement}else{& $routeStatement -Issue $Issue}
       $recordedAt=[datetime]::UtcNow.ToString('o')
-      $rows=@(Get-Content -LiteralPath (Join-Path $routingRoot 'dispatch-log.jsonl')|ConvertFrom-Json -DateKind String)
-      $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($rows[-1].ts).ToUniversalTime()
+      $rows=@(Get-Content -LiteralPath $ledger|ConvertFrom-Json -DateKind String)
+      $added=@($rows | Select-Object -Skip $before)
+      $route=$added[0]
+      $wantCount=if ($Case.enforcement) { 2 } else { 1 }
+      Assert-True ($added.Count -eq $wantCount -and $route.kind -ceq 'dispatch') "unexpected routing/selection row count for $($Case.mode)"
+      if ($Case.enforcement) {
+        $selection=$added[1]
+        Assert-True ($selection.kind -ceq 'next-work-selection' -and $selection.schema -ceq 'next-work-selection/v1' -and
+          $selection.enforcement -ceq $Case.enforcement -and $selection.laneRole -ceq $LaneRole -and
+          $selection.attemptId -ceq $route.attemptId -and $selection.label -ceq $route.label -and
+          $selection.issue -eq $route.issue -and $selection.ts -ceq $route.ts) "$($Case.mode) did not write one adjacent, identity-bound selection"
+        if($Case.mode -ceq 'ranked'){
+          Assert-True ($selection.frontierRank -eq 1 -and $selection.action -ceq 'implement' -and
+            $selection.nextWorkSha256 -ceq ('b'*64) -and $selection.skippedAbove -is [array]) 'ranked receipt lost the frontier or evidence binding'
+        } elseif($Case.mode -ceq 'unavailable'){
+          Assert-True ($selection.producerExitCode -eq 17) 'unavailable receipt lost the observed nonzero exit'
+          foreach($field in @('laneClass','action','frontierRank','nextWorkGeneratedAt','nextWorkSha256','skippedAbove','outOfOrderReason','outOfOrderEvidence')){
+            Assert-True ($null -eq $selection.$field) "unavailable receipt fabricated $field"
+          }
+        }
+      }
+      $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($route.ts).ToUniversalTime()
       if($routeTime -lt $start.AddTicks(-($start.Ticks % [timespan]::TicksPerMillisecond)) -or $routeTime -ge [datetime]::Parse($recordedAt).ToUniversalTime()){throw 'launch-route-before-ownership-record: real statement timing no longer brackets routing'}
-      if($rows[-1].laneRole -cne $LaneRole -or $rows[-1].issue -ne 908526){throw "launch-label-issue-resolution: $LaneRole routing did not preserve explicit Issue over label"}
+      $expectedIssue=if(-not $Case.noIssue){908526}
+      if(-not $Case.noIssue -and ($route.laneRole -cne $LaneRole -or $route.issue -ne $expectedIssue)){throw "launch-label-issue-resolution: $LaneRole routing did not preserve explicit Issue over label"}
+      if($Case.noIssue -and ($route.laneRole -cne $LaneRole -or $null -ne $route.issue)){throw "watchdog or planning wrote an inferred issue"}
       . (Join-Path $routingScriptRoot 'dispatch-ownership.ps1')
       # Every role writes the v3 routing row (#9282); planning and review rows carry and validate the five capacity fields.
-      if($rows[-1].dispatchRoutingSchema -cne 'watchdog-dispatch-routing/v3' -or -not (Test-DispatchRoutingLedgerEvidence $rows[-1])){throw "launch-label-issue-resolution: capacity v3 issue evidence was not preserved for $LaneRole"}
-      if($LaneRole -cne 'implementation' -and ($null -ne $rows[-1].placement -or $rows[-1].placementSource -cne 'row-0-explicit' -or $rows[-1].branch -cne '' -or $rows[-1].head -cne $admissionHead)){throw 'launch-label-issue-resolution: absent placement or detached head was fabricated'}
+      if($route.dispatchRoutingSchema -cne 'watchdog-dispatch-routing/v3' -or -not (Test-DispatchRoutingLedgerEvidence $route)){throw "launch-label-issue-resolution: capacity v3 issue evidence was not preserved for $LaneRole"}
+      if($LaneRole -cne 'implementation' -and ($null -ne $route.placement -or $route.placementSource -cne 'row-0-explicit' -or $route.branch -cne '' -or $route.head -cne $admissionHead)){throw 'launch-label-issue-resolution: absent placement or detached head was fabricated'}
+      if($Case.noIssue){
+        Write-Output "PASS launch-route-before-ownership-record real launcher role=$LaneRole mode=$($Case.mode) issue=null"
+        return
+      }
       . (Join-Path $routingScriptRoot 'velocity-metrics.ps1')
       $instant=[datetime]::UtcNow;$stamp=$instant.ToString('o')
       $facts=[pscustomobject]@{complete=$true;gaps=@();merges=@();lastProductMergeAt=$stamp;productPrs=@();issueKinds=[pscustomobject]@{};ownershipStatus='ok';dispatchRows=$rows
@@ -104,10 +193,142 @@ try {
         }
       $report=Get-VelocityReport $facts $instant @()
       if(@($report.metrics.flowingProductIssues).Count -ne 1 -or $report.metrics.flowingProductIssues[0] -ne 908526 -or @($report.metrics.readyNotInFlight).Count){throw "launch-issue-no-host-row: role=$LaneRole flowing=$($report.metrics.flowingProductIssues -join ',') idle=$($report.metrics.readyNotInFlight -join ',') gaps=$($report.gaps -join ',')"}
-      Write-Output "PASS launch-route-before-ownership-record real launcher role=$LaneRole issue=908526"
-    } $role
+      Write-Output "PASS launch-route-before-ownership-record real launcher role=$LaneRole mode=$($Case.mode) issue=908526"
+    } $case
   }
   Write-Output 'PASS launch-label-issue-resolution real launcher statement -> logger, all roles, explicit Issue wins (synthetic)'
+  $guardRoot=Join-Path $routingRoot 'ranked-refusal'
+  [void][IO.Directory]::CreateDirectory($guardRoot)
+  $guardArgs=@{Harness='codex';Model='gpt-6.1-sol';Effort='high';Row=4;Placement='provisional';LaneRole='implementation';Issue=908526
+    PromptFile=(Join-Path $guardRoot 'never-read.prompt.txt');Worktree=$guardRoot;Label='ranked-refusal';DryRun=$true
+    ExecutablePath=(Join-Path $PSHOME 'pwsh.exe');TestRuntimeRoot=$guardRoot;TestTempRoot=$guardRoot
+    NextWorkPath=(Join-Path $guardRoot 'absent.json');RoutingStateRoot=$env:CHASE_SETS_ROUTING_DATA_ROOT;RoutingLkgPath=$env:CHASE_SETS_ROUTING_LKG_PATH}
+  $guardResult=@();$guardError=$null
+  try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @guardArgs) }
+  catch { $guardError=$_.Exception.Message }
+  Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
+    -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'invalid frontier reached the launch plan or wrote runtime bytes'
+  Write-Output 'PASS ranked launch refuses missing artifact before plan or runtime writes'
+  $guardArgs.Remove('NextWorkPath')
+  $guardArgs.NextWorkUnavailable=$stderrPath
+  $guardArgs.TestRuntimeRoot=$evidenceRuntime
+  $refusals=@(
+    @{name='missing';arguments=@{NextWorkUnavailable=(Join-Path $evidenceLogs 'missing.stderr')}},
+    @{name='empty-no-receipt';bytes=[byte[]]::new(0);noReceipt=$true},
+    @{name='blank-hash-mismatch';bytes=[byte[]](32,13,10)},
+    @{name='non-UTF8';bytes=[byte[]](255)},
+    @{name='oversized';bytes=[byte[]]::new(1MB+1)},
+    @{name='both';bytes=[Text.Encoding]::UTF8.GetBytes('synthetic failure');arguments=@{NextWorkPath=(Join-Path $routingRoot 'frontier.json')}},
+    @{name='review';arguments=@{LaneRole='review'}},
+    @{name='unnumbered';omitIssue=$true},
+    @{name='outside-logs';arguments=@{NextWorkUnavailable=(Join-Path $routingRoot 'outside.stderr')}}
+  )
+  [IO.File]::WriteAllText((Join-Path $routingRoot 'outside.stderr'),'not in the runtime logs')
+  foreach($case in $refusals){
+    if($case.ContainsKey('bytes')){[IO.File]::WriteAllBytes($stderrPath,$case.bytes)}
+    if($case.noReceipt){[IO.File]::Delete($failurePath)}
+    else{[IO.File]::WriteAllText($failurePath,($failureReceipt | ConvertTo-Json -Compress))}
+    $attempt=$guardArgs.Clone()
+    if($case.arguments){foreach($key in $case.arguments.Keys){$attempt[$key]=$case.arguments[$key]}}
+    if($case.omitIssue){$attempt.Remove('Issue')}
+    $guardResult=@();$guardError=$null
+    try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @attempt) }
+    catch { $guardError=$_.Exception.Message }
+    Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
+      -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count -and
+      -not (Test-Path -LiteralPath (Join-Path $evidenceRuntime 'dispatch-log.jsonl'))) "unavailable $($case.name) reached the launch plan or wrote runtime bytes"
+  }
+  Write-Output 'PASS unavailable launch refuses invalid evidence and incompatible admission before runtime writes'
+  [IO.File]::WriteAllBytes($stderrPath,[byte[]]::new(0))
+  $failureReceipt.observedAt=[DateTime]::UtcNow.ToString('o')
+  [IO.File]::WriteAllText($failurePath,($failureReceipt | ConvertTo-Json -Compress))
+  $guardResult=@();$guardError=$null
+  try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @guardArgs) }
+  catch { $guardError=$_.Exception.Message }
+  Assert-True ($guardError -clike 'dispatch-lane: prompt file not found:*' -and -not $guardResult.Count -and
+    -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'unavailable evidence did not preserve ordinary prompt admission'
+  Write-Output 'PASS captured producer failure reaches ordinary prompt admission without side effects'
+
+  $boundaryRoot=Join-Path $routingRoot 'launcher-boundary'
+  $boundaryScripts=Join-Path $boundaryRoot '.orchestrator'
+  [void][IO.Directory]::CreateDirectory($boundaryScripts)
+  foreach($name in @('dispatch-lane.ps1','routing-data.ps1','dispatch-ownership.ps1','integration-dispatch-contract.ps1',
+      'landed-integration-evidence.psm1','dispatch-claude-stream-audit.ps1','fleet-exclusive-admission.psm1','next-work-dispatch.psm1')){
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $boundaryScripts
+  }
+  $boundaryArgs=$guardArgs.Clone()
+  $boundaryArgs.Remove('NextWorkUnavailable')
+  $boundaryArgs.TestRuntimeRoot=$guardRoot
+  $assertBoundary={
+    param([string]$Expected,[hashtable]$Arguments=$boundaryArgs)
+    $result=@();$failure=$null
+    try { $result=@(& (Join-Path $boundaryScripts 'dispatch-lane.ps1') @Arguments) }
+    catch { $failure=$_.Exception.Message }
+    Assert-True ($failure -clike $Expected -and -not $result.Count -and
+      -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) "ranked boundary expected '$Expected', saw '$failure'"
+  }
+  & $assertBoundary 'NEXT_WORK_REQUIRED'
+  $overrideArgs=$guardArgs.Clone()
+  $overrideArgs.OutOfOrderReason='p0-emergency'
+  $overrideArgs.OutOfOrderEvidence='908526'
+  & $assertBoundary 'NEXT_WORK_OVERRIDE_INVALID' $overrideArgs
+  $overrideArgs.Remove('NextWorkUnavailable')
+  & $assertBoundary 'NEXT_WORK_OVERRIDE_INVALID' $overrideArgs
+  $overrideArgs.NextWorkPath=Join-Path $guardRoot 'never-read.frontier.json'
+  $overrideArgs.Remove('OutOfOrderEvidence')
+  & $assertBoundary 'NEXT_WORK_OVERRIDE_INVALID' $overrideArgs
+  & git -C $boundaryRoot init -q
+  if($LASTEXITCODE -ne 0){throw 'could not initialize the inert launcher fixture'}
+  & git -C $boundaryRoot remote add origin https://github.com/chase-sets/chase-sets-controller.git
+  if($LASTEXITCODE -ne 0){throw 'could not configure the inert controller fixture'}
+  & $assertBoundary 'dispatch-lane: prompt file not found:*'
+  [void][IO.Directory]::CreateDirectory((Join-Path $boundaryRoot 'main'))
+  & $assertBoundary 'NEXT_WORK_REQUIRED'
+  $withoutIssue=$boundaryArgs.Clone()
+  $withoutIssue.Remove('Issue')
+  & $assertBoundary 'NEXT_WORK_ISSUE_REQUIRED' $withoutIssue
+
+  $relaunchArgs=$withoutIssue.Clone()
+  $relaunchArgs.WatchdogRelaunchCount=1
+  & $assertBoundary 'NEXT_WORK_RELAUNCH_UNBOUND' $relaunchArgs
+  $relaunchArgs.ResumeOfLaunchId=[guid]::NewGuid().ToString()
+  $relaunchArgs.SemanticAttemptId='synthetic-attempt'
+  $relaunchArgs.StartRequestIdentity='a'*64
+  $relaunchArgs.StartAcknowledgementPath=Join-Path $guardRoot "dispatch-start-$($relaunchArgs.StartRequestIdentity).json"
+  $relaunchArgs.Label='prior.wd1.aabb0011'
+  & $assertBoundary 'NEXT_WORK_RELAUNCH_UNBOUND' $relaunchArgs
+  $watchRuntime=Join-Path $routingRoot 'watchdog-prior'
+  [void][IO.Directory]::CreateDirectory($watchRuntime)
+  $relaunchArgs.TestRuntimeRoot=$watchRuntime
+  $priorTranscript=Join-Path $watchRuntime 'prior.jsonl'
+  [IO.File]::WriteAllText($priorTranscript,'{}')
+  $fixtureStart=[DateTime]::UtcNow.ToString('o')
+  $priorSpec=@{schemaVersion='watchdog-lane/v2';label='prior';laneRole='implementation';launchId=$relaunchArgs.ResumeOfLaunchId
+    attemptId=$relaunchArgs.SemanticAttemptId;relaunchCount=0;worktree=$guardRoot;state='exited';exitCode=1
+    launcherPid=2147483647;launcherStartIdentity=$fixtureStart;childPid=2147483646;childStartIdentity=$fixtureStart
+    partialReportPath=$priorTranscript;ownershipRecordPath=(Join-Path $watchRuntime "dispatch-launch-$($relaunchArgs.ResumeOfLaunchId).json")}
+  $priorSpecPath=Join-Path $watchRuntime 'watchdog-lane-prior.json'
+  [IO.File]::WriteAllText($priorSpecPath,($priorSpec | ConvertTo-Json -Compress))
+  $relaunchArgs.StartAcknowledgementPath=Join-Path $watchRuntime "dispatch-start-$($relaunchArgs.StartRequestIdentity).json"
+  & $assertBoundary 'NEXT_WORK_RELAUNCH_UNBOUND' $relaunchArgs
+  $requestBytes=[Text.Encoding]::UTF8.GetBytes("$($relaunchArgs.SemanticAttemptId)`n$($relaunchArgs.ResumeOfLaunchId)`nOWNER_DEAD`n2")
+  $relaunchArgs.StartRequestIdentity=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($requestBytes)).ToLowerInvariant()
+  $relaunchArgs.StartAcknowledgementPath=Join-Path $watchRuntime "dispatch-start-$($relaunchArgs.StartRequestIdentity).json"
+  foreach($badPrior in @(@{attemptId='other-attempt'},@{worktree=$watchRuntime},@{relaunchCount=1})){
+    $changed=$priorSpec.Clone()
+    foreach($key in $badPrior.Keys){$changed[$key]=$badPrior[$key]}
+    [IO.File]::WriteAllText($priorSpecPath,($changed | ConvertTo-Json -Compress))
+    & $assertBoundary 'NEXT_WORK_RELAUNCH_UNBOUND' $relaunchArgs
+  }
+  [IO.File]::WriteAllText($priorSpecPath,($priorSpec | ConvertTo-Json -Compress))
+  & $assertBoundary 'dispatch-lane: prompt file not found:*' $relaunchArgs
+  $priorSpec.state='running'
+  $priorSpec.exitCode=$null
+  $priorSpec.launcherPid=$PID
+  $priorSpec.launcherStartIdentity=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+  [IO.File]::WriteAllText($priorSpecPath,($priorSpec | ConvertTo-Json -Compress))
+  & $assertBoundary 'NEXT_WORK_RELAUNCH_UNBOUND' $relaunchArgs
+  Write-Output 'PASS product issue and ranked evidence required except for a canonical watchdog continuation'
 } finally {
   if([IO.Path]::GetFullPath($routingRoot).StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $routingRoot -Recurse -Force}
 }
@@ -334,6 +555,7 @@ function New-AdmissionLauncherSubject(
   $subjectRoot = Join-Path $admissionMatrixRoot "subject-$Name"
   $scriptRoot = Join-Path $subjectRoot ".orchestrator"
   New-Item -ItemType Directory -Path (Join-Path $scriptRoot "contracts") -Force | Out-Null
+  Initialize-SyntheticControllerDispatchRoot $subjectRoot
   foreach ($relative in @(
     "agentpools-endpoint.ps1",
     "agentpools-work-advice.ps1",
@@ -345,6 +567,7 @@ function New-AdmissionLauncherSubject(
     "heavy-admission-preload.cjs",
     "invoke-heavy-verifier.ps1",
     "log-event.ps1",
+    "next-work-dispatch.psm1",
     "orchestration-log-lock.psm1",
     "review-head-contract.psm1",
     "routing-data.ps1"
@@ -1889,7 +2112,9 @@ $supportedGates = @("verify:static", "check:static", "test:scripts", "verify:tes
     Assert-True ($observed.status-ceq'LIVE_SLOW') "automatic row-$($selection.row) plan was not accepted by the watchdog"
     Write-Output "PASS F3 automatic row=$($selection.row) harness=$($plan.harness) placement=$($selection.placement) watchdog=$($observed.status)"
   }
-  $placementMutantRoot=Join-Path $testRoot 'dispatch-placement-mutant';New-Item -ItemType Directory -Force -Path $placementMutantRoot|Out-Null
+  $placementSubjectRoot=Join-Path $testRoot 'dispatch-placement-mutant'
+  $placementMutantRoot=Join-Path $placementSubjectRoot '.orchestrator';New-Item -ItemType Directory -Force -Path $placementMutantRoot|Out-Null
+  Initialize-SyntheticControllerDispatchRoot $placementSubjectRoot
   Get-ChildItem $PSScriptRoot -File|Copy-Item -Destination $placementMutantRoot
   $placementMutant=Join-Path $placementMutantRoot 'dispatch-lane.ps1';$placementSource=Get-Content -LiteralPath $launcher -Raw
   $placementNeedle="`$automaticPolicyPlacement = if ([string]`$dispatchRouting.placement -ceq 'reserve') { 'override-Todd' } else { [string]`$dispatchRouting.placement }";Assert-True (([regex]::Matches($placementSource,[regex]::Escape($placementNeedle))).Count-eq1) 'F3 reserve mapping mutation anchor is not unique'

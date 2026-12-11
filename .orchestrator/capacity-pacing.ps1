@@ -74,7 +74,7 @@ function Get-PacingCensus([string]$Path, [string]$Runtime, [string]$Container, [
     } else {
       . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
       # A healthy fleet census routinely needs longer than its 5 s default.
-      Get-LiveDispatchOwnership -RuntimeRoot $Runtime -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $Container -DeadlineMs 60000 `
+      Get-LiveDispatchOwnership -RuntimeRoot $Runtime -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $Container -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) `
         -IncludeAttachedProduct:($Project -ceq 'chase-sets')
     }
   } catch { $result.reason = 'CENSUS_UNAVAILABLE'; return $result }

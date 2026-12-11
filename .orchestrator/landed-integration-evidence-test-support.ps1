@@ -251,7 +251,8 @@ exit $code
   $launcherRunner=Join-Path $root 'launch.ps1'
   [IO.File]::WriteAllText($launcherRunner,@'
 $cfg=Get-Content -Raw $env:SYNTHETIC_7926_CONFIG | ConvertFrom-Json -DateKind String
-& $cfg.dispatch -Harness codex -Model gpt-6-astra -Effort high -Row 7 -Placement override-Todd -LaneRole $cfg.role -PromptFile $cfg.prompt -Worktree $cfg.worktree -Label $cfg.label -ExecutablePath (Join-Path $PSHOME 'pwsh.exe') -TestArgumentList @('-NoProfile','-NonInteractive','-File',$cfg.harness) -TestRuntimeRoot $cfg.runtime
+$frontier = if ($cfg.nextWorkPath) { @{Issue=$cfg.pr;NextWorkPath=$cfg.nextWorkPath} } else { @{} }
+& $cfg.dispatch -Harness codex -Model gpt-6-astra -Effort high -Row 7 -Placement override-Todd -LaneRole $cfg.role -PromptFile $cfg.prompt -Worktree $cfg.worktree -Label $cfg.label -ExecutablePath (Join-Path $PSHOME 'pwsh.exe') -TestArgumentList @('-NoProfile','-NonInteractive','-File',$cfg.harness) -TestRuntimeRoot $cfg.runtime @frontier
 exit $LASTEXITCODE
 '@)
   $originalProducer = $producer
@@ -312,6 +313,9 @@ exit $LASTEXITCODE
     }
     $label="synthetic-7926-$mode";$resultPath=Join-Path $case 'result.json'
     $cfg=[ordered]@{dispatch=$dispatch;rebase=$rebase;harness=$harness;pr=$pr;original=$original;base=$base;branch=$branch;worktree=$repo;runtime=$runtime;history=$history;prompt=$prompt;label=$label;lane=$lane;role=$(if($mode -in @('review','planning')){$mode}else{'implementation'});foreignRelease=($mode -eq 'foreign-release');lateOwed=($mode -eq 'late-owed');legacy=($mode -eq 'legacy');owedPath=$owedPath;owedJson=$owedJson;resultPath=$resultPath}
+    if (-not $cfg.legacy -and $cfg.role -ceq 'implementation') {
+      $cfg.nextWorkPath=New-SyntheticNextWorkFrontier $runtime $pr
+    }
     $configPath=Join-Path $case 'config.json';[IO.File]::WriteAllText($configPath,($cfg|ConvertTo-Json -Compress));$env:SYNTHETIC_7926_CONFIG=$configPath
     $execution=Run-Process $launcherRunner @() (Join-Path $case 'execution')
     if ($mode -in @('review','planning')) {
@@ -321,6 +325,10 @@ exit $LASTEXITCODE
       continue
     }
     if(-not(Test-Path $resultPath)){throw "7926 $mode execution failed: $($execution.stdout) $($execution.stderr)"}
+    if ($cfg.nextWorkPath) {
+      $launchRows=@([IO.File]::ReadAllLines($history) | Select-Object -First 2 | ForEach-Object { $_ | ConvertFrom-Json -DateKind String })
+      Assert-SyntheticNextWorkPair $launchRows[0] $launchRows[1] 'enforced'
+    }
     $result=Get-Content -Raw $resultPath|ConvertFrom-Json -DateKind String
     Proof ($result.head -cne $original -and $result.remote -ceq $result.head -and (Native $repo @('merge-base',$base,$result.head)) -ceq $base) "$mode actual conflicting Git/bare-remote result"
     Proof ([IO.File]::ReadAllText($owedPath) -ceq $owedJson) "$mode original owed immutable through release"

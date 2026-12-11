@@ -5,7 +5,7 @@ The public repository is https://github.com/chase-sets/chase-sets-controller.
 `main` only. There are no PR triggers. Actions are SHA-pinned, tokens are
 read-only, checkout credentials are not persisted, and no repository secrets
 are required. A calibrated plan raises the shard count from 16 until the LPT
-predicted maximum is at most 200000 ms, capped at 48. Plan uses the recorded
+predicted maximum is at most 200000 ms, capped at 64. Plan uses the recorded
 shard count and timing estimates to schedule work. Stale, split, fallback and
 over-budget estimates are advisory; they cannot qualify a run or prevent it
 from collecting actual evidence. Merge checks every exact shard receipt,
@@ -22,7 +22,7 @@ appended; a dispatch without `role` stays `candidate`
 Legacy plans without `shardCount` still use exactly ten receipts. Tests within
 a shard run serially with PowerShell 7.6.5, Node 24.15.0 and pnpm 11.21.0.
 
-The r3 full-inventory expansion supports 16..48 shards. Its controller decision
+The r3 full-inventory expansion supports 16..64 shards. Its controller decision
 selects the smallest count with a packed maximum at most 270000 ms (10% below
 the unchanged 300000 ms bound), using current duration records and unchanged
 LPT packing, weights and history. The profile's count is metadata: set it with
@@ -123,7 +123,7 @@ minimum sample. Baseline, re-probe, calibration and gate records retain their
 original run/head/plan provenance; they are not relabeled as new executions.
 
 Run `controller-ci-prediction.ps1 -EvidenceDirectory <evidence> -CalibrationPlanPath
-<plan> -WriteProfile` to replay N=16..48 and record the chosen N (above). No
+<plan> -WriteProfile` to replay N=16..64 and record the chosen N (above). No
 count within 300000 ms means the profile needs decomposition before the
 prediction tool will approve it. The tool requires an observed estimate for
 each execution identity: `recorded`,

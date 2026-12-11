@@ -127,14 +127,31 @@ function Lane($Case,[switch]$Progress){
   $lane=@{label=$Case.label;runtimeRoot=$Case.runtime;transcriptPath=$Case.transcript;hostHoldPath=(Join-Path $Case.runtime "watchdog-host-hold-$($Case.label).json")}
   if($Progress){$lane.progressPath=$Case.progress};return $lane
 }
+function Assert-ReportedProcessExited([int]$ProcessId,[string]$ReportedAt,[string]$Message){
+  $reportTime=[datetimeoffset]::Parse($ReportedAt).UtcDateTime
+  $sample=Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+  if(-not$sample){return}
+  try {
+    # A process created after the report cannot be the watcher/helper that
+    # already emitted that report; every other live match remains a refusal.
+    if($sample.HasExited){return}
+    Check ($sample.StartTime.ToUniversalTime()-gt$reportTime) $Message
+  }finally{$sample.Dispose()}
+}
+$liveControl=Get-Process -Id $PID
+try{$liveStart=$liveControl.StartTime.ToUniversalTime()}finally{$liveControl.Dispose()}
+Assert-ReportedProcessExited $PID ($liveStart.AddTicks(-1).ToString('o')) 'post-report PID reuse is not a surviving fixture'
+$survivingControl=$null
+try{Assert-ReportedProcessExited $PID ($liveStart.ToString('o')) 'exact live fixture still fails cleanup'}catch{$survivingControl=$_.Exception.Message}
+Check ($survivingControl-ceq'ASSERTION FAILED: exact live fixture still fails cleanup') 'live helper cleanup negative control did not refuse'
 function Batch($Lanes,[string]$Name,[string[]]$Extra=@(),[string]$Subject=$entry,[double]$Window=3,[int]$Unchanged=1){
   $manifest=Join-Path $root "$Name.lanes.json";Json $manifest @($Lanes)
   $r=Run-Native $Subject (@('-LanesPath',$manifest,'-PollSeconds','0.05','-UnchangedPolls',[string]$Unchanged,'-WindowSeconds',[string]$Window)+$Extra) $Name
   $events=@($r.stdout-split"`r?`n"|Where-Object{$_}|ForEach-Object{$_|ConvertFrom-Json -DateKind String})
   $r|Add-Member events $events
-  Check (@(Get-Process -Id $r.pid -ErrorAction SilentlyContinue).Count-eq0) 'batch process survived return'
+  Assert-ReportedProcessExited $r.pid $events[-1].at 'batch process survived return'
   foreach($event in @($events|Where-Object{$_.event-in@('OBSERVATION','REDUCER_FAILURE')-and$_.transportPid})){
-    Check (@(Get-Process -Id $event.transportPid -ErrorAction SilentlyContinue).Count-eq0) 'watcher helper survived observation'
+    Assert-ReportedProcessExited $event.transportPid $event.at 'watcher helper survived observation'
   }
   return $r
 }
@@ -511,12 +528,30 @@ try{
     }
     if('day-after-error-and-observation'-in$run8186){
       $P=$planningDead
-      $dayStub=Stub 'day-error-lane' ('if($Label-ceq'''+$A.label+'''){'+$fail19+'}'+"`n"+'& '''+$reducer.Replace("'","''")+''' @PSBoundParameters;exit $LASTEXITCODE')
+      # Poll-Clock already fixes sweep count. Hold process evidence fixed too:
+      # a PID from the earlier dead producer can be reused between sweeps.
+      # The real reducer still decides the role outcome; mixed-role-isolation
+      # exercises its native process reads separately.
+      $dayObservation=Join-Path $root 'day-planning-observation.json'
+      $dayInstant=[datetimeoffset]::UtcNow.ToString('o')
+      Json $dayObservation @{ownerState='dead';descendantState='none';transcriptStopped=$true;observedAt=$dayInstant;nowUtc=$dayInstant}
+      $dayStub=Stub 'day-error-lane' ('if($Label-ceq'''+$A.label+'''){'+$fail19+'}'+"`n"+'& '''+$reducer.Replace("'","''")+''' @PSBoundParameters -ObservationFixture '''+$dayObservation.Replace("'","''")+''';exit $LASTEXITCODE')
       $cycleEntry=Poll-Clock 'AC8186-two-cycles' 4
       $r=Batch @((Lane $A),(Lane $P)) 'AC8186-two-cycles' @('-ReducerScript',$dayStub) $cycleEntry 8 2
       Reducer-Failure $r 'REDUCER_EXIT' '8186 two cycles: error lane stays a contained, unresolved REDUCER_EXIT' 'WINDOW_EXPIRED' $A.label
-      Check (@(Events $r REDUCER_FAILURE $A.label).Count-ge2-and@(Events $r OBSERVATION $P.label|Where-Object status -ceq OBSERVATION_ONLY).Count-ge2-and@(Events $r OBSERVATION $P.label|Where-Object status -cne OBSERVATION_ONLY).Count-eq0-and@(Events $r OBSERVATION $A.label).Count-eq0) '8186 two cycles: error and observation-only lanes both stayed watched into a second cycle'
+      $twoCycles={
+        param($Result)
+        $errorCycles=@(Events $Result REDUCER_FAILURE $A.label).Count
+        $planningObservations=@(Events $Result OBSERVATION $P.label)
+        $observationCycles=@($planningObservations|Where-Object status -ceq OBSERVATION_ONLY).Count
+        $errorLaneObservations=@(Events $Result OBSERVATION $A.label).Count
+        Check ($errorCycles-ge2-and$observationCycles-ge2-and$planningObservations.Count-eq$observationCycles-and$errorLaneObservations-eq0) "8186 two cycles: error and observation-only lanes both stayed watched into a second cycle (errors=$errorCycles; planning=$observationCycles/$($planningObservations.Count); planningStatuses=$($planningObservations.status-join','); errorObservations=$errorLaneObservations)"
+      }
+      & $twoCycles $r
       Cadence $r 2
+      $statusMutant=[pscustomobject]@{events=($r.events|ConvertTo-Json -Depth 12|ConvertFrom-Json -DateKind String)}
+      (Events $statusMutant OBSERVATION $P.label)[1].status='OWNERSHIP_UNKNOWN'
+      Reject-Mutant 'unknown-second-planning-observation' {& $twoCycles $statusMutant}
       $mutant=Mutate 'mark-observation-terminal' "`$lane.terminal=`$result.status-cin@('TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP')" "`$lane.terminal=`$result.status-cin@('TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','OBSERVATION_ONLY')"
       $mutant=Poll-Clock 'AC8186-two-cycles-terminal-mutant' 4 $mutant
       $m=Batch @((Lane $A),(Lane $P)) 'AC8186-terminal-mutant' @('-ReducerScript',$dayStub) $mutant 8 2

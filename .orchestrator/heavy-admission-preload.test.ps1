@@ -1,6 +1,8 @@
-param([switch]$ClassifierOnly, [switch]$IdentityOnly, [switch]$DerivedOnly, [switch]$LaneEvolutionOnly, [switch]$E2eGateOnly, [switch]$AcceptAnyHeadMutant, [string]$GuardRevision = '', [switch]$NativeSpawnOnly, [switch]$PassUnknownSpawnShapeMutant)
+param([switch]$ClassifierOnly, [switch]$IdentityOnly, [switch]$DerivedOnly, [switch]$LaneEvolutionOnly, [switch]$E2eGateOnly, [switch]$AcceptAnyHeadMutant, [string]$GuardRevision = '', [switch]$NativeSpawnOnly, [switch]$PassUnknownSpawnShapeMutant, [string]$Part)
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'suite-parts.ps1')
+Assert-SuiteSelection $Part @('derived-routing','derived-protection','browser-probe','classifier','identity-gates','contention') $PSBoundParameters @('ClassifierOnly','IdentityOnly','DerivedOnly','LaneEvolutionOnly','E2eGateOnly','AcceptAnyHeadMutant','GuardRevision','NativeSpawnOnly','PassUnknownSpawnShapeMutant')
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
 $routingTestScope=Enter-RoutingDataTestScope
 try {
@@ -998,6 +1000,7 @@ $parameters = $fixture.Parameters
     Write-Output "PASS $Name parentExit=29 childExit=$($result.status) warningLines=$(@($output.stderr -split "`n" | Where-Object { $_ -like 'heavy-admission: unguarded*' }).Count)"
   }
 
+  if (Test-SuitePart $Part 'derived-routing') {
   foreach ($directory in @($mainFixture, $outsideFixture, $nonGitFixture)) {
     Invoke-DerivedProbe { Invoke-DerivedTreeCase "derived-same-root-child-warns-once" $directory $directory }
   }
@@ -1032,6 +1035,8 @@ $parameters = $fixture.Parameters
       }
     }
   }
+  }
+  if (Test-SuitePart $Part 'derived-protection') {
   $configuration = New-AdmissionConfiguration $derivedLane "derived-lane" @{ Branch = "codex/derived-lane" }
   Invoke-DerivedProbe { Invoke-DerivedCase "config-present-wins-over-derived" $heavyShapes[0] $derivedLane $true $false @{
     CHASE_SETS_HEAVY_ADMISSION_CONFIG = $configuration
@@ -1111,6 +1116,7 @@ $parameters = $fixture.Parameters
     } finally {
       [IO.File]::WriteAllText($preload, $candidate)
     }
+  }
   }
   Assert-True ($derivedFailures.Count -eq 0) "derived admission failures ($($derivedFailures.Count)):`n$($derivedFailures -join "`n")"
 }
@@ -1327,7 +1333,7 @@ fs.writeFileSync(process.env.ADMISSION_MARKER, 'body-ran');
 
 try {
   Assert-DisposableRoot; if ($NativeSpawnOnly) { return }
-  Assert-FreshChildEnvironmentBoundary
+  if (Test-SuitePart $Part 'classifier') { Assert-FreshChildEnvironmentBoundary }
   if ($AcceptAnyHeadMutant) {
     $source = [IO.File]::ReadAllText($guard)
     $from = 'if ($ClaimedHead -cne $acquiredGitIdentity.Head -and'
@@ -1339,12 +1345,15 @@ try {
   if (-not $ClassifierOnly) {
   if ($IdentityOnly) { Test-AdmissionGitIdentity; return }
   $derivedFailure = $null
-  try { Test-DerivedAdmission } catch { $derivedFailure = $_ }
+  if (-not $Part -or $Part -cin @('derived-routing','derived-protection')) {
+    try { Test-DerivedAdmission } catch { $derivedFailure = $_ }
+  }
   if ($DerivedOnly) {
     if ($derivedFailure) { throw $derivedFailure }
     return
   }
 
+  if (Test-SuitePart $Part 'browser-probe') {
   # Parent-failing probe control: every production-like invocation shape must
   # refuse behind a live different owner before marker or output creation.
   $probeBlockerMarker = Join-Path $root "probe-blocker.marker"
@@ -1474,6 +1483,8 @@ try {
   Assert-True (Test-Path -LiteralPath $reverseGateMarker) "original repository gate admits after reverse-order probe release"
 
   }
+  }
+  if (Test-SuitePart $Part 'classifier') {
   # Static inventory covers Windows pnpm/npx aliases, shim-final CLI paths,
   # direct Node binary entrypoints, full-vs-focused Vitest, and builds.
   $classifierScript = Join-Path $root "classifier.cjs"
@@ -1827,8 +1838,10 @@ for (const [name, before, after, expectedFailure] of [
     Assert-True ([string]$case.actual -ceq [string]$case.expected) "shape '$($case.argv -join ' ')' classifies as '$($case.expected)' (actual '$($case.actual)')"
   }
   Write-Output "PASS classifier forms=$($classification.Count), eight suite data-position negatives, basename boundaries and two omission/boundary mutants"
+  }
   if ($ClassifierOnly) { return }
 
+  if (Test-SuitePart $Part 'identity-gates') {
   $focusedMarker = Join-Path $root "focused.marker"
   $focused = Start-NodeFixture $vitestScript @("run", "source\focused.test.ts") $laneA "lane-a" $focusedMarker
   Complete-Fixture $focused 0 "focused Vitest file" | Out-Null
@@ -1846,6 +1859,8 @@ for (const [name, before, after, expectedFailure] of [
   Test-LaneEvolution
   Test-E2eGate
 
+  }
+  if (Test-SuitePart $Part 'contention') {
   # Two inert lanes: a repository gate wins and a direct Playwright body never
   # executes. The refusal includes only bounded owner identity.
   $gateMarker = Join-Path $root "gate.marker"
@@ -1986,6 +2001,7 @@ for (const [name, before, after, expectedFailure] of [
   Wait-LockRelease "descendant drain and holder release"
 
   Write-Output "PASS heavy lane admission classifier and inert discriminators"
+  }
   if ($derivedFailure) { throw $derivedFailure }
 } finally {
   if (-not [string]::IsNullOrEmpty($descendantRelease) -and (Test-Path -LiteralPath $root)) {
@@ -2047,6 +2063,7 @@ for (const [name, before, after, expectedFailure] of [
 }
 } finally {
   try {
+    if (-not $Part -or $Part -ceq 'classifier') {
     # Exercise the actual native guard with inert endpoints, including ABIs this
     # Node cannot execute. Unknown shapes must never reach even the stub.
     $nativeGuardProbe = @'
@@ -2150,5 +2167,6 @@ console.log(`PASS native-spawn guard object=process_wrap,spawn_sync positional=p
     Write-Output $nativeGuardStdout.GetAwaiter().GetResult()
     [Console]::Error.Write($nativeGuardStderr.GetAwaiter().GetResult())
     Assert-True ($nativeGuardProcess.ExitCode -eq 0) "native spawn shape/refusal control exits 0 (actual=$($nativeGuardProcess.ExitCode))"
+    }
   } finally { Exit-RoutingDataTestScope $routingTestScope }
 }

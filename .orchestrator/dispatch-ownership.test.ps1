@@ -362,6 +362,7 @@ try {
     $advancedOwners.activeLanes[0].branch -ceq "opus/issue-6225-consent-bundles" -and
     $advancedOwners.activeLanes[0].head -ceq $advancedHead -and
     $advancedOwners.activeLanes[0].head -cne $advancedRecord.record.head) "advanced branch owner publishes live Git branch and head"
+  Assert-True ($advancedOwners.activeLanes[0].label -ceq $advancedRecord.record.label) "advanced branch owner preserves exact launch label for routing attribution"
 
   $createdWorktree = Add-ControlWorktree $identityMain "lane-02" "main-at-launch"
   $createdRuntime = New-ControlRuntime "branch-created-runtime"

@@ -87,6 +87,12 @@ param(
   [Parameter(Mandatory)][string]$Label,
   # Resolve, validate, and print the launch plan as JSON without launching.
   [switch]$DryRun,
+  # Read the current product frontier before a fresh implementation launch.
+  [string]$NextWorkPath,
+  # Captured stderr from this cycle's observed nonzero next-work producer exit.
+  [string]$NextWorkUnavailable,
+  [string]$OutOfOrderReason,
+  [string]$OutOfOrderEvidence,
   # Optional route inspection: run admission and the capacity resolver, print
   # JSON, and write no LKG cache, output, ledger row, snapshot or process.
   [switch]$PrepareRoute,
@@ -173,6 +179,46 @@ if ($LongProductGate -and $TestArgumentList) {
 if (($ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath) -and
     (-not $ExecutablePath -or -not $ResumeAdmissionObservedPath -or -not $ResumeAdmissionContinuePath)) { throw 'dispatch-lane: resume admission barrier requires paired isolated test paths and executable override' }
 if ($ReviewArtifact -and $LaneRole -cne 'review') { throw 'dispatch-lane: -ReviewArtifact requires -LaneRole review' }
+$container = Split-Path -Parent $PSScriptRoot
+$nextWorkSupplied = $PSBoundParameters.ContainsKey('NextWorkPath')
+$nextWorkFailed = $PSBoundParameters.ContainsKey('NextWorkUnavailable')
+$nextWorkRequested = $nextWorkSupplied -or $nextWorkFailed
+$nextWorkOverride = @{}
+foreach ($name in @('OutOfOrderReason','OutOfOrderEvidence')) {
+  if ($PSBoundParameters.ContainsKey($name)) { $nextWorkOverride[$name] = $PSBoundParameters[$name] }
+}
+if ($nextWorkOverride.Count -gt 0 -and ($nextWorkOverride.Count -ne 2 -or -not $nextWorkSupplied -or $nextWorkFailed)) {
+  throw 'NEXT_WORK_OVERRIDE_INVALID'
+}
+if (($nextWorkSupplied -and $nextWorkFailed) -or
+    ($nextWorkSupplied -and [string]::IsNullOrWhiteSpace($NextWorkPath)) -or
+    ($nextWorkFailed -and [string]::IsNullOrWhiteSpace($NextWorkUnavailable)) -or
+    ($nextWorkRequested -and ($LaneRole -cne 'implementation' -or
+    $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
+    $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0))) { throw 'NEXT_WORK_INVALID' }
+$rankedImplementation = $LaneRole -ceq 'implementation' -and $ReviewTarget -ceq 'product' -and
+  -not ($LongProductGate -or $IntegrationTargetPath -or $InterruptedIntegrationResumePath)
+$runtimeRoot = if ($TestRuntimeRoot) { [IO.Path]::GetFullPath($TestRuntimeRoot) } else { [IO.Path]::GetFullPath($PSScriptRoot) }
+$tempRoot = if ($TestTempRoot) { [IO.Path]::GetFullPath($TestTempRoot) } else { [IO.Path]::GetFullPath([IO.Path]::GetTempPath()) }
+if (($TestRuntimeRoot -or $TestTempRoot -or $TestClaudeManagedPolicyRoot) -and -not $ExecutablePath) {
+  throw "dispatch-lane: isolated runtime roots require the testing-only -ExecutablePath override"
+}
+$watchdogContinuation = $false
+if ($nextWorkRequested -or $rankedImplementation -or
+    ($WatchdogRelaunchCount -gt 0 -and -not $InterruptedIntegrationResumePath)) {
+  Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+  if ($WatchdogRelaunchCount -gt 0 -and -not $InterruptedIntegrationResumePath) {
+    if ($LaneRole -cne 'implementation') { throw 'NEXT_WORK_RELAUNCH_UNBOUND' }
+    Assert-NextWorkWatchdogRelaunch $runtimeRoot $tempRoot $Label $Worktree $ResumeOfLaunchId $SemanticAttemptId `
+      $WatchdogRelaunchCount $StartRequestIdentity $false
+    $watchdogContinuation = $true
+  }
+  if ($rankedImplementation -and -not $watchdogContinuation -and -not $nextWorkRequested -and
+      -not (Test-NextWorkControllerCheckout $container)) {
+    if ($Issue -lt 1) { throw 'NEXT_WORK_ISSUE_REQUIRED' }
+    throw 'NEXT_WORK_REQUIRED'
+  }
+}
 if ($PrepareRoute -and ($IntegrationTargetPath -or $InterruptedIntegrationResumePath -or $StartRequestIdentity -or $ResumeAdmissionObservedPath -or $ResumeAdmissionContinuePath)) {
   throw 'dispatch-lane: -PrepareRoute prepares fresh dispatch routes only'
 }
@@ -186,8 +232,8 @@ if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and
 
 function Resolve-DispatchRouting {
   if ([bool]$Model -ne [bool]$Effort) { throw 'dispatch-lane: explicit -Model and -Effort must be supplied together' }
-  # A paced route must compare before even refreshing the routing cache.
-  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute
+  # A paced or ranked route must pass admission before refreshing the cache.
+  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute -or $nextWorkRequested
   if (-not $Model) {
     if ($Row -lt 1) { throw 'dispatch-lane: row-based selection requires -Row 1..15' }
     return Resolve-RoutingSelection -Row $Row -Harness $Harness -Slot $Slot -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$readOnly
@@ -491,7 +537,6 @@ if ($Label -cnotmatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$") {
   throw "dispatch-lane: label must be a safe 1-200 character output stem"
 }
 
-$container = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "dispatch-ownership.ps1")
 . (Join-Path $PSScriptRoot 'integration-dispatch-contract.ps1')
 Import-Module (Join-Path $PSScriptRoot 'landed-integration-evidence.psm1') -Force -DisableNameChecking
@@ -531,7 +576,6 @@ if ($LaneRole -eq 'implementation' -and ($Row -lt 1 -or [string]::IsNullOrWhiteS
   throw 'dispatch-lane: implementation dispatch requires exact -Row and -Placement routing provenance'
 }
 . (Join-Path $PSScriptRoot "dispatch-claude-stream-audit.ps1"); Import-Module (Join-Path $PSScriptRoot "fleet-exclusive-admission.psm1") -Force -DisableNameChecking
-$runtimeRoot = if ($TestRuntimeRoot) { [IO.Path]::GetFullPath($TestRuntimeRoot) } else { [IO.Path]::GetFullPath($PSScriptRoot) }
 $lanePriority = Get-LanePriority (Join-Path $runtimeRoot 'lane-priority.json') $PriorityClass
 if ($integrationTarget -and (-not (Test-DispatchSamePath $integrationTarget.runtimeRoot $runtimeRoot) -or
     -not (Test-DispatchSamePath $IntegrationTargetPath (Join-Path $runtimeRoot "integration-request-$Label.json")) -or
@@ -544,13 +588,20 @@ if ($StartAcknowledgementPath) {
     throw 'dispatch-lane: start acknowledgement must be an exact runtime-root dispatch-start identity path'
   }
 }
-$tempRoot = if ($TestTempRoot) { [IO.Path]::GetFullPath($TestTempRoot) } else { [IO.Path]::GetFullPath([IO.Path]::GetTempPath()) }
-if (($TestRuntimeRoot -or $TestTempRoot -or $TestClaudeManagedPolicyRoot) -and -not $ExecutablePath) {
-  throw "dispatch-lane: isolated runtime roots require the testing-only -ExecutablePath override"
-}
 foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
   if (-not (Test-Path -LiteralPath $testRoot -PathType Container)) {
     throw "dispatch-lane: runtime root does not exist: $testRoot"
+  }
+}
+$nextWorkSelection = if ($nextWorkRequested) {
+  $readNextWorkCensus = {
+    Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container `
+      -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) -ProductCensus -IncludeAttachedProduct
+  }
+  if ($nextWorkFailed) {
+    Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable -RuntimeRoot $runtimeRoot -Issue $Issue -ReadCensus $readNextWorkCensus
+  } else {
+    Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus $readNextWorkCensus
   }
 }
 $providerCredentialNames = @(
@@ -783,6 +834,13 @@ if ($InterruptedIntegrationResumePath) {
   # the watchdog's automatic relaunch never carries it.
   $successorResume = $integrationResume.schemaVersion -ceq 'interrupted-canonical-integration/v3'
   if ($successorResume -and $WatchdogRelaunchCount -gt 0) { throw 'INTEGRATION_RESUME_SUCCESSOR: host-only successor dispatch' } # SUCCESSOR_GUARD_HOST_ONLY
+  if (-not $successorResume -and $WatchdogRelaunchCount -gt 0) {
+    if ($LaneRole -cne 'implementation') { throw 'NEXT_WORK_RELAUNCH_UNBOUND' }
+    Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force -DisableNameChecking
+    Assert-NextWorkWatchdogRelaunch $runtimeRoot $tempRoot $Label $Worktree $ResumeOfLaunchId $SemanticAttemptId `
+      $WatchdogRelaunchCount $StartRequestIdentity $true
+    $watchdogContinuation = $true
+  }
   if ($ordinaryResume) {
     if ($SemanticAttemptId -and $SemanticAttemptId -cne [string]$integrationResume.sources.attemptId) { throw 'INTEGRATION_RESUME_BINDING: semantic attempt mismatch' }
     $SemanticAttemptId = [string]$integrationResume.sources.attemptId
@@ -876,8 +934,8 @@ if ($ReviewTarget -ceq 'controller') {
 # Planning and review lanes are eligible (Todd 4388/6098327249); row 0,
 # relaunches, launch resumes, integration paths and a bound Todd override stay
 # exempt before the forecast is read.
-$capacityExempt=$Row -eq 0 -or $WatchdogRelaunchCount -gt 0 -or
-  [bool]$ResumeOfLaunchId -or [bool]$IntegrationTargetPath -or [bool]$InterruptedIntegrationResumePath -or $boundToddOverride
+$capacityExempt=$Row -eq 0 -or $watchdogContinuation -or
+  [bool]$IntegrationTargetPath -or [bool]$InterruptedIntegrationResumePath -or $boundToddOverride
 $capacityIssue=if ($PSBoundParameters.ContainsKey('Issue')) { [int]$Issue } elseif ($ReviewTarget -ceq 'controller') { [int]$ControllerIssue } else { 0 }
 $capacityReviewArtifact=if ($ReviewArtifact) { $ReviewArtifact } elseif ($LaneRole -ceq 'review' -and $ReviewTarget -ceq 'controller') { 'code' } else { '' }
 $capacity=Resolve-CapacityRouting -Selection $dispatchRouting -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath `
@@ -1234,6 +1292,21 @@ try {
     $routingIssue = @{}
     if ($PSBoundParameters.ContainsKey('Issue')) { $routingIssue.Issue = $Issue }
     elseif ($ReviewTarget -ceq 'controller') { $routingIssue.Issue = $ControllerIssue }
+    $routingSelection = @{}
+    $selectionExemption = if ($LaneRole -ceq 'planning') { 'exempt:planning' }
+    elseif ($LaneRole -ceq 'implementation') {
+      if ($watchdogContinuation) { 'exempt:relaunch' }
+      elseif ($integrationResume) { 'exempt:resume' }
+      elseif ($integrationTarget) { 'exempt:integration' }
+    }
+    if ($nextWorkSelection) {
+      $routingSelection.NextWorkSelection = $nextWorkSelection | ConvertTo-Json -Compress
+    } elseif ($selectionExemption) {
+      $routingSelection.NextWorkSelection = [ordered]@{
+        enforcement=$selectionExemption; laneClass=$null; action=$null; frontierRank=$null
+        nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null; outOfOrderReason=$null; outOfOrderEvidence=$null
+      } | ConvertTo-Json -Compress
+    }
     # Every role writes the v3 routing row with its five capacity fields.
     $routingSchema = 'watchdog-dispatch-routing/v3'
     $capacityEvidence = @{CapacityForecastStatus=$capacity.capacityForecastStatus;CapacityDecisionDigest=$capacity.capacityDecisionDigest
@@ -1245,7 +1318,7 @@ try {
         -DispatchWorktree $worktreeResolved -DispatchBranch $admissionBranch -DispatchHead $admissionHead `
         -PolicyGeneration $dispatchRouting.policyGeneration -RegistryAuthorityDigest $dispatchRouting.registryAuthorityDigest `
         -RoutingFamily $dispatchRouting.family -RoutingSlot $dispatchRouting.slot -UsedLastKnownGood $dispatchRouting.usedLastKnownGood `
-        @capacityEvidence `
+        @capacityEvidence @routingSelection `
         -RoutingStateRoot $RoutingStateRoot -RoutingLkgPath $RoutingLkgPath -OutFile (Join-Path $runtimeRoot 'dispatch-log.jsonl') -NoBoard | Out-Null
     } catch {
       if ($_.FullyQualifiedErrorId -notlike 'ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED*') { throw }

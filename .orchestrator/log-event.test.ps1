@@ -1,4 +1,4 @@
-[CmdletBinding()]param([switch]$AuthorityOnly,[switch]$RetiredOnly,[switch]$StrictOnly,[switch]$CapacityOnly,[switch]$BoardOnly,[switch]$ToddActionOnly,[switch]$LandedOnly,[switch]$LandedSharingOnly)
+[CmdletBinding()]param([switch]$AuthorityOnly,[switch]$RetiredOnly,[switch]$StrictOnly,[switch]$CapacityOnly,[switch]$BoardOnly,[switch]$ToddActionOnly,[switch]$LandedOnly,[switch]$LandedSharingOnly,[switch]$NextWorkOnly)
 if($CapacityOnly){& (Join-Path $PSScriptRoot 'dispatch-routing-data.test.ps1') -Case capacity-logger;return}
 $ErrorActionPreference='Stop';$logger=Join-Path $PSScriptRoot 'log-event.ps1';$root=Join-Path ([IO.Path]::GetTempPath()) ('log-event-test-'+[guid]::NewGuid().ToString('N'))
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
@@ -7,6 +7,103 @@ $oldBoardSync=$env:ORCH_BOARD_SYNC
 $env:ORCH_BOARD_SYNC='1'
 function Assert-Log([bool]$c,[string]$m){if(-not$c){throw "ASSERTION FAILED: $m"}}
 function Assert-Refused([scriptblock]$Body,[string]$Pattern){$message='';try{&$Body}catch{$message=$_.Exception.Message};Assert-Log ($message-match$Pattern) "expected refusal $Pattern, observed $message"}
+function Test-NextWorkSelectionPair {
+  . (Join-Path $PSScriptRoot 'routing-data.ps1') -Library
+  $route = Resolve-RoutingSelection -Row 4 -Harness codex -Model gpt-6.1-sol -Effort high -ReadOnly
+  $pairPath = Join-Path $root 'next-work-pair.jsonl'
+  $routeArgs = @{ Log='dispatch'; Kind='dispatch'; DispatchRoutingSchema='watchdog-dispatch-routing/v3'
+    DispatchAttemptId='original-attempt'; DispatchLabel='test-next-work'; Issue=123; Lane='test-next-work'; LaneRole='implementation'
+    Transcript='next-work.jsonl'; Harness='codex'; Model='gpt-6.1-sol'; Effort='high'; Row='4'; Placement='measured'
+    DispatchWorktree=$root; DispatchBranch='synthetic/branch'; DispatchHead=('a'*40); PolicyGeneration=$route.policyGeneration
+    RegistryAuthorityDigest=$route.registryAuthorityDigest; RoutingFamily=$route.family; RoutingSlot=$route.slot
+    UsedLastKnownGood=$route.usedLastKnownGood; CapacityForecastStatus='not-evaluated'; CapacityDecisionDigest=$null
+    CapacityFlip=$null; CapacityShadowFlip=$null; CapacityFlipSkip=$null; OutFile=$pairPath; NoBoard=$true }
+  $sample = @{ enforcement='enforced'; laneClass='product'; action='implement'; frontierRank=2
+    nextWorkGeneratedAt='2026-12-04T23:30:00.000Z'; nextWorkSha256=('b'*64); skippedAbove=@(90)
+    outOfOrderReason='footprint-conflict'; outOfOrderEvidence='900001' }
+  $routeArgs.NextWorkSelection = $sample | ConvertTo-Json -Compress
+  $seed = '{"kind":"synthetic-prefix"}'
+  [IO.File]::WriteAllLines($pairPath, [string[]]@($seed), [Text.UTF8Encoding]::new($false))
+  $result = @(& $logger @routeArgs)
+  $lines = [IO.File]::ReadAllLines($pairPath)
+  Assert-Log ($lines.Length -eq 3 -and $lines[0] -ceq $seed -and $result.Count -eq 1 -and $result[0] -ceq $lines[1]) 'pair changes neither preceding bytes nor routing reply'
+  $routingRow = $lines[1] | ConvertFrom-Json -DateKind String
+  $selectionRow = $lines[2] | ConvertFrom-Json -DateKind String
+  $expected = @('ts','kind','schema','attemptId','label','issue','laneRole') + @($sample.Keys) | Sort-Object -CaseSensitive
+  $actual = @($selectionRow.PSObject.Properties.Name | Sort-Object -CaseSensitive)
+  Assert-Log (($expected -join ',') -ceq ($actual -join ',')) 'selection row has exactly the closed fields'
+  foreach ($name in @('ts','attemptId','label','issue','laneRole')) {
+    Assert-Log ($selectionRow.$name -ceq $routingRow.$name) "selection $name is stamped from the routing identity"
+  }
+  Assert-Log ($selectionRow.schema -ceq 'next-work-selection/v1' -and $selectionRow.kind -ceq 'next-work-selection' -and
+    $selectionRow.skippedAbove.Count -eq 1 -and $selectionRow.skippedAbove[0] -eq 90) 'adjacent selection retains exact schema and skip evidence'
+
+  Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Force -DisableNameChecking
+  $beforePairPath = Join-Path $root 'next-work-dispatch-only.jsonl'
+  [IO.File]::WriteAllLines($beforePairPath, [string[]]@($lines[0], $lines[1]), [Text.UTF8Encoding]::new($false))
+  $withoutSelection = Read-ExactHeadReviewHistory -Path $beforePairPath
+  $withSelection = Read-ExactHeadReviewHistory -Path $pairPath
+  Assert-Log ($withoutSelection.complete -and $withSelection.complete -and $withSelection.rows.Count -eq 3 -and
+    $withSelection.rows[1].rawSha256 -ceq $withoutSelection.rows[1].rawSha256) 'selection preserves readable history and routing row identity'
+  $query = Join-Path $PSScriptRoot 'dispatch-count-history.ps1'
+  $attempts = & $query -DispatchIssue 123 -DispatchCandidateState open -DispatchAuthority clear -DispatchLogPath $pairPath | ConvertFrom-Json
+  Assert-Log ($attempts.state -ceq 'BELOW_THRESHOLD' -and $attempts.dispatchCount -eq 1) 'selection is not a second dispatch attempt'
+  $beforeReview = Reduce-ExactHeadReview -Pr 321 -CurrentHead ('a'*40) -History $withoutSelection
+  $afterReview = Reduce-ExactHeadReview -Pr 321 -CurrentHead ('a'*40) -History $withSelection
+  Assert-Log ($afterReview.state -ceq $beforeReview.state -and $afterReview.reason -ceq $beforeReview.reason -and
+    $null -eq $afterReview.latest) 'selection does not acquire exact-head review authority'
+  $beforeIntegration = Reduce-LandedIntegrationAuthority $withoutSelection 321 'synthetic/branch' ('a'*40)
+  $afterIntegration = Reduce-LandedIntegrationAuthority $withSelection 321 'synthetic/branch' ('a'*40)
+  Assert-Log ($afterIntegration.state -ceq $beforeIntegration.state -and $afterIntegration.reason -ceq $beforeIntegration.reason -and
+    -not $afterIntegration.globalUnknown -and $afterIntegration.authorityRows.Count -eq 0) 'selection does not acquire integration authority'
+  Write-Output 'PASS next-work reader compatibility: one dispatch and unchanged review and integration authority'
+
+  $planning = $routeArgs.Clone(); $planning.LaneRole='planning'; $planning.Remove('Issue')
+  $planningSelection = @{}; foreach ($field in $sample.Keys) {$planningSelection[$field]=$null}
+  $planningSelection.enforcement='exempt:planning'; $planning.NextWorkSelection=$planningSelection|ConvertTo-Json -Compress
+  & $logger @planning | Out-Null
+  $planningRows = @(Get-Content -LiteralPath $pairPath -Tail 2 | ForEach-Object { $_ | ConvertFrom-Json -DateKind String })
+  Assert-Log ($planningRows[0].kind -ceq 'dispatch' -and $planningRows[1].enforcement -ceq 'exempt:planning' -and
+    $null -eq $planningRows[1].issue -and $null -eq $planningRows[1].skippedAbove) 'planning exemption has an adjacent row and explicit nulls'
+  $structural = $sample.Clone(); $structural.skippedAbove=@(); $structural.outOfOrderReason='not-dispatchable'
+  $structural.outOfOrderEvidence='90:STRUCTURAL_NOT_READY'
+  $routeArgs.NextWorkSelection=$structural|ConvertTo-Json -Compress
+  & $logger @routeArgs | Out-Null
+  $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
+  Assert-Log ($recorded.outOfOrderReason -ceq 'not-dispatchable' -and $recorded.skippedAbove.Count -eq 0) 'structural exclusion is not an actionable skip'
+  $unavailable = $planningSelection.Clone(); $unavailable.enforcement='unavailable'; $unavailable.producerExitCode=17
+  $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
+  & $logger @routeArgs | Out-Null
+  $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
+  Assert-Log ($recorded.enforcement -ceq 'unavailable' -and $recorded.producerExitCode -eq 17 -and
+    $null -eq $recorded.outOfOrderEvidence) 'unavailable receipt records exit only'
+  $before = (Get-FileHash -LiteralPath $pairPath).Hash
+  foreach ($code in @(0,'17',$null)) {
+    $unavailable.producerExitCode=$code
+    $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
+    Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  }
+  $unavailable.Remove('producerExitCode')
+  $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  $structural.skippedAbove=@(89)
+  $routeArgs.NextWorkSelection=$structural|ConvertTo-Json -Compress
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  foreach ($edit in @(@{untrustedExtra='value'}, @{frontierRank='2'}, @{skippedAbove=90}, @{skippedAbove=@(123)},
+      @{outOfOrderEvidence=$null}, @{enforcement='enfor'+[char]0x00ad+'ced'}, @{nextWorkSha256='unbound'},
+      @{frontierRank=1;skippedAbove=@()}, @{action='pr-open'})) {
+    $bad = $sample.Clone(); foreach ($field in $edit.Keys) {$bad[$field]=$edit[$field]}
+    $routeArgs.NextWorkSelection = $bad | ConvertTo-Json -Compress
+    Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  }
+  $routeArgs.NextWorkSelection = '{"enforcement":"enforced",' + (($sample | ConvertTo-Json -Compress).Substring(1))
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  $routeArgs.NextWorkSelection=$sample|ConvertTo-Json -Compress; $routeArgs.LaneRole='review'
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
+  Assert-Refused { & $logger -Log dispatch -Kind next-work-selection -OutFile $pairPath -NoBoard | Out-Null } 'NEXT_WORK_SELECTION_REQUIRES_ROUTING_PAIR'
+  Assert-Log ((Get-FileHash -LiteralPath $pairPath).Hash -ceq $before) 'refused selections leave both rows unwritten'
+  Write-Output 'PASS next-work selection: exact adjacent routing pairs and zero-append refusal controls'
+}
 function Test-StrictControllerWriter {
   Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Force -DisableNameChecking
   $failures=[Collections.Generic.List[string]]::new()
@@ -385,11 +482,15 @@ param($RuntimeRoot)
 
 try{New-Item -ItemType Directory -Path $root|Out-Null;$log=Join-Path $root 'events.jsonl';$head='a'*40
   if($LandedSharingOnly){Test-LandedSharingRetry;return}
-  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly -and -not $ToddActionOnly){Test-LandedRetry;if($LandedOnly){return};Test-LandedSharingRetry}
-  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly){Test-ToddActionLogger;if($ToddActionOnly){return}}
+  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly -and -not $ToddActionOnly -and -not $NextWorkOnly){Test-LandedRetry;if($LandedOnly){return};Test-LandedSharingRetry}
+  if(-not $AuthorityOnly -and -not $RetiredOnly -and -not $StrictOnly -and -not $BoardOnly -and -not $NextWorkOnly){Test-ToddActionLogger;if($ToddActionOnly){return}}
   $snapshot=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'controller-skills/model-routing/capability-matrix.json') | ConvertFrom-Json
   $fixture=New-RoutingMatrixFixture -Root (Join-Path $root 'routing-state') -Snapshot $snapshot -BenchmarkRows @(New-RoutingCostBenchmarkRows)
   $env:CHASE_SETS_ROUTING_DATA_ROOT=$fixture.stateRoot;$env:CHASE_SETS_ROUTING_LKG_PATH=$fixture.lkgPath
+  if ($NextWorkOnly -or -not ($AuthorityOnly -or $RetiredOnly -or $StrictOnly -or $BoardOnly)) {
+    Test-NextWorkSelectionPair
+    if ($NextWorkOnly) { return }
+  }
   # Synthetic #8526 producer controls, separate ledger preserves existing row counts.
   $routeLog=Join-Path $root 'velocity-routing.jsonl'
   foreach($version in @('v1','v2')) {

@@ -155,6 +155,51 @@ function Restore-RoutingRegistryBytes {
   [IO.File]::WriteAllBytes([string]$Snapshot.path,[byte[]]$Snapshot.bytes)
 }
 
+function Initialize-SyntheticControllerDispatchRoot([string]$Root) {
+  # Repository identity only: these isolated launchers never contact origin.
+  & git -C $Root init -q
+  if ($LASTEXITCODE -ne 0) { throw 'synthetic controller checkout init failed' }
+  & git -C $Root remote add origin https://github.com/chase-sets/chase-sets-controller.git
+  if ($LASTEXITCODE -ne 0) { throw 'synthetic controller checkout origin failed' }
+}
+
+function New-SyntheticNextWorkFrontier([string]$Runtime, [long]$Issue) {
+  $logs = Join-Path $Runtime 'logs'
+  [void][IO.Directory]::CreateDirectory($logs)
+  $path = Join-Path $logs 'synthetic-next-work.json'
+  $frontier = @{ schemaVersion='next-work/v1'; repository='chase-sets/chase-sets'
+    generatedAt=[DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",[Globalization.CultureInfo]::InvariantCulture); excludedMilestones=@()
+    classes=@{ product=@(@{ issue=$Issue; rank=1; laneClass='product'; action='implement' }); ops=@(); other=@() } }
+  [IO.File]::WriteAllText($path, ($frontier | ConvertTo-Json -Depth 6 -Compress))
+  $path
+}
+
+function Assert-SyntheticNextWorkPair($Dispatch, $Selection, [string]$Enforcement) {
+  if ($Dispatch.kind -cne 'dispatch' -or -not $Dispatch.dispatchRoutingSchema -or
+      $Selection.kind -cne 'next-work-selection' -or $Selection.schema -cne 'next-work-selection/v1' -or
+      $Selection.enforcement -cne $Enforcement -or $Dispatch.attemptId -cne $Selection.attemptId -or
+      $Dispatch.label -cne $Selection.label -or $Dispatch.issue -ne $Selection.issue -or
+      $Dispatch.laneRole -cne 'implementation' -or $Selection.laneRole -cne 'implementation') {
+    throw "expected adjacent $Enforcement selection for the exact synthetic implementation dispatch"
+  }
+}
+
+function Read-SyntheticNextWorkIntegrationLedger([string]$Path) {
+  $rows=@([IO.File]::ReadAllLines($Path) | ForEach-Object { $_ | ConvertFrom-Json -DateKind String })
+  $indexes=@(for ($i=0; $i -lt $rows.Count; $i++) { if ($rows[$i].kind -ceq 'next-work-selection') { $i } })
+  if ($indexes.Count -ne 1 -or $indexes[0] -lt 1) { throw 'expected one adjacent synthetic integration selection' }
+  $index=$indexes[0]
+  Assert-SyntheticNextWorkPair $rows[$index-1] $rows[$index] 'exempt:integration'
+  $rows | Where-Object kind -cne 'next-work-selection'
+}
+
+function Read-SyntheticNextWorkResumeLedger([string]$Path) {
+  $rows=[IO.File]::ReadAllLines($Path)
+  if ($rows.Length -lt 2) { throw 'expected adjacent synthetic resume dispatch and selection' }
+  Assert-SyntheticNextWorkPair ($rows[-2]|ConvertFrom-Json -DateKind String) ($rows[-1]|ConvertFrom-Json -DateKind String) 'exempt:resume'
+  $rows[0..($rows.Length-2)]
+}
+
 function Enter-RoutingDataTestScope {
   $root=Join-Path ([IO.Path]::GetTempPath()) ('routing-test-scope-'+[guid]::NewGuid().ToString('N'))
   $snapshot=Get-Content (Join-Path $PSScriptRoot 'controller-skills/model-routing/capability-matrix.json') -Raw|ConvertFrom-Json

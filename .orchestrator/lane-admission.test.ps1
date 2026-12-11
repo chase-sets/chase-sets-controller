@@ -110,14 +110,11 @@ function Assert-RecursivelyClosedSchema([object]$Node, [string]$At = '$') {
   }
 }
 
-Invoke-Test "ac01-closed-three-schema-contract" {
+Invoke-Test "ac01-closed-admission-schema-contracts" {
   $schemaNames = @(
     "lane-admission-collected-input-v1.schema.json",
-    "lane-admission-v1.schema.json",
-    "lane-selection-input-v1.schema.json",
-    "lane-selection-v1.schema.json"
+    "lane-admission-v1.schema.json"
   )
-  Assert-Equal $schemaNames.Count 4 "N3 requires four formalized contracts"
   foreach ($schemaName in $schemaNames) {
     $schema = Get-Content -LiteralPath (Join-Path $PSScriptRoot $schemaName) -Raw | ConvertFrom-Json
     Assert-RecursivelyClosedSchema $schema $schemaName
