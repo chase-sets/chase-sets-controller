@@ -1073,6 +1073,29 @@
           ]
         },
         {
+          "offset": 601,
+          "remove": 1,
+          "original": [
+            "  function Add-GraphStep($Queue,[string]$Name,[string]$QueryContains,$Variables,$Payload,[string]$Error=$null){"
+          ],
+          "replacement": [
+            "  function Add-GraphStep($Queue,[string]$Name,[string[]]$QueryContains,$Variables,$Payload,[string]$Error=$null){",
+            "    if($QueryContains.Count-eq1-and$QueryContains[0]-ceq'mergeStateStatus changedFiles'){$QueryContains+=@('defaultBranchRef{target{oid}} pullRequest(number:$pr)')}"
+          ]
+        },
+        {
+          "offset": 605,
+          "remove": 1,
+          "original": [
+            "    [ordered]@{data=[ordered]@{repository=[ordered]@{pullRequest=[ordered]@{number=[long]$Pr;state=$State;headRefOid=$Head;headRefName=$Branch;mergeable=$Mergeable;mergeStateStatus=$MergeState;changedFiles=$ChangedFiles;milestone=$null}}}}"
+          ],
+          "replacement": [
+            "    $payload=[ordered]@{data=[ordered]@{repository=[ordered]@{pullRequest=[ordered]@{number=[long]$Pr;state=$State;headRefOid=$Head;headRefName=$Branch;mergeable=$Mergeable;mergeStateStatus=$MergeState;changedFiles=$ChangedFiles;milestone=$null}}}}",
+            "    $payload.data.repository.defaultBranchRef=[ordered]@{target=[ordered]@{oid=$base}}",
+            "    return $payload"
+          ]
+        },
+        {
           "offset": 662,
           "remove": 1,
           "original": [
@@ -1136,6 +1159,18 @@
             "    return @($steps)",
             "  }",
             "  $resolved=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1",
+            "  $baseDrift=New-GraphQueue -TargetFileCount 1",
+            "  ($baseDrift|Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'",
+            "  ($baseDrift|Where-Object name -CEQ 'target-910001-after').payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1",
+            "  $movedBase=if($base-ceq('a'*40)){'b'*40}else{'a'*40}",
+            "  $cleanOnMovedBase=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1",
+            "  $cleanOnMovedBase.data.repository.defaultBranchRef.target.oid=$movedBase",
+            "  Invoke-GraphControl 'merge-state-settle-base-moves' (Add-MergeSettleSteps $baseDrift 910001 @($cleanOnMovedBase,$cleanOnMovedBase)) $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=settle fields=baseOid values=$base/$movedBase\"",
+            "  foreach($phase in 'before','after'){",
+            "    $bracket=New-GraphQueue -TargetFileCount 1",
+            "    ($bracket|Where-Object name -CEQ \"target-910001-$phase\").payload=$cleanOnMovedBase",
+            "    Invoke-GraphControl \"file-bracket-base-moves-$phase\" $bracket $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=$phase fields=baseOid values=$base/$movedBase\"",
+            "  }",
             "  $unresolved=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1",
             "  $unknown=New-GraphQueue -TargetFileCount 1",
             "  foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){$step.payload=$unresolved}",
@@ -1163,10 +1198,19 @@
             "    }",
             "    # No retry response is present; reaching Invoke-Graph would return a different refusal.",
             "    $phase=if($field-ceq'milestone'){'settle'}else{'after'}",
-            "    Invoke-GraphControl \"identity-$field-moves-with-unknown\" $moved $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=$phase fields=$field\"",
+            "    $values=switch($field){",
+            "      'number'{'910001/910009'} 'state'{'OPEN/CLOSED'} 'headRefOid'{\"$productionHead/$('9'*40)\"}",
+            "      'headRefName'{",
+            "        (@('synthetic/cap-boundary','synthetic/moved')|ForEach-Object{",
+            "          'REF_SHA256:'+([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))).ToLowerInvariant()",
+            "        }) -join '/'",
+            "      }",
+            "      'changedFiles'{'1/2'} 'milestone'{'NONE/99'}",
+            "    }",
+            "    Invoke-GraphControl \"identity-$field-moves-with-unknown\" $moved $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=$phase fields=$field values=$values\"",
             "  }",
             "  $movedOnRetry=New-CorePayload 910001 'OPEN' ('9'*40) 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1",
-            "  Invoke-GraphControl 'identity-moves-on-first-retry' (Add-MergeSettleSteps $unknown 910001 @($movedOnRetry)) $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=settle fields=headRefOid'",
+            "  Invoke-GraphControl 'identity-moves-on-first-retry' (Add-MergeSettleSteps $unknown 910001 @($movedOnRetry)) $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=settle fields=headRefOid values=$productionHead/$('9'*40)\"",
             "",
             "  $nonString=New-GraphQueue -TargetFileCount 1",
             "  foreach($step in @($nonString|Where-Object name -CIn @('target-910001-before','target-910001-after'))){",
@@ -1192,7 +1236,16 @@
             "",
             "  $headMismatch=New-GraphQueue -TargetFileCount 1",
             "  ($headMismatch | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].headRefOid=('9'*40)",
-            "  Invoke-GraphControl 'open-list-detail-head-mismatch' $headMismatch $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=headRefOid'",
+            "  Invoke-GraphControl 'open-list-detail-head-mismatch' $headMismatch $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=headRefOid values=$('9'*40)/$productionHead\"",
+            "  $unsafeDetail=New-GraphQueue -TargetFileCount 1",
+            "  $unsafeDetailPr=($unsafeDetail|Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest",
+            "  $unsafeDetailPr.state=\"untrusted provider text`nsynthetic second line\"",
+            "  Invoke-GraphControl 'open-list-detail-malformed-values-redacted' $unsafeDetail $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=910001 phase=before fields=state values=OPEN/INVALID'",
+            "  $missingDetail=New-GraphQueue -TargetFileCount 1",
+            "  $after=($missingDetail|Where-Object name -CEQ 'target-910001-after')",
+            "  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1",
+            "  $after.payload.data.repository.pullRequest.Remove('headRefOid')",
+            "  Invoke-GraphControl 'open-detail-missing-identity-marked' $missingDetail $false -ExpectedFailure \"CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=after fields=headRefOid values=$productionHead/MISSING\"",
             ""
           ]
         },
