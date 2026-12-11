@@ -2,6 +2,8 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'next-work-dispatch.psm1') -Force
 
 $now = [DateTimeOffset]'2026-12-04T22:30:00Z'
+$invalidInput = 'NEXT_WORK_INVALID: supply the next-work evidence file directly under the runtime .orchestrator/logs directory, with no reparse points'
+$invalidRepair = 'NEXT_WORK_PR_REPAIR_INVALID: require an open same-repository PR for this open product-owned issue and its local head branch with the published head in history'
 $count = 0
 function Assert-NextWork($Condition, [string]$Message) {
   if (-not $Condition) { throw $Message }
@@ -193,7 +195,7 @@ try {
   $capture=@{schemaVersion='next-work-producer-failure/v1';observedAt=$now.AddSeconds(-39).UtcDateTime.ToString('o');
     exitCode=9;stderrSha256=(Get-FileHash -LiteralPath $stderr).Hash.ToLowerInvariant()}
   $failureArgs=@{Path=$stderr;RuntimeRoot=$runtime;Now=$now;Issue=11;ReadCensus={ New-Census @() }}
-  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @failureArgs }
+  Assert-Refuses $invalidInput { Resolve-NextWorkUnavailableSelection @failureArgs }
   [IO.File]::WriteAllText($failure,($capture | ConvertTo-Json -Compress))
   $unavailable = Resolve-NextWorkUnavailableSelection @failureArgs
   Assert-NextWork ($unavailable.enforcement -ceq 'unavailable' -and $unavailable.producerExitCode -eq 9 -and
@@ -212,16 +214,16 @@ try {
     $changed=$capture.Clone()
     foreach ($key in $edit.Keys) { $changed[$key]=$edit[$key] }
     [IO.File]::WriteAllText($failure,($changed | ConvertTo-Json -Compress))
-    Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @failureArgs }
+    Assert-Refuses $invalidInput { Resolve-NextWorkUnavailableSelection @failureArgs }
   }
   [IO.File]::WriteAllText($failure,($capture | ConvertTo-Json -Compress))
   $oldFailure=$failureArgs.Clone(); $oldFailure.Now=$now.AddMinutes(30)
-  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @oldFailure }
+  Assert-Refuses $invalidInput { Resolve-NextWorkUnavailableSelection @oldFailure }
   [void][IO.Directory]::CreateDirectory($linkedRuntime)
   if ($IsWindows) { [void](New-Item -Path $linkedLogs -ItemType Junction -Target $logs) }
   else { [void][IO.Directory]::CreateSymbolicLink($linkedLogs,$logs) }
   $linked=$failureArgs.Clone();$linked.RuntimeRoot=$linkedRuntime;$linked.Path=Join-Path $linkedLogs ([IO.Path]::GetFileName($stderr))
-  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkUnavailableSelection @linked }
+  Assert-Refuses $invalidInput { Resolve-NextWorkUnavailableSelection @linked }
   Write-Output 'next-work unavailable checks: exact nonzero exit, matching empty stderr, freshness, no reparse, complete census and duplicate-owner refusal'
   [IO.File]::WriteAllBytes($frontier, $fixtureBytes)
   $inputs = @{Path=$frontier;HistoryPath=$ledger;Now=$now;ReadCensus={ New-Census @() };
@@ -232,6 +234,74 @@ try {
   $prOpen = Resolve-NextWorkDispatchSelection @inputs -Issue 12
   Assert-NextWork ($prOpen.action -ceq 'pr-open' -and $prOpen.skippedAbove[0] -eq 11) 'open PR lost required skipped evidence'
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 13 }
+  $nativePull = [pscustomobject]@{number=113;state='OPEN';isDraft=$true;headRefName='codex/repair-13';
+    headRefOid='d'*40;title='Repair unfinished work';body='Part of #13';
+    headRepository=[pscustomobject]@{nameWithOwner='chase-sets/chase-sets'}}
+  $nativeRepairIssue = [pscustomobject]@{number=13;state='OPEN';labels=[pscustomobject]@{
+    totalCount=0;pageInfo=[pscustomobject]@{hasNextPage=$false};nodes=@()}}
+  $nativeRepair = [pscustomobject]@{data=[pscustomobject]@{repository=[pscustomobject]@{
+    nameWithOwner='chase-sets/chase-sets';issue=$nativeRepairIssue;pullRequest=$nativePull}}}
+  $prRepair = @{Pr=113;Issue=13;Branch='codex/repair-13';HistoryPath=$ledger;ReadCensus=$inputs.ReadCensus;
+    ReadRepairPr={param($pr,$issue) if ($pr -ne 113 -or $issue -ne 13) {throw 'wrong native request'}; $nativeRepair};
+    AssertPublishedAncestor={param($head) if ($head -cne ('d'*40)) {throw 'wrong native head'}}}
+  $prRepairReceipt = Resolve-NextWorkRepairSelection @prRepair
+  Assert-NextWork ($prRepairReceipt.enforcement -ceq 'exempt:pr-repair' -and $prRepairReceipt.repairPr -eq 113 -and
+    $prRepairReceipt.repairPrHead -ceq ('d'*40) -and $null -eq $prRepairReceipt.frontierRank -and
+    $null -eq $prRepairReceipt.nextWorkSha256) 'open draft repair did not carry its exact exempt evidence'
+  foreach ($reference in @('Part of [#13 Finish the worker job repair](https://github.com/chase-sets/chase-sets/issues/13).',
+      'Refs #13','Closes #13','Fixed #13','Resolves #13')) {
+    $nativePull.body = "Earlier context.`r`n$reference`r`nMore context."
+    Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) "valid directive refused: $reference"
+  }
+  $nativePull.body='No issue in body'
+  $nativePull.title='Refs #13'
+  Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) 'title directive refused'
+  $nativePull.title='Repair unfinished work'
+  foreach ($reference in @('Part of #12', 'Part of #130', 'This merely mentions #13.', 'not Part of #13',
+      'Part of [#13](https://github.com/chase-sets/chase-sets/issues/12)',
+      'Part of [#12](https://github.com/chase-sets/chase-sets/issues/13)',
+      'Part of [#13](https://github.com/chase-sets/chase-sets-controller/issues/13)',
+      'Part of [#13](https://github.com/chase-sets/chase-sets/issues/13#issuecomment-12)')) {
+    $nativePull.body=$reference
+    Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @prRepair }
+  }
+  $nativePull.body='Part of #13'
+  foreach ($case in @(
+      @{Object=$nativePull; Key='state'; Value='CLOSED'},
+      @{Object=$nativePull; Key='state'; Value='MERGED'},
+      @{Object=$nativePull; Key='number'; Value=114},
+      @{Object=$nativePull; Key='headRefName'; Value='codex/other-branch'},
+      @{Object=$nativePull; Key='headRefOid'; Value='missing'},
+      @{Object=$nativePull.headRepository; Key='nameWithOwner'; Value='other/chase-sets'},
+      @{Object=$nativeRepair.data.repository; Key='pullRequest'; Value=$null},
+      @{Object=$nativeRepairIssue; Key='state'; Value='CLOSED'},
+      @{Object=$nativeRepairIssue.labels.pageInfo; Key='hasNextPage'; Value=$true})) {
+    $before = $case.Object.($case.Key)
+    try {
+      $case.Object.($case.Key) = $case.Value
+      Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @prRepair }
+    } finally { $case.Object.($case.Key) = $before }
+  }
+  foreach ($label in @('dispatch:platform','dispatch:platform-return')) {
+    $nativeRepairIssue.labels.nodes=@([pscustomobject]@{name=$label})
+    $nativeRepairIssue.labels.totalCount=1
+    Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @prRepair }
+  }
+  $nativeRepairIssue.labels.nodes=@(); $nativeRepairIssue.labels.totalCount=0
+  $unknownPr = $prRepair.Clone(); $unknownPr.ReadRepairPr={throw 'provider unavailable'}
+  Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @unknownPr }
+  $unknownPr.ReadRepairPr={ [pscustomobject]@{data=$nativeRepair.data;errors=@([pscustomobject]@{type='NOT_FOUND'})} }
+  Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @unknownPr }
+  $shallow = $prRepair.Clone(); $shallow.AssertPublishedAncestor={throw 'history proof unavailable'}
+  Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @shallow }
+  $owner = New-RoutingRow 'owner' 'existing-repair' 13
+  [IO.File]::WriteAllText($ledger,(($owner | ConvertTo-Json -Compress) + "`n"),$encoding)
+  $occupied = $prRepair.Clone(); $occupied.ReadCensus={ New-Census @((New-LiveOwner 'owner')) }
+  Assert-Refuses 'NEXT_WORK_TARGET_ALREADY_ACTIVE' { Resolve-NextWorkRepairSelection @occupied }
+  [IO.File]::Delete($ledger)
+  $occupied.ReadCensus={ New-Census @() 'partial' }
+  Assert-Refuses 'NEXT_WORK_CENSUS_INCOMPLETE' { Resolve-NextWorkRepairSelection @occupied }
+  Write-Output 'next-work PR repair checks: native open draft, exact issue and head, local ancestry, authority and duplicate-owner refusal'
   Assert-Refuses 'NEXT_WORK_ACTION_MISMATCH' { Resolve-NextWorkDispatchSelection @inputs -Issue 14 }
   Assert-Refuses 'NEXT_WORK_OUT_OF_ORDER' { Resolve-NextWorkDispatchSelection @inputs -Issue 98 }
   # The producer turns a current structural failure into planning work. It
@@ -475,13 +545,13 @@ try {
   $outside = Join-Path $runtime 'outside-frontier.json'
   [IO.File]::WriteAllBytes($outside, $fixtureBytes)
   $outsideInputs = $inputs.Clone(); $outsideInputs.Path = $outside
-  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkDispatchSelection @outsideInputs -Issue 13 }
+  Assert-Refuses $invalidInput { Resolve-NextWorkDispatchSelection @outsideInputs -Issue 13 }
   [IO.File]::Delete($outside)
   $inputs.Now = $now.AddMilliseconds(1)
   $inputs.ReadCensus = { throw 'must not read census after stale input' }
   Assert-Refuses 'NEXT_WORK_STALE' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
   [IO.File]::WriteAllBytes($frontier, [byte[]]::new(16MB + 1))
-  Assert-Refuses 'NEXT_WORK_INVALID' { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
+  Assert-Refuses $invalidInput { Resolve-NextWorkDispatchSelection @inputs -Issue 11 }
 } finally {
   if ([IO.Directory]::Exists($linkedLogs)) { [IO.Directory]::Delete($linkedLogs) }
   if ([IO.Directory]::Exists($linkedRuntime)) { [IO.Directory]::Delete($linkedRuntime) }

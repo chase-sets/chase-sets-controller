@@ -77,7 +77,23 @@ function Test-NextWorkSelectionPair {
   $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
   Assert-Log ($recorded.enforcement -ceq 'unavailable' -and $recorded.producerExitCode -eq 17 -and
     $null -eq $recorded.outOfOrderEvidence) 'unavailable receipt records exit only'
+  $repair=$planningSelection.Clone(); $repair.enforcement='exempt:pr-repair'; $repair.repairPr=321; $repair.repairPrHead='c'*40
+  $routeArgs.NextWorkSelection=$repair|ConvertTo-Json -Compress
+  & $logger @routeArgs | Out-Null
+  $repairRows=@(Get-Content -LiteralPath $pairPath -Tail 2|ConvertFrom-Json -DateKind String)
+  Assert-Log ($repairRows[0].kind -ceq 'dispatch' -and $repairRows[0].head -ceq ('a'*40) -and
+    $repairRows[1].enforcement -ceq 'exempt:pr-repair' -and $repairRows[1].repairPr -eq 321 -and
+    $repairRows[1].repairPrHead -ceq ('c'*40) -and $null -eq $repairRows[1].frontierRank) 'repair receipt preserves the PR head separately from local HEAD'
   $before = (Get-FileHash -LiteralPath $pairPath).Hash
+  foreach ($edit in @(@{repairPr='321'}, @{repairPr=123}, @{repairPr=0}, @{repairPrHead='invalid'},
+      @{repairPrHead=$null}, @{enforcement='exempt:resume'}, @{frontierRank=1}, @{producerExitCode=17})) {
+    $bad=$repair.Clone(); foreach ($field in $edit.Keys) {$bad[$field]=$edit[$field]}
+    $routeArgs.NextWorkSelection=$bad|ConvertTo-Json -Compress
+    Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  }
+  $repair.Remove('repairPrHead')
+  $routeArgs.NextWorkSelection=$repair|ConvertTo-Json -Compress
+  Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
   foreach ($code in @(0,'17',$null)) {
     $unavailable.producerExitCode=$code
     $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress

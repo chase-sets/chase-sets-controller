@@ -333,9 +333,9 @@ $dispatchAssertionMoves=[ordered]@{
 }
 # The unscoped review block retains its 15 replacements, adds seven paced-route controls
 # and 15 product-review work-advice controls (#295).
-# #134 binds ranked and unavailable selection, the strict census budget and
-# product-side issue/relaunch refusals in the existing dispatch foundation.
-$dispatchAssertionParts=@{'unscoped'=142;'dispatch-foundation'=23;'refusal-foundation'=60;'refusal-harness'=149}
+# #134 binds ranked, unavailable and published-PR repair selection, the strict
+# census budget and product-side issue/relaunch refusals in dispatch foundation.
+$dispatchAssertionParts=@{'unscoped'=142;'dispatch-foundation'=31;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline

@@ -38,15 +38,31 @@ Gotchas encoded (references/stall-gotchas.md):
   that wins native resolution still receives no inherited DigitalOcean
   credential or default doctl config.
 
+.PARAMETER NextWorkPath
+Current next-work JSON file directly under the runtime .orchestrator/logs
+directory. The file and all ancestors must be local and not reparse points.
+
+.PARAMETER NextWorkUnavailable
+Current nonzero next-work producer's captured stderr, paired with its failure
+receipt directly under the runtime .orchestrator/logs directory, with no
+reparse points.
+
+.PARAMETER RepairPr
+Open same-repository product PR to continue on its local head branch. Requires
+-LaneRole implementation and the linked -Issue. This replaces ranked input,
+not other dispatch guards. Commit any local edits before relaunch.
+
 .EXAMPLE
 ./dispatch-lane.ps1 -Harness codex -Model gpt-6.1-sol -Effort high `
   -PromptFile .orchestrator/5899-repair.prompt.txt -Worktree lane-05 `
-  -Label lane-05-5899-repair -LaneRole implementation -Row 4 -Placement provisional
+  -Label lane-05-5899-repair -LaneRole implementation -Row 4 -Placement provisional `
+  -Issue 5899 -NextWorkPath .orchestrator/logs/next-work-20261211T0000000000000Z.json
 
 .EXAMPLE
 ./dispatch-lane.ps1 -Harness claude -Model claude-sonnet-5-5 -Effort medium `
   -PromptFile .orchestrator/5915-implementation.prompt.txt -Worktree lane-08 `
-  -Label lane-08-5915-implementation -LaneRole implementation -Row 3 -Placement override-Todd -DryRun
+  -Label lane-08-5915-implementation -LaneRole implementation -Row 3 -Placement override-Todd `
+  -Issue 5915 -NextWorkPath .orchestrator/logs/next-work-20261211T0000000000000Z.json -DryRun
 
 .EXAMPLE
 ./dispatch-lane.ps1 -Harness codex -Model gpt-6.1-sol -Effort high `
@@ -87,7 +103,7 @@ param(
   [Parameter(Mandatory)][string]$Label,
   # Resolve, validate, and print the launch plan as JSON without launching.
   [switch]$DryRun,
-  # Read the current product frontier before a fresh implementation launch.
+  # Current product frontier directly under the runtime .orchestrator/logs.
   [string]$NextWorkPath,
   # Captured stderr from this cycle's observed nonzero next-work producer exit.
   [string]$NextWorkUnavailable,
@@ -135,7 +151,8 @@ param(
   [Parameter(DontShow)][string]$RoutingLkgPath = '',
   # Isolated test seam for the Claude managed-policy file root and its
   # registry Settings values; production reads the machine policy locations.
-  [Parameter(DontShow)][string]$TestClaudeManagedPolicyRoot = ''
+  [Parameter(DontShow)][string]$TestClaudeManagedPolicyRoot = '',
+  [ValidateRange(1,[int]::MaxValue)][int]$RepairPr
 )
 
 $ErrorActionPreference = "Stop"
@@ -182,6 +199,7 @@ if ($ReviewArtifact -and $LaneRole -cne 'review') { throw 'dispatch-lane: -Revie
 $container = Split-Path -Parent $PSScriptRoot
 $nextWorkSupplied = $PSBoundParameters.ContainsKey('NextWorkPath')
 $nextWorkFailed = $PSBoundParameters.ContainsKey('NextWorkUnavailable')
+$repairPrRequested = $PSBoundParameters.ContainsKey('RepairPr')
 $nextWorkRequested = $nextWorkSupplied -or $nextWorkFailed
 $nextWorkOverride = @{}
 foreach ($name in @('OutOfOrderReason','OutOfOrderEvidence')) {
@@ -190,12 +208,19 @@ foreach ($name in @('OutOfOrderReason','OutOfOrderEvidence')) {
 if ($nextWorkOverride.Count -gt 0 -and ($nextWorkOverride.Count -ne 2 -or -not $nextWorkSupplied -or $nextWorkFailed)) {
   throw 'NEXT_WORK_OVERRIDE_INVALID'
 }
+if ($repairPrRequested -and ($nextWorkRequested -or $LaneRole -cne 'implementation' -or
+    $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
+    $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0)) {
+  throw 'NEXT_WORK_PR_REPAIR_INVALID: use -RepairPr only for an ordinary product implementation with -Issue and without ranked or continuation inputs'
+}
 if (($nextWorkSupplied -and $nextWorkFailed) -or
     ($nextWorkSupplied -and [string]::IsNullOrWhiteSpace($NextWorkPath)) -or
     ($nextWorkFailed -and [string]::IsNullOrWhiteSpace($NextWorkUnavailable)) -or
     ($nextWorkRequested -and ($LaneRole -cne 'implementation' -or
     $ReviewTarget -cne 'product' -or $Issue -lt 1 -or $LongProductGate -or $IntegrationTargetPath -or
-    $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0))) { throw 'NEXT_WORK_INVALID' }
+     $InterruptedIntegrationResumePath -or $ResumeOfLaunchId -or $WatchdogRelaunchCount -gt 0))) {
+  throw 'NEXT_WORK_INVALID: supply the next-work evidence file directly under the runtime .orchestrator/logs directory, with no reparse points'
+}
 $rankedImplementation = $LaneRole -ceq 'implementation' -and $ReviewTarget -ceq 'product' -and
   -not ($LongProductGate -or $IntegrationTargetPath -or $InterruptedIntegrationResumePath)
 $runtimeRoot = if ($TestRuntimeRoot) { [IO.Path]::GetFullPath($TestRuntimeRoot) } else { [IO.Path]::GetFullPath($PSScriptRoot) }
@@ -213,7 +238,7 @@ if ($nextWorkRequested -or $rankedImplementation -or
       $WatchdogRelaunchCount $StartRequestIdentity $false
     $watchdogContinuation = $true
   }
-  if ($rankedImplementation -and -not $watchdogContinuation -and -not $nextWorkRequested -and
+  if ($rankedImplementation -and -not $watchdogContinuation -and -not $nextWorkRequested -and -not $repairPrRequested -and
       -not (Test-NextWorkControllerCheckout $container)) {
     if ($Issue -lt 1) { throw 'NEXT_WORK_ISSUE_REQUIRED' }
     throw 'NEXT_WORK_REQUIRED'
@@ -233,7 +258,7 @@ if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and
 function Resolve-DispatchRouting {
   if ([bool]$Model -ne [bool]$Effort) { throw 'dispatch-lane: explicit -Model and -Effort must be supplied together' }
   # A paced or ranked route must pass admission before refreshing the cache.
-  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute -or $nextWorkRequested
+  $readOnly = $PrepareRoute -or [bool]$ExpectedPacedRoute -or $nextWorkRequested -or $repairPrRequested
   if (-not $Model) {
     if ($Row -lt 1) { throw 'dispatch-lane: row-based selection requires -Row 1..15' }
     return Resolve-RoutingSelection -Row $Row -Harness $Harness -Slot $Slot -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath -ReadOnly:$readOnly
@@ -593,12 +618,15 @@ foreach ($testRoot in @($runtimeRoot, $tempRoot)) {
     throw "dispatch-lane: runtime root does not exist: $testRoot"
   }
 }
-$nextWorkSelection = if ($nextWorkRequested) {
+$nextWorkSelection = $null
+if ($nextWorkRequested -or $repairPrRequested) {
   $readNextWorkCensus = {
     Get-LiveDispatchOwnership -RuntimeRoot $runtimeRoot -TempRoot $tempRoot -ContainerRoot $container `
       -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) -ProductCensus -IncludeAttachedProduct
   }
-  if ($nextWorkFailed) {
+}
+if ($nextWorkRequested) {
+  $nextWorkSelection = if ($nextWorkFailed) {
     Resolve-NextWorkUnavailableSelection -Path $NextWorkUnavailable -RuntimeRoot $runtimeRoot -Issue $Issue -ReadCensus $readNextWorkCensus
   } else {
     Resolve-NextWorkDispatchSelection -Path $NextWorkPath -Issue $Issue -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') @nextWorkOverride -ReadCensus $readNextWorkCensus
@@ -901,6 +929,19 @@ if ($integrationResume) {
 if ($integrationTarget) {
   [void](Assert-IntegrationTarget $worktreeResolved $integrationTarget.branch $integrationTarget.head $integrationTarget.newBase $integrationTarget.repository $integrationTarget.pr $IntegrationAuthorityFixturePath) # INTEGRATION_GUARD_ADMISSION
 }
+if ($repairPrRequested) {
+  $repairDiagnostic = 'NEXT_WORK_PR_REPAIR_INVALID: require a local product branch containing the published PR head'
+  $origin = @(Invoke-DispatchAdmissionGit $worktreeResolved @('config','--local','--no-includes','--get-all','remote.origin.url') $repairDiagnostic)
+  if ($origin.Count -ne 1 -or $origin[0] -cnotmatch '\A(?:https://github\.com/|git@github\.com:)chase-sets/chase-sets(?:\.git)?\z') {
+    throw $repairDiagnostic
+  }
+  $nextWorkSelection = Resolve-NextWorkRepairSelection -Pr $RepairPr -Issue $Issue -Branch $admissionBranch `
+    -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') -ReadCensus $readNextWorkCensus -AssertPublishedAncestor {
+      param([string]$PublishedHead)
+      # A committed local repair may already be ahead of the published head.
+      [void](Invoke-DispatchAdmissionGit $worktreeResolved @('--no-replace-objects','merge-base','--is-ancestor',$PublishedHead,$admissionHead) $repairDiagnostic)
+    }
+}
 
 $boundToddOverride=$false
 if ($PSBoundParameters.ContainsKey('ToddRouteOverride')) {
@@ -980,6 +1021,10 @@ $pacedRouteIdentity = if ($PrepareRoute -or $PSBoundParameters.ContainsKey('Expe
     policyGeneration=$dispatchRouting.policyGeneration; registryAuthorityDigest=$dispatchRouting.registryAuthorityDigest
   }
   if ($reviewWorkAdviceChecked) { $pacedRoute.reviewWorkAdviceChecked=$true }
+  if ($repairPrRequested) {
+    $pacedRoute.repairPr = $nextWorkSelection.repairPr
+    $pacedRoute.repairPrHead = $nextWorkSelection.repairPrHead
+  }
   Get-RoutingPayloadDigest $pacedRoute
 }
 if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and $ExpectedPacedRoute -cne $pacedRouteIdentity) {

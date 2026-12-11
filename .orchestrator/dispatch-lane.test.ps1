@@ -70,11 +70,13 @@ try {
   $selector=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkDispatchSelection'},$true))
   Assert-True ($selector.Count -eq 1) 'ranked launch must have one selection call'
   $fallback=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkUnavailableSelection'},$true))
+  $repair=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Resolve-NextWorkRepairSelection'},$true))
   $readers=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
     $n.Left.Extent.Text -ceq '$readNextWorkCensus'},$true))
-  Assert-True ($readers.Count -eq 1 -and $fallback.Count -eq 1 -and
+  Assert-True ($readers.Count -eq 1 -and $fallback.Count -eq 1 -and $repair.Count -eq 1 -and
     $selector[0].Extent.Text.EndsWith('-ReadCensus $readNextWorkCensus') -and
-    $fallback[0].Extent.Text.EndsWith('-Issue $Issue -ReadCensus $readNextWorkCensus')) 'both next-work paths must bind the same census callback'
+    $fallback[0].Extent.Text.EndsWith('-Issue $Issue -ReadCensus $readNextWorkCensus') -and
+    $repair[0].Extent.Text.Contains('-ReadCensus $readNextWorkCensus')) 'all next-work paths must bind the same census callback'
   $readback=& {
     $runtimeRoot=$routingRoot; $tempRoot=$routingRoot; $container=$routingRoot
     . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
@@ -107,6 +109,7 @@ try {
     @{role='implementation';mode='fresh';enforcement=$null},
     @{role='implementation';mode='ranked';enforcement='enforced'},
     @{role='implementation';mode='unavailable';enforcement='unavailable'},
+    @{role='implementation';mode='pr-repair';enforcement='exempt:pr-repair'},
     @{role='implementation';mode='relaunch';enforcement='exempt:relaunch';noIssue=$true},
     @{role='implementation';mode='incomplete-relaunch';enforcement=$null},
     @{role='implementation';mode='resume';enforcement='exempt:resume'},
@@ -140,6 +143,10 @@ try {
         Resolve-NextWorkUnavailableSelection -Path $stderrPath -RuntimeRoot $evidenceRuntime -Issue 908526 -ReadCensus {
           [pscustomobject]@{health=@{status='ok'};activeLanes=@()}
         }
+      } elseif($Case.mode -ceq 'pr-repair'){
+        [ordered]@{enforcement='exempt:pr-repair';laneClass=$null;action=$null;frontierRank=$null
+          nextWorkGeneratedAt=$null;nextWorkSha256=$null;skippedAbove=$null;outOfOrderReason=$null;outOfOrderEvidence=$null
+          repairPr=299;repairPrHead=('f'*40)}
       }
       $capacity=[pscustomobject]@{forecastBytes=$null;capacityForecastStatus='not-evaluated';capacityDecisionDigest=$null;capacityFlip=$null;capacityShadowFlip=$null;capacityFlipSkip=$null}
       $dispatchRouting=[pscustomobject]@{policyGeneration=1L;registryAuthorityDigest='synthetic';family='sol';slot='explicit';usedLastKnownGood=$false}
@@ -169,6 +176,9 @@ try {
           foreach($field in @('laneClass','action','frontierRank','nextWorkGeneratedAt','nextWorkSha256','skippedAbove','outOfOrderReason','outOfOrderEvidence')){
             Assert-True ($null -eq $selection.$field) "unavailable receipt fabricated $field"
           }
+        } elseif($Case.mode -ceq 'pr-repair'){
+          Assert-True ($selection.repairPr -eq 299 -and $selection.repairPrHead -ceq ('f'*40) -and
+            $null -eq $selection.frontierRank) 'PR repair lost published head evidence or fabricated rank'
         }
       }
       $start=[datetime]::Parse($launcherStartedAt).ToUniversalTime();$routeTime=[datetime]::Parse($route.ts).ToUniversalTime()
@@ -204,9 +214,10 @@ try {
     ExecutablePath=(Join-Path $PSHOME 'pwsh.exe');TestRuntimeRoot=$guardRoot;TestTempRoot=$guardRoot
     NextWorkPath=(Join-Path $guardRoot 'absent.json');RoutingStateRoot=$env:CHASE_SETS_ROUTING_DATA_ROOT;RoutingLkgPath=$env:CHASE_SETS_ROUTING_LKG_PATH}
   $guardResult=@();$guardError=$null
+  $invalidInput='NEXT_WORK_INVALID: supply the next-work evidence file directly under the runtime .orchestrator/logs directory, with no reparse points'
   try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @guardArgs) }
   catch { $guardError=$_.Exception.Message }
-  Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
+  Assert-True ($guardError -ceq $invalidInput -and -not $guardResult.Count -and
     -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'invalid frontier reached the launch plan or wrote runtime bytes'
   Write-Output 'PASS ranked launch refuses missing artifact before plan or runtime writes'
   $guardArgs.Remove('NextWorkPath')
@@ -234,7 +245,7 @@ try {
     $guardResult=@();$guardError=$null
     try { $guardResult=@(& (Join-Path $PSScriptRoot 'dispatch-lane.ps1') @attempt) }
     catch { $guardError=$_.Exception.Message }
-    Assert-True ($guardError -ceq 'NEXT_WORK_INVALID' -and -not $guardResult.Count -and
+    Assert-True ($guardError -ceq $invalidInput -and -not $guardResult.Count -and
       -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count -and
       -not (Test-Path -LiteralPath (Join-Path $evidenceRuntime 'dispatch-log.jsonl'))) "unavailable $($case.name) reached the launch plan or wrote runtime bytes"
   }
@@ -287,6 +298,74 @@ try {
   $withoutIssue=$boundaryArgs.Clone()
   $withoutIssue.Remove('Issue')
   & $assertBoundary 'NEXT_WORK_ISSUE_REQUIRED' $withoutIssue
+  $repairArgs=$withoutIssue.Clone()
+  $repairArgs.RepairPr=299
+  & $assertBoundary 'NEXT_WORK_PR_REPAIR_INVALID:*' $repairArgs
+  $repairArgs.Issue=908526
+  $repairArgs.NextWorkPath=(Join-Path $guardRoot 'never-read.frontier.json')
+  & $assertBoundary 'NEXT_WORK_PR_REPAIR_INVALID:*' $repairArgs
+  $repairArgs.Remove('NextWorkPath')
+  $repairArgs.LaneRole='review'
+  & $assertBoundary 'NEXT_WORK_PR_REPAIR_INVALID:*' $repairArgs
+  $repairArgs.LaneRole='implementation'
+  $repairArgs.WatchdogRelaunchCount=1
+  & $assertBoundary 'NEXT_WORK_PR_REPAIR_INVALID:*' $repairArgs
+
+  $repairSeat=Join-Path $routingRoot 'repair-seat'
+  $repairPrompt=Join-Path $routingRoot 'repair.prompt.txt'
+  [IO.Directory]::CreateDirectory($repairSeat)|Out-Null
+  [IO.File]::WriteAllText($repairPrompt,'Synthetic repair. The dispatcher only prepares the route.')
+  $gitFixture={
+    param([string[]]$Arguments)
+    $result=@(& git -C $repairSeat @Arguments 2>&1)
+    if($LASTEXITCODE -ne 0){throw "PR repair fixture git failed: $($Arguments -join ' '): $result"}
+    $result
+  }
+  & $gitFixture @('init','--quiet','-b','codex/pr-repair')
+  & $gitFixture @('remote','add','origin','https://github.com/chase-sets/chase-sets.git')
+  foreach($message in @('published head','local repair')){
+    & $gitFixture @('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false',
+      'commit','--allow-empty','-qm',$message)
+  }
+  $publishedHead=& $gitFixture @('rev-parse','HEAD^')
+  $localHead=& $gitFixture @('rev-parse','HEAD')
+  $nativeFixture=@{reads=0;reply=@{data=@{repository=@{nameWithOwner='chase-sets/chase-sets';issue=@{number=908526;state='OPEN';
+    labels=@{totalCount=0;pageInfo=@{hasNextPage=$false};nodes=@()}};pullRequest=@{number=299;state='OPEN';isDraft=$true;
+    title='Repair CI';body='Part of #908526';headRepository=@{nameWithOwner='chase-sets/chase-sets'};
+    headRefName='codex/pr-repair';headRefOid=$publishedHead}}}}}
+  $mockGh={
+    if ($args[0] -cne 'api' -or $args[1] -cne 'graphql' -or $args -cnotcontains 'pr=299' -or
+        $args -cnotcontains 'issue=908526' -or -not ($args -like 'query=query NextWorkRepairPr*')) { throw 'unexpected GitHub request' }
+    $nativeFixture.reads++
+    $nativeFixture.reply | ConvertTo-Json -Compress -Depth 10
+    $global:LASTEXITCODE=0
+  }.GetNewClosure()
+  Assert-True (-not (Get-Command gh -CommandType Function,Alias -ErrorAction SilentlyContinue)) 'PR repair fixture requires unshadowed gh'
+  Set-Item -LiteralPath Function:global:gh -Value $mockGh
+  try {
+    $repairArgs.Remove('WatchdogRelaunchCount')
+    $repairArgs.Remove('DryRun')
+    $repairArgs.PrepareRoute=$true
+    $repairArgs.Worktree=$repairSeat
+    $repairArgs.PromptFile=$repairPrompt
+    $launcher=Join-Path $PSScriptRoot 'dispatch-lane.ps1'
+    $prepared=& $launcher @repairArgs | ConvertFrom-Json
+    Assert-True ($prepared.prepared -and $prepared.branch -ceq 'codex/pr-repair' -and $prepared.head -ceq $localHead -and
+      $nativeFixture.reads -eq 1 -and -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'open draft repair with committed local work was not prepared without a launch'
+    $nativeFixture.reply.data.repository.pullRequest.headRefOid=$localHead
+    $updated=& $launcher @repairArgs | ConvertFrom-Json
+    Assert-True ($updated.pacedRouteIdentity -cne $prepared.pacedRouteIdentity) 'prepared route did not bind the published PR head'
+    $nativeFixture.reply.data.repository.pullRequest.headRefOid='f'*40
+    $failure=$null
+    try { & $launcher @repairArgs | Out-Null } catch { $failure=$_.Exception.Message }
+    Assert-True ($failure -clike 'NEXT_WORK_PR_REPAIR_INVALID:*') 'unavailable native ancestor was not refused'
+    [IO.File]::WriteAllText((Join-Path $repairSeat 'uncommitted.txt'),'saved partial work')
+    $failure=$null
+    try { & $launcher @repairArgs | Out-Null } catch { $failure=$_.Exception.Message }
+    Assert-True ($failure -clike '*admission-unclean-worktree*commit and relaunch*' -and $nativeFixture.reads -eq 3 -and
+      -not @(Get-ChildItem -LiteralPath $guardRoot -Force).Count) 'PR repair bypassed the clean-worktree refusal'
+    Write-Output 'PASS published draft repair prepared through the real launcher with committed local work and unchanged launch guards'
+  } finally { Remove-Item -LiteralPath Function:global:gh }
 
   $relaunchArgs=$withoutIssue.Clone()
   $relaunchArgs.WatchdogRelaunchCount=1

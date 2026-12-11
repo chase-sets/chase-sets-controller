@@ -1089,11 +1089,13 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
     'nextWorkSha256','skippedAbove','outOfOrderReason','outOfOrderEvidence')
   $selection = ConvertFrom-DispatchClosedJson $NextWorkSelection
   $unavailable = $selection.enforcement -is [string] -and $selection.enforcement -ceq 'unavailable'
+  $prRepair = $selection.enforcement -is [string] -and $selection.enforcement -ceq 'exempt:pr-repair'
   if ($unavailable) { $selectionFields += 'producerExitCode' }
+  if ($prRepair) { $selectionFields += @('repairPr','repairPrHead') }
   $names = [Collections.Generic.HashSet[string]]::new([string[]]$selectionFields, [StringComparer]::Ordinal)
   if ($selection -isnot [pscustomobject] -or -not $names.SetEquals([string[]]$selection.PSObject.Properties.Name) -or
       $selection.enforcement -isnot [string] -or
-      [Array]::IndexOf(@('enforced','unavailable','exempt:relaunch','exempt:resume','exempt:integration','exempt:planning'), $selection.enforcement) -lt 0 -or
+      [Array]::IndexOf(@('enforced','unavailable','exempt:relaunch','exempt:resume','exempt:integration','exempt:planning','exempt:pr-repair'), $selection.enforcement) -lt 0 -or
       (($entry.laneRole -ceq 'planning') -ne [string]::Equals($selection.enforcement, 'exempt:planning', 'Ordinal'))) {
     throw 'NEXT_WORK_SELECTION_INVALID'
   }
@@ -1134,7 +1136,12 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
         -not (Test-DispatchJsonInteger $selection.producerExitCode) -or $selection.producerExitCode -eq 0)) {
       throw 'NEXT_WORK_SELECTION_INVALID'
     }
-    foreach ($name in $selectionFields | Where-Object { $_ -cnotin @('enforcement','producerExitCode') }) {
+    if ($prRepair -and (-not (Test-DispatchJsonInteger $entry.issue 1) -or
+        -not (Test-DispatchJsonInteger $selection.repairPr 1) -or $selection.repairPr -eq $entry.issue -or
+        $selection.repairPrHead -isnot [string] -or $selection.repairPrHead -cnotmatch '\A[a-f0-9]{40}\z')) {
+      throw 'NEXT_WORK_SELECTION_INVALID'
+    }
+    foreach ($name in $selectionFields | Where-Object { $_ -cnotin @('enforcement','producerExitCode','repairPr','repairPrHead') }) {
       if ($null -ne $selection.$name) { throw 'NEXT_WORK_SELECTION_INVALID' }
     }
   }

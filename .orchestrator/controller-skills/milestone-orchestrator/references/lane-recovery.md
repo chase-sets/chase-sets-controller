@@ -37,7 +37,8 @@ Never infer safety from transcript silence or wrapper exit.
 
 After applying the platform handoff contract, run the trusted default-branch
 `main/scripts/next-work.mjs` once in cycle step 7. Use unused paths for both
-outputs under the product container's `.orchestrator/logs`. From the container:
+outputs directly under the product container's `.orchestrator/logs`. The
+files and their ancestors must be local and not reparse points. From the container:
 
 ```powershell
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
@@ -73,6 +74,18 @@ Missing, stale or unknown readiness remains `readiness-check`: do not edit the
 artifact or claim `not-dispatchable` to skip it.
 Refresh after 30 minutes. Missing, malformed or stale output after exit zero
 is not an outage and cannot activate the fallback.
+
+To repair a published product PR, supply `-RepairPr <PR number> -Issue <issue number>`
+instead of ranked or producer-failure inputs. The runtime checks the open
+same-repository PR (drafts qualify), open issue and native ownership labels.
+Its title or body must contain a standalone unindented directive such as
+`Part of #N`, `Refs #N` or `Fixes #N`. A Markdown link may replace `#N` when its
+text starts with the same `#N` and its target is exactly
+`https://github.com/chase-sets/chase-sets/issues/N`. An optional final period or
+exclamation mark is accepted. Use the PR's local head branch in a clean
+product worktree containing the published head; commit partial edits first.
+Duplicate live owners still refuse. This exempts rank only, not other launch
+checks; the adjacent `exempt:pr-repair` receipt records the PR and published head.
 
 Only an observed nonzero producer exit with its exact paired failure receipt
 allows `-NextWorkUnavailable <stderr path>` instead. Empty stderr is valid for

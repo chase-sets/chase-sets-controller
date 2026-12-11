@@ -1,5 +1,7 @@
 . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
 
+$script:nextWorkInputDiagnostic = 'NEXT_WORK_INVALID: supply the next-work evidence file directly under the runtime .orchestrator/logs directory, with no reparse points'
+
 function Test-NextWorkControllerCheckout([string]$ContainerRoot) {
   try {
     # Installed product layout always requires a frontier. Otherwise exempt
@@ -394,7 +396,7 @@ function Resolve-NextWorkUnavailableSelection {
       throw 'unbound producer capture'
     }
     if ($utf8.GetString($bytes).Contains([char]0)) { throw 'invalid diagnostic encoding' }
-  } catch { throw 'NEXT_WORK_INVALID' }
+  } catch { throw $script:nextWorkInputDiagnostic }
 
   $null = Get-NextWorkMappedOwners $Issue (Join-Path $RuntimeRoot 'dispatch-log.jsonl') $ReadCensus
   [ordered]@{
@@ -467,8 +469,7 @@ query NextWorkTarget($number:Int!) {
   ConvertFrom-DispatchClosedJson $lines[0]
 }
 
-function Get-NextWorkTargetLabels([int]$Issue, [scriptblock]$ReadTarget) {
-  try { $response = & $ReadTarget $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+function Get-NextWorkTargetLabelsFromResponse([int]$Issue, $Response) {
   $repo = $response.data.repository
   $target = $repo.issue
   if ($response -isnot [pscustomobject] -or $response.PSObject.Properties['errors'] -or
@@ -486,6 +487,72 @@ function Get-NextWorkTargetLabels([int]$Issue, [scriptblock]$ReadTarget) {
     throw 'NEXT_WORK_OVERRIDE_INVALID'
   }
   return ,$names
+}
+
+function Get-NextWorkTargetLabels([int]$Issue, [scriptblock]$ReadTarget) {
+  try { $response = & $ReadTarget $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
+  Get-NextWorkTargetLabelsFromResponse $Issue $response
+}
+
+function Read-NextWorkRepairPr([int]$Pr, [int]$Issue) {
+  $query = @'
+query NextWorkRepairPr($pr:Int!, $issue:Int!) {
+  repository(owner:"chase-sets", name:"chase-sets") {
+    nameWithOwner
+    issue(number:$issue) {
+      number state
+      labels(first:100) { totalCount pageInfo { hasNextPage } nodes { name } }
+    }
+    pullRequest(number:$pr) {
+      number state title body headRefName headRefOid
+      headRepository { nameWithOwner }
+    }
+  }
+}
+'@
+  $lines = @(& gh api graphql --hostname github.com --method POST -f "query=$query" -F "pr=$Pr" -F "issue=$Issue" 2>$null)
+  if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1 -or $lines[0].Length -gt 512KB) { throw 'NEXT_WORK_PR_REPAIR_INVALID' }
+  ConvertFrom-DispatchClosedJson $lines[0]
+}
+
+function Resolve-NextWorkRepairSelection {
+  param(
+    [Parameter(Mandatory)][ValidateRange(1,[int]::MaxValue)][int]$Pr,
+    [Parameter(Mandatory)][ValidateRange(1,[int]::MaxValue)][int]$Issue,
+    [Parameter(Mandatory)][string]$Branch,
+    [Parameter(Mandatory)][string]$HistoryPath,
+    [Parameter(Mandatory)][scriptblock]$ReadCensus,
+    [Parameter(Mandatory)][scriptblock]$AssertPublishedAncestor,
+    [scriptblock]$ReadRepairPr = ${function:Read-NextWorkRepairPr}
+  )
+
+  try {
+    $response = & $ReadRepairPr $Pr $Issue
+    $null = Get-NextWorkTargetLabelsFromResponse $Issue $response
+    $pull = $response.data.repository.pullRequest
+    $headRepo = $pull.headRepository.nameWithOwner
+    $sameRepo = $headRepo -is [string] -and [string]::Equals($headRepo, 'chase-sets/chase-sets', 'Ordinal')
+    if (-not (Test-DispatchJsonInteger $pull.number 1) -or $pull.number -ne $Pr -or
+        $pull.state -isnot [string] -or $pull.state -cne 'OPEN' -or -not $sameRepo -or
+        $pull.headRefName -isnot [string] -or -not [string]::Equals($pull.headRefName, $Branch, 'Ordinal') -or
+        $pull.headRefOid -isnot [string] -or $pull.headRefOid -cnotmatch '\A[a-f0-9]{40}\z' -or
+        $pull.title -isnot [string] -or $pull.body -isnot [string]) { throw 'native identity' }
+
+    # An unindented directive line, not a generic mention of the issue.
+    $reference = "(?:#$Issue|\[#$Issue(?: [^\]\r\n]+)?\]\(https://github\.com/chase-sets/chase-sets/issues/$Issue\))"
+    $pattern = "(?m)^(?i:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of|refs)[ \t]+$reference[.!]?[ \t]*\r?$"
+    if ($pull.title -cnotmatch $pattern -and $pull.body -cnotmatch $pattern) { throw 'no exact issue directive' }
+    $null = & $AssertPublishedAncestor $pull.headRefOid
+  } catch {
+    throw 'NEXT_WORK_PR_REPAIR_INVALID: require an open same-repository PR for this open product-owned issue and its local head branch with the published head in history'
+  }
+  $null = Get-NextWorkMappedOwners $Issue $HistoryPath $ReadCensus
+  [ordered]@{
+    enforcement='exempt:pr-repair'; laneClass=$null; action=$null; frontierRank=$null
+    nextWorkGeneratedAt=$null; nextWorkSha256=$null; skippedAbove=$null
+    outOfOrderReason=$null; outOfOrderEvidence=$null
+    repairPr=$pull.number; repairPrHead=$pull.headRefOid
+  }
 }
 
 function Assert-NextWorkOpenBreaker([int]$Issue, [string]$Path, [DateTimeOffset]$Now) {
@@ -684,9 +751,14 @@ function Resolve-NextWorkDispatchSelection {
        [string]::IsNullOrWhiteSpace($OutOfOrderEvidence) -or $OutOfOrderEvidence.Length -gt 4096)) {
     throw 'NEXT_WORK_OVERRIDE_INVALID'
   }
-  $file = Get-NextWorkLocalFile (Join-Path (Split-Path -Parent $HistoryPath) 'logs') $Path
-  $bytes = Read-NextWorkBoundedFile $file.FullName 16MB
-  $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
+  try {
+    $file = Get-NextWorkLocalFile (Join-Path (Split-Path -Parent $HistoryPath) 'logs') $Path
+    $bytes = Read-NextWorkBoundedFile $file.FullName 16MB
+    $artifact = Read-NextWorkDispatchArtifact -Bytes $bytes -Now $Now
+  } catch {
+    if ($_.Exception.Message -ceq 'NEXT_WORK_INVALID') { throw $script:nextWorkInputDiagnostic }
+    throw
+  }
 
   $mapped = Get-NextWorkMappedOwners $Issue $HistoryPath $ReadCensus
   $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
@@ -702,4 +774,4 @@ function Resolve-NextWorkDispatchSelection {
   }
 }
 
-Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection,Test-NextWorkControllerCheckout,Assert-NextWorkWatchdogRelaunch
+Export-ModuleMember -Function Read-NextWorkDispatchArtifact,Get-NextWorkDispatchOrder,Read-NextWorkRoutingRows,Get-NextWorkCoveredIssues,Resolve-NextWorkDispatchSelection,Resolve-NextWorkUnavailableSelection,Resolve-NextWorkRepairSelection,Test-NextWorkControllerCheckout,Assert-NextWorkWatchdogRelaunch
