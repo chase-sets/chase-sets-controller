@@ -127,14 +127,31 @@ function Lane($Case,[switch]$Progress){
   $lane=@{label=$Case.label;runtimeRoot=$Case.runtime;transcriptPath=$Case.transcript;hostHoldPath=(Join-Path $Case.runtime "watchdog-host-hold-$($Case.label).json")}
   if($Progress){$lane.progressPath=$Case.progress};return $lane
 }
+function Assert-ReportedProcessExited([int]$ProcessId,[string]$ReportedAt,[string]$Message){
+  $reportTime=[datetimeoffset]::Parse($ReportedAt).UtcDateTime
+  $sample=Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+  if(-not$sample){return}
+  try {
+    # A process created after the report cannot be the watcher/helper that
+    # already emitted that report; every other live match remains a refusal.
+    if($sample.HasExited){return}
+    Check ($sample.StartTime.ToUniversalTime()-gt$reportTime) $Message
+  }finally{$sample.Dispose()}
+}
+$liveControl=Get-Process -Id $PID
+try{$liveStart=$liveControl.StartTime.ToUniversalTime()}finally{$liveControl.Dispose()}
+Assert-ReportedProcessExited $PID ($liveStart.AddTicks(-1).ToString('o')) 'post-report PID reuse is not a surviving fixture'
+$survivingControl=$null
+try{Assert-ReportedProcessExited $PID ($liveStart.ToString('o')) 'exact live fixture still fails cleanup'}catch{$survivingControl=$_.Exception.Message}
+Check ($survivingControl-ceq'ASSERTION FAILED: exact live fixture still fails cleanup') 'live helper cleanup negative control did not refuse'
 function Batch($Lanes,[string]$Name,[string[]]$Extra=@(),[string]$Subject=$entry,[double]$Window=3,[int]$Unchanged=1){
   $manifest=Join-Path $root "$Name.lanes.json";Json $manifest @($Lanes)
   $r=Run-Native $Subject (@('-LanesPath',$manifest,'-PollSeconds','0.05','-UnchangedPolls',[string]$Unchanged,'-WindowSeconds',[string]$Window)+$Extra) $Name
   $events=@($r.stdout-split"`r?`n"|Where-Object{$_}|ForEach-Object{$_|ConvertFrom-Json -DateKind String})
   $r|Add-Member events $events
-  Check (@(Get-Process -Id $r.pid -ErrorAction SilentlyContinue).Count-eq0) 'batch process survived return'
+  Assert-ReportedProcessExited $r.pid $events[-1].at 'batch process survived return'
   foreach($event in @($events|Where-Object{$_.event-in@('OBSERVATION','REDUCER_FAILURE')-and$_.transportPid})){
-    Check (@(Get-Process -Id $event.transportPid -ErrorAction SilentlyContinue).Count-eq0) 'watcher helper survived observation'
+    Assert-ReportedProcessExited $event.transportPid $event.at 'watcher helper survived observation'
   }
   return $r
 }
