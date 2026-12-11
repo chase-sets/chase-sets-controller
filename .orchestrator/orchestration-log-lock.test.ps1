@@ -64,10 +64,6 @@ function Test-LedgerReaderSharing {
   $writer = Edit-SharingAnchor $writer 'function Open-OrchestrationLogAppendStream' 'function Open-SharingControlAppendStream'
   . ([scriptblock]::Create((Edit-SharingAnchor $writer '$budgetMilliseconds = 30000' '$budgetMilliseconds = 250')))
 
-  $reader = Get-SharingFunction (Get-SharingAst 'review-head-contract.psm1' -Current) 'Read-OrchestrationLogSnapshot'
-  # Instrument the exact copy at captured EOF, while its native handle is live.
-  # No production test switch, schedules, delays or polling are needed.
-  . ([scriptblock]::Create((Edit-SharingAnchor $reader '$length = $source.Length' '$length = $source.Length; Invoke-SharingAppend $Path')))
   function Invoke-SharingAppend([string]$Path) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $Path) -Body {
@@ -110,7 +106,7 @@ function Test-LedgerReaderSharing {
   'PASS ledger reader sharing: legacy native open refused'
 
   $subjects = [ordered]@{
-    'cleanup-orphan-worktree-dirs.ps1' = @('Get-ReclamationDispatch')
+    'cleanup-orphan-worktree-dirs.ps1' = @('Get-ReclamationDispatch', 'Get-ReclamationPath')
     'platform-scorecard.ps1' = @('Read-ScorecardLedgers', 'Add-ScorecardGap', 'Test-ScorecardInteger', 'Test-ScorecardNumber')
     'runtime-retention.ps1' = @('Get-RetentionLedger')
     'landed-integration-evidence.psm1' = @('Read-RebaseJsonLines', 'ConvertFrom-RebaseJson', 'Get-RebaseRecoveryEvidence', 'Assert-RebaseKeys', 'Assert-RebaseSha', 'Get-RebaseHash')
@@ -121,13 +117,58 @@ function Test-LedgerReaderSharing {
     $ast = Get-SharingAst $entry.Key
     foreach ($name in $entry.Value) { . ([scriptblock]::Create((Get-SharingFunction $ast $name))) }
   }
-  Reset-SharingLedger $dispatch '{}'
-  if (-not (Get-ReclamationDispatch $runtime).complete) { throw 'cleanup did not read a valid BOM-prefixed final line' }
+
+  $cleanupSource = (Get-Command Get-ReclamationDispatch).Definition
+  $legacyCleanup = $cleanupSource.Contains('[IO.File]::OpenText(')
+  if (-not $legacyCleanup) {
+    $reviewAst = Get-SharingAst 'review-head-contract.psm1'
+    $reader = Get-SharingFunction $reviewAst 'Read-OrchestrationLogSnapshot'
+    if (-not $ReaderRevision) { . ([scriptblock]::Create((Get-SharingFunction $reviewAst 'Get-OrchestrationLogFrameLength'))) }
+    . ([scriptblock]::Create($reader))
+  }
+
+  Reset-SharingLedger $dispatch "{}`n"
+  $pending = [Text.Encoding]::UTF8.GetBytes((@{worktree=$fixture; branch='synthetic/pending'} | ConvertTo-Json -Compress))
+  Invoke-WithOrchestrationLogLock -Root $runtime -Body {
+    $writerHandle = Open-OrchestrationLogAppendStream -Path $dispatch
+    try {
+      $writerHandle.Write($pending, 0, $pending.Length)
+      $writerHandle.Flush($true)
+      $incomplete = Get-ReclamationDispatch $runtime
+      if ($incomplete.complete -or $incomplete.paths.Count) { throw 'authority accepted a complete JSON object before its LF' }
+      if ($legacyCleanup) {
+        $shareRefused = $false
+        try { $stream = [IO.File]::OpenText($dispatch); $stream.Dispose() }
+        catch {
+          $sharingError = $_.Exception.GetBaseException()
+          $shareRefused = $sharingError -is [IO.IOException] -and $sharingError.HResult -eq -2147024864
+        }
+        if (-not $shareRefused) { throw 'the legacy cleanup opener did not refuse the held writer' }
+        'PASS unterminated authority: legacy reader refused with writer held (ERROR_SHARING_VIOLATION)'
+      } else {
+        'PASS unterminated authority: captured non-LF tail refused without blocking the writer'
+      }
+      $writerHandle.WriteByte(10)
+      $writerHandle.Flush($true)
+    } finally { $writerHandle.Dispose() }
+  }
+  $completed = Get-ReclamationDispatch $runtime
+  if (-not $completed.complete -or -not $completed.branches.ContainsKey('synthetic/pending')) {
+    throw 'fresh authority did not include the line after the writer completed LF'
+  }
+  'PASS unterminated authority: fresh read includes the line after LF'
+  if ($ReaderRevision) { return }
+
+  # Instrument the exact copy at captured EOF, while its native handle is live.
+  # No production test switch, schedules, delays or polling are needed.
+  . ([scriptblock]::Create((Edit-SharingAnchor $reader '$length = $source.Length' '$length = $source.Length; Invoke-SharingAppend $Path')))
+  Reset-SharingLedger $dispatch "{}`n"
+  if (-not (Get-ReclamationDispatch $runtime).complete) { throw 'cleanup did not read a valid BOM-prefixed terminated line' }
   Assert-SharingAppend $dispatch 'cleanup dispatch'
 
   $script:ScorecardGaps = [Collections.Generic.List[string]]::new()
-  Reset-SharingLedger $dispatch '{"kind":"dispatch","issue":1}'
-  Reset-SharingLedger $cost '{"transcript":"lane.jsonl","usd":1}'
+  Reset-SharingLedger $dispatch ('{"kind":"dispatch","issue":1}' + "`n")
+  Reset-SharingLedger $cost ('{"transcript":"lane.jsonl","usd":1}' + "`n")
   $scorecard = Read-ScorecardLedgers $fixture
   if (-not $scorecard.dispatchComplete -or -not $scorecard.costComplete -or $scorecard.dispatches.Count -ne 1 -or $scorecard.costs.Count -ne 1) {
     throw 'scorecard did not read its two valid prefixes'
@@ -135,7 +176,16 @@ function Test-LedgerReaderSharing {
   Assert-SharingAppend $dispatch 'scorecard dispatch'
   Assert-SharingAppend $cost 'scorecard cost'
 
-  Reset-SharingLedger $cost '{"transcript":"lane.jsonl","usd":1}'
+  Reset-SharingLedger $dispatch ('{"kind":"dispatch","issue":1}' + "`n" + '{"kind":"dispatch","issue":2}')
+  Reset-SharingLedger $cost ('{"transcript":"lane.jsonl","usd":1}' + "`n" + '{"transcript":"lane.jsonl","usd":2}')
+  $scorecard = Read-ScorecardLedgers $fixture
+  if ($scorecard.dispatchComplete -or $scorecard.costComplete -or $scorecard.dispatches.Count -ne 1 -or
+      $scorecard.costs.Count -ne 1 -or $scorecard.costs[0].usd -ne 1) {
+    throw 'scorecard did not mark both tails incomplete or parsed an uncommitted row'
+  }
+  'PASS ledger reader sharing: scorecard preserves committed rows but reports both tails incomplete'
+
+  Reset-SharingLedger $cost ('{"transcript":"lane.jsonl","usd":1}' + "`n")
   if ((Get-RetentionLedger $fixture)['lane.jsonl'].usd -ne 1) { throw 'retention did not read its valid cost prefix' }
   Assert-SharingAppend $cost 'retention cost'
 
@@ -148,11 +198,11 @@ function Test-LedgerReaderSharing {
   if ($routingReads.Count -ne 2 -or @($routingReads.Where({ $_.Extent.Text -cnotmatch ' -Ledger$' })).Count) {
     throw 'both integration routing reads must select the ledger path, not the transcript path'
   }
-  Reset-SharingLedger $dispatch '{"key":"seed"}'
+  Reset-SharingLedger $dispatch ('{"key":"seed"}' + "`n")
   if ((Read-RebaseJsonLines $dispatch -Ledger).key -cne 'seed') { throw 'integration did not read its valid routing prefix' }
   Assert-SharingAppend $dispatch 'integration routing'
 
-  Reset-SharingLedger $dispatch '{}'
+  Reset-SharingLedger $dispatch "{}`n"
   $hash = Get-RebaseHash ([IO.File]::ReadAllBytes($dispatch))
   $reason = ''
   try {
@@ -162,7 +212,7 @@ function Test-LedgerReaderSharing {
   if ($reason -cne 'OWED_REBASE_PROOF_INVALID: closed object') { throw "recovery ledger failed its exact prefix hash: $reason" }
   Assert-SharingAppend $dispatch 'integration recovery hash'
 
-  Reset-SharingLedger $dispatch '{}'
+  Reset-SharingLedger $dispatch "{}`n"
   $reason = ''
   try {
     $record = @{label='missing'; transcriptPath=(Join-Path $runtime 'missing.jsonl')}
@@ -175,12 +225,14 @@ function Test-LedgerReaderSharing {
   $harvestAst = Get-SharingAst 'harvest-observed-lanes.ps1'
   $capture = @($harvestAst.FindAll({
     param($node)
-    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$bytes'
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$snapshot'
   }, $false))
   if ($capture.Count -ne 1) { throw 'expected one harvest history byte capture' }
   $HistoryPath = $dispatch
   . ([scriptblock]::Create($capture[0].Extent.Text))
-  if ($bytes.Length -ne ($prefix.GetPreamble().Length + 3) -or $bytes[-1] -ne 10) { throw 'harvest byte snapshot changed its BOM or EOF' }
+  if ($snapshot.unterminatedTailBytes -or $snapshot.bytes.Length -ne ($prefix.GetPreamble().Length + 3) -or $snapshot.bytes[-1] -ne 10) {
+    throw 'harvest byte snapshot changed its BOM or EOF'
+  }
   Assert-SharingAppend $dispatch 'harvest dispatch EOF'
 }
 

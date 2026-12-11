@@ -275,7 +275,8 @@ function Read-ScorecardLedgers([string]$Container) {
     $dispatches=[Collections.Generic.List[object]]::new();$latest=@{};$dispatchComplete=$true;$costComplete=$true
     $reader=$null
     try {
-        $reader=Read-OrchestrationLogSnapshot (Join-Path $runtime 'dispatch-log.jsonl') -AsReader
+        $snapshot=Read-OrchestrationLogSnapshot (Join-Path $runtime 'dispatch-log.jsonl') -AsReader
+        $reader=$snapshot.reader
         while($null -ne ($line=$reader.ReadLine())){
             if(-not $line.Trim()){continue}
             $row=$line | ConvertFrom-Json -AsHashtable -DateKind String
@@ -285,17 +286,20 @@ function Read-ScorecardLedgers([string]$Container) {
                 $dispatches.Add($row)
             }
         }
+        if($snapshot.unterminatedTailBytes){throw 'unterminated dispatch history'}
     } catch {$dispatchComplete=$false;Add-ScorecardGap 'dispatch-ledger-unavailable'}
     finally {if($reader){$reader.Dispose()}}
     $reader=$null
     try {
-        $reader=Read-OrchestrationLogSnapshot (Join-Path $runtime 'cost-ledger.jsonl') -AsReader
+        $snapshot=Read-OrchestrationLogSnapshot (Join-Path $runtime 'cost-ledger.jsonl') -AsReader
+        $reader=$snapshot.reader
         while($null -ne ($line=$reader.ReadLine())){
             if(-not $line.Trim()){continue}
             $row=$line | ConvertFrom-Json -AsHashtable -DateKind String
             if(-not $row.transcript){throw 'cost transcript missing'}
             $latest[$row.transcript] = $row
         }
+        if($snapshot.unterminatedTailBytes){throw 'unterminated cost history'}
     } catch {$costComplete=$false;Add-ScorecardGap 'cost-ledger-unavailable'}
     finally {if($reader){$reader.Dispose()}}
     return @{dispatches=@($dispatches);costs=@($latest.Values);dispatchComplete=$dispatchComplete;costComplete=$costComplete}

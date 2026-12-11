@@ -579,10 +579,15 @@ try {
     Assert-True ($sharedHistory.reason-ceq'HISTORY_COMPLETE'-and$sharedHistory.audit.rows-eq1) "a held append handle must not make history unreadable: $($sharedHistory.reason)"
     $baselineShared=& $script:equivalenceBaseline {param($p) Read-ExactHeadReviewHistory -Path $p} $sharedPath
     Assert-True ($baselineShared.reason-ceq'HISTORY_UNREADABLE') "negative control: the write-exclusive baseline reader refuses a held append handle"
-    $partial=[Text.Encoding]::UTF8.GetBytes('{"kind":"review-complete"')
+    $partial=[Text.Encoding]::UTF8.GetBytes('{"kind":"review-complete"}')
     $appender.Write($partial,0,$partial.Length);$appender.Flush()
     $partialHistory=Read-ExactHeadReviewHistory -Path $sharedPath
-    Assert-True ($partialHistory.reason-ceq'HISTORY_MALFORMED'-and$partialHistory.audit.bytes-eq(Get-Item -LiteralPath $sharedPath).Length) "a committed unterminated row still fails closed"
+    Assert-True ($partialHistory.reason-ceq'HISTORY_MALFORMED'-and$partialHistory.audit.bytes-eq(Get-Item -LiteralPath $sharedPath).Length-and
+      $partialHistory.rows.Count-eq1-and$partialHistory.audit.malformedLineNumbers[0]-eq2) "a complete JSON object without LF is malformed and is never parsed"
+    $appender.WriteByte(10);$appender.Flush()
+    $completedHistory=Read-ExactHeadReviewHistory -Path $sharedPath
+    Assert-True ($completedHistory.reason-ceq'HISTORY_COMPLETE'-and$completedHistory.rows.Count-eq2-and
+      $completedHistory.rows[-1].value.kind-ceq'review-complete') "a fresh read includes the row after its LF arrives"
   } finally { $appender.Dispose() }
   # The parse reads the captured copy with File.OpenText's decoding, so BOM
   # detection matches the write-exclusive baseline reader.
@@ -591,6 +596,14 @@ try {
   $utf16=Read-ExactHeadReviewHistory -Path $utf16Path
   $utf16Baseline=& $script:equivalenceBaseline {param($p) Read-ExactHeadReviewHistory -Path $p} $utf16Path
   Assert-True ($utf16.reason-ceq$utf16Baseline.reason-and$utf16.reason-ceq'HISTORY_COMPLETE'-and$utf16.rows[0].rawSha256-ceq$utf16Baseline.rows[0].rawSha256) "a BOM-marked UTF-16 history reads as the baseline reads it"
+  $encodedTail=@{kind='dispatch';tag=[string][char]0x010a} | ConvertTo-Json -Compress
+  [IO.File]::AppendAllText($utf16Path,$encodedTail,[Text.Encoding]::Unicode)
+  $utf16Incomplete=Read-ExactHeadReviewHistory -Path $utf16Path
+  Assert-True ($utf16Incomplete.reason-ceq'HISTORY_MALFORMED'-and$utf16Incomplete.rows.Count-eq1) "0x0A inside a UTF-16 code unit is not a commit delimiter"
+  [IO.File]::AppendAllText($utf16Path,"`r`n",[Text.Encoding]::Unicode)
+  $utf16Completed=Read-ExactHeadReviewHistory -Path $utf16Path
+  Assert-True ($utf16Completed.reason-ceq'HISTORY_COMPLETE'-and$utf16Completed.rows.Count-eq2-and
+    $utf16Completed.rows[-1].value.tag-ceq[string][char]0x010a) "a fresh read includes the UTF-16 row after its aligned LF"
   function New-StrictControllerRow([string]$Kind,[string]$Authority,[string]$Outcome="",[string]$Head=$headA,[int]$Issue=6335,[string]$Author="controller-author",[string]$Reviewer="controller-reviewer",[string]$Version="v1") {
     $row=[ordered]@{
       ts=$baseInstant.AddMinutes($(if($Kind-eq"dispatch"){10}else{11})).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")

@@ -377,7 +377,11 @@ function Get-RebaseRecoveryEvidence($References,$Obligation,[string]$Runtime,[st
     if (-not (Test-DispatchFullyQualifiedPath $reference.path) -or -not (Test-DispatchSamePath (Split-Path -Parent $reference.path) $Runtime) -or -not $seen.Add($reference.path)) { throw 'OWED_REBASE_PROOF_INVALID: recovery path' }
     if (-not $Retained -and -not (Test-Path -LiteralPath $reference.path -PathType Leaf)) { throw 'OWED_REBASE_PROOF_MISSING: recovery source' }
     [byte[]]$bytes = if ($Retained) { Read-RebaseBytes $Runtime $reference.sha256 }
-      elseif (Test-DispatchSamePath $reference.path $routingPath) { Read-OrchestrationLogSnapshot $reference.path }
+      elseif (Test-DispatchSamePath $reference.path $routingPath) {
+        $snapshot = Read-OrchestrationLogSnapshot $reference.path
+        if ($snapshot.unterminatedTailBytes) { throw 'OWED_REBASE_PROOF_INVALID: unterminated recovery history' }
+        ,$snapshot.bytes
+      }
       else { ,[IO.File]::ReadAllBytes($reference.path) }
     if ((Get-RebaseHash $bytes) -cne $reference.sha256) { throw 'OWED_REBASE_PROOF_INVALID: recovery bytes' }
     $text = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
@@ -893,8 +897,10 @@ function Read-RebaseJsonLines([string]$Path, [switch]$Ledger) {
     }
     return
   }
-  $reader = Read-OrchestrationLogSnapshot $Path -AsReader -Encoding $encoding
+  $snapshot = Read-OrchestrationLogSnapshot $Path -AsReader -Encoding $encoding
+  $reader = $snapshot.reader
   try {
+    if ($snapshot.unterminatedTailBytes) { throw 'OWED_REBASE_PROOF_INVALID: unterminated routing history' }
     while ($null -ne ($line=$reader.ReadLine())) {
       if ($line.Trim()) { ConvertFrom-RebaseJson $line }
     }

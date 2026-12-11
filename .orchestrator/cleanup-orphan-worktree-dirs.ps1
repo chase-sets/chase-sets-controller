@@ -229,7 +229,9 @@ function Get-ReclamationDispatch([string]$RuntimeRoot) {
   $reader=$null
   try {
     # The append order is authoritative: never fall back to an older recognizable row.
-    $reader=Read-OrchestrationLogSnapshot (Join-Path $RuntimeRoot 'dispatch-log.jsonl') -AsReader
+    $snapshot=Read-OrchestrationLogSnapshot (Join-Path $RuntimeRoot 'dispatch-log.jsonl') -AsReader
+    $reader=$snapshot.reader
+    if($snapshot.unterminatedTailBytes){throw 'unterminated dispatch history'}
     while($null-ne($line=$reader.ReadLine())){
       if([string]::IsNullOrWhiteSpace($line)){continue}
       $row=$line|ConvertFrom-Json -DateKind String

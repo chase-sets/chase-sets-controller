@@ -1,5 +1,42 @@
 $ErrorActionPreference = "Stop"
 
+function Get-OrchestrationLogFrameLength([byte[]]$Bytes) {
+  # StreamReader recognizes these BOMs. Match a whole, aligned LF code unit
+  # rather than a coincidental 0x0A byte inside UTF-16 or UTF-32 text.
+  $encoding = $null
+  if ($Bytes.Length -ge 4 -and $Bytes[0] -eq 0xff -and $Bytes[1] -eq 0xfe -and $Bytes[2] -eq 0 -and $Bytes[3] -eq 0) {
+    $encoding = [Text.Encoding]::UTF32
+  } elseif ($Bytes.Length -ge 4 -and $Bytes[0] -eq 0 -and $Bytes[1] -eq 0 -and $Bytes[2] -eq 0xfe -and $Bytes[3] -eq 0xff) {
+    $encoding = [Text.UTF32Encoding]::new($true,$true)
+  } elseif ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xff -and $Bytes[1] -eq 0xfe) {
+    $encoding = [Text.Encoding]::Unicode
+  } elseif ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xfe -and $Bytes[1] -eq 0xff) {
+    $encoding = [Text.Encoding]::BigEndianUnicode
+  }
+  if ($null -eq $encoding) {
+    $bomLength = if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xef -and $Bytes[1] -eq 0xbb -and $Bytes[2] -eq 0xbf) { 3 } else { 0 }
+    return [Math]::Max($bomLength, [Array]::LastIndexOf[byte]($Bytes, [byte]10) + 1)
+  }
+  $bomLength = $encoding.GetPreamble().Length
+  $lf = $encoding.GetBytes("`n")
+  $width = $lf.Length
+  $offset = [Array]::IndexOf[byte]($lf, [byte]10)
+  $last = $Bytes.Length - 1
+  while ($last -ge $bomLength) {
+    $index = [Array]::LastIndexOf[byte]($Bytes, [byte]10, $last, $last - $bomLength + 1)
+    if ($index -lt 0) { break }
+    $start = $index - $offset
+    $end = $start + $width
+    if ($start -ge $bomLength -and ($start - $bomLength) % $width -eq 0 -and $end -le $Bytes.Length) {
+      $i = 0
+      while ($i -lt $width -and $Bytes[$start + $i] -eq $lf[$i]) { $i++ }
+      if ($i -eq $width) { return $end }
+    }
+    $last = $index - 1
+  }
+  return $bomLength
+}
+
 function Read-OrchestrationLogSnapshot {
   param(
     [Parameter(Mandatory)][string]$Path,
@@ -15,8 +52,18 @@ function Read-OrchestrationLogSnapshot {
     $bytes = [byte[]]::new([int]$length)
     $source.ReadExactly($bytes, 0, $bytes.Length)
   } finally { $source.Dispose() }
-  if ($AsReader) { return [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), $Encoding, $true) }
-  return ,$bytes
+  $committedLength = Get-OrchestrationLogFrameLength $bytes
+  $tailBytes = $length - $committedLength
+  if ($AsReader) {
+    $prefix = [IO.MemoryStream]::new($bytes, 0, $committedLength, $false)
+    return [pscustomobject]@{ reader = [IO.StreamReader]::new($prefix, $Encoding, $true); unterminatedTailBytes = $tailBytes }
+  }
+  if ($tailBytes) {
+    $prefix = [byte[]]::new($committedLength)
+    [Array]::Copy($bytes, $prefix, $committedLength)
+    $bytes = $prefix
+  }
+  return [pscustomobject]@{ bytes = $bytes; unterminatedTailBytes = $tailBytes }
 }
 
 function Get-ObservedLaneValue($Row, [string]$Name) {
@@ -811,7 +858,7 @@ function Read-ExactHeadReviewHistory(
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     # Appenders share this file (#85): open with write sharing, copy only the
     # bytes present at open, and release the handle before parsing. Parsing
-    # then reads that copy exactly as File.OpenText read the file.
+    # then decodes only the LF-terminated prefix, with File.OpenText's BOM rules.
     $stream = [IO.FileStream]::new($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 65536, [IO.FileOptions]::SequentialScan)
     try {
       $audit.bytes = [int64]$stream.Length
@@ -844,8 +891,9 @@ function Read-ExactHeadReviewHistory(
       }
       $cached = $null
     }
+    $committedLength = Get-OrchestrationLogFrameLength $snapshot
     $lineNumber = 0
-    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($snapshot, $false), [Text.Encoding]::UTF8, $true)
+    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($snapshot, 0, $committedLength, $false), [Text.Encoding]::UTF8, $true)
     try { while ($null -ne ($line = $reader.ReadLine())) {
       $lineNumber += 1
       if ($lineNumber -gt $MaxRows) {
@@ -892,6 +940,15 @@ function Read-ExactHeadReviewHistory(
       }
     }
     } finally { $reader.Dispose() }
+    if ($committedLength -lt $snapshot.Length -and -not $audit.truncated) {
+      $lineNumber++
+      if ($lineNumber -gt $MaxRows) { $audit.truncated = $true }
+      else {
+        $audit.rows++
+        $audit.malformedRows++
+        $audit.malformedLineNumbers += $lineNumber
+      }
+    }
     $audit.pathStatus = if ($audit.truncated) { "truncated" } elseif ($audit.malformedRows) { "malformed" } else { "ok" }
   } catch {
     $audit.pathStatus = "unreadable"

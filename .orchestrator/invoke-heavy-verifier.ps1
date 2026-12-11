@@ -1643,8 +1643,10 @@ namespace ChaseSets.HeavyAdmission {
   }
   Assert-DispatchObservationTime
   $candidates = @()
-  $reader = Read-OrchestrationLogSnapshot $path -AsReader
+  $snapshot = Read-OrchestrationLogSnapshot $path -AsReader
+  $reader = $snapshot.reader
   try {
+    if ($snapshot.unterminatedTailBytes) { throw 'routing history malformed' }
     foreach ($line in [ChaseSets.HeavyAdmission.RoutingHistory]::RelevantRows($reader, $Record.label, (Split-Path -Leaf $Record.transcriptPath), [Action]{ Assert-DispatchObservationTime })) {
       $row = ConvertFrom-DispatchClosedJson $line
       if ($null -eq $row) { throw 'routing history malformed' }

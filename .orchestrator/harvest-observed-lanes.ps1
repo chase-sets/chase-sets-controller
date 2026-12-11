@@ -15,8 +15,10 @@ function Quote-Harvest([string]$Value) { return "'" + $Value.Replace("'", "''") 
 $capture = Read-LaneTimeCapture $LanesPath
 $history = Read-ExactHeadReviewHistory -Path $HistoryPath
 if (-not $history.complete) { throw "HARVEST_HISTORY_INVALID: $($history.reason)" }
-$bytes = Read-OrchestrationLogSnapshot ([IO.Path]::GetFullPath($HistoryPath))
-if ($bytes.Length -and $bytes[-1] -ne 10) { throw 'HARVEST_HISTORY_INVALID: unterminated history' }
+$snapshot = Read-OrchestrationLogSnapshot ([IO.Path]::GetFullPath($HistoryPath))
+if ($snapshot.unterminatedTailBytes -or ($snapshot.bytes.Length -and $snapshot.bytes[-1] -ne 10)) {
+  throw 'HARVEST_HISTORY_INVALID: unterminated history'
+}
 $projection = Get-LaneTimeProjection $history
 if ($projection.gaps.Count) { throw "HARVEST_HISTORY_INVALID: $($projection.gaps[0])" }
 $calls = [Collections.Generic.List[string]]::new()

@@ -205,7 +205,9 @@ function Get-RetentionLedger([string]$Root) {
     try {
         $path=Join-Path $Root '.orchestrator/cost-ledger.jsonl'
         if(Test-Path -LiteralPath $path) {
-            $reader=Read-OrchestrationLogSnapshot $path -AsReader
+            $snapshot=Read-OrchestrationLogSnapshot $path -AsReader
+            $reader=$snapshot.reader
+            if($snapshot.unterminatedTailBytes){throw 'unterminated cost ledger'}
             while($null -ne ($line=$reader.ReadLine())) {
                 if(-not $line.Trim()){continue}
                 $r=$line | ConvertFrom-Json
