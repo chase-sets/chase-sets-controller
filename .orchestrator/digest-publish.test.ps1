@@ -159,7 +159,8 @@ function Get-LiveDispatchOwnership {
   $costTodayAtNegativeOffset=([datetimeoffset]::new($now.UtcDateTime.Date,[TimeSpan]::Zero)).ToOffset([TimeSpan]::FromHours(-2)).ToString('o')
   function Assert-CostDigest([string]$Expected){
     $render=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $ownershipLog -CostLedger $costFixture -WaitingOnToddConfig $waiting|Out-String
-    Assert-Digest ($render.Contains($spendUnknown) -and $render.Contains("| Recorded cost, partial | $Expected |")) "expected partial cost '$Expected' without claiming complete spend"
+    $actual=@(($render -split '\r?\n') -match '^\| Recorded cost, partial \|')
+    Assert-Digest ($render.Contains($spendUnknown) -and $render.Contains("| Recorded cost, partial | $Expected |")) "expected partial cost '$Expected' without claiming complete spend, got '$actual'"
     Assert-Digest ($render.Contains('| Lanes | 4 active |')) 'missing or degraded cost suppressed healthy independent ownership'
   }
   Assert-CostDigest 'unknown (cost telemetry unavailable)'
@@ -188,7 +189,8 @@ function Get-LiveDispatchOwnership {
   [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
   Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound)'
   function New-ObservedCostRow($Name,$When,$Usd,$Bytes,$Source='stream-json',$Model='fixture-model') {
-    @{transcript=$Name;ts=$costYesterday;recordedAt=$When;usd=$Usd;bytes=$Bytes;costSource=$Source;model=$Model}
+    @{transcript=$Name;ts=([datetimeoffset]$When).AddDays(-2).ToString('o');recordedAt=$When;usd=$Usd;bytes=$Bytes;costSource=$Source;model=$Model
+      dispatchBindingIdentity=('a'*64);routingPricingIdentity=('b'*64)}
   }
   $observedCostRows=@(
     (New-ObservedCostRow 'delta' $costYesterday 8 100),
@@ -211,10 +213,49 @@ function Get-LiveDispatchOwnership {
   Assert-CostDigest 'USD 5.00 (stream-reported; net newly recorded changes and legacy transcript-date amounts; some changes not provable)'
   [IO.File]::WriteAllLines($costFixture,([string[]]@($observedCostRows[5]|ConvertTo-Json -Compress)))
   Assert-CostDigest 'unknown (no comparable prior UTC-day cost baseline)'
-  $badObserved=New-ObservedCostRow 'invalid-clock' 'not-a-timestamp' 9 100
+  $badObserved=New-ObservedCostRow 'invalid-clock' $costToday 9 100
+  $badObserved.recordedAt='not-a-timestamp'
   $badObserved.ts=$costToday
   [IO.File]::WriteAllLines($costFixture,([string[]]@($badObserved|ConvertTo-Json -Compress)))
   Assert-CostDigest 'unknown (malformed recorded cost timestamp)'
+  $seriesCases=@(
+    @{name='unchanged binding, price, growing usage';edit={};expected='USD 1.00 (token-derived estimate; net newly recorded changes)'},
+    @{name='binding changed';edit={$latest.dispatchBindingIdentity='c'*64}},
+    @{name='pricing authority changed';edit={$latest.routingPricingIdentity='c'*64}},
+    @{name='cumulative input reset';edit={$prior.cachedInputTokens=$latest.cachedInputTokens=0L;$prior.cacheWriteInputTokens=$latest.cacheWriteInputTokens=0L;$latest.inputTokens=0L}},
+    @{name='cumulative cache-write reset';edit={$latest.cacheWriteInputTokens=0L}},
+    @{name='unknown cumulative component';edit={$latest.reasoningOutputTokens=$null}},
+    @{name='uncached input declined';edit={$latest.cachedInputTokens=105020L}},
+    @{name='transcript observation moved backwards';edit={$latest.ts=$costYesterday; $prior.ts=$costToday}},
+    @{name='same transcript time with new cost';edit={$latest.ts=$prior.ts}},
+    @{name='binding missing';edit={$latest.Remove('dispatchBindingIdentity')}},
+    @{name='producer observed no binding';edit={$prior.dispatchBindingIdentity=$latest.dispatchBindingIdentity='74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b'}}
+  )
+  $seriesFailures=@()
+  foreach($case in $seriesCases) {
+    $prior=New-ObservedCostRow 'series' $costYesterday 1 100 'token-derived-short-exact'
+    $latest=New-ObservedCostRow 'series' $costToday 2 200 'token-derived-short-exact'
+    foreach($row in $prior,$latest) {
+      $row.billedPriceEffectiveUtc='2026-01-01T00:00:00Z'
+      $row.billedPriceInPerM=2
+      $row.billedPriceOutPerM=10
+      $row.pricingContextTier='short-exact'
+      $row.pricingContextThresholdInputTokens=272000
+      $row.inputTokens=200000L
+      $row.outputTokens=100L
+      $row.cachedInputTokens=100000L
+      $row.cacheWriteInputTokens=1000L
+      $row.reasoningOutputTokens=50L
+    }
+    $latest.inputTokens=205000L
+    $latest.outputTokens=500100L
+    $latest.reasoningOutputTokens=100L
+    . $case.edit
+    [IO.File]::WriteAllLines($costFixture,([string[]]@($prior,$latest|ForEach-Object{$_|ConvertTo-Json -Compress})))
+    try { Assert-CostDigest ($case.expected ?? 'unknown (no comparable prior UTC-day cost baseline)') }
+    catch { $seriesFailures+="$($case.name): $($_.Exception.Message)" }
+  }
+  Assert-Digest ($seriesFailures.Count -eq 0) ($seriesFailures -join "`n")
   $oldLine=@{transcript='old';ts=$costYesterday;usd=97;costSource='stream-json'}|ConvertTo-Json -Compress
   [IO.File]::WriteAllLines($costFixture,([string[]](@($oldLine)*5001)))
   [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))

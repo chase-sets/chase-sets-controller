@@ -378,11 +378,40 @@ function Get-DigestCostAmount($Value) {
 function Test-DigestComparableCost($Prior, $Latest) {
   if ($null -eq $Prior -or $Prior.costSource -cne $Latest.costSource -or
       $Latest.model -isnot [string] -or [string]::IsNullOrWhiteSpace($Latest.model) -or $Prior.model -cne $Latest.model) { return $false }
-  foreach ($field in 'billedPriceEffectiveUtc', 'billedPriceInPerM', 'billedPriceOutPerM', 'pricingContextTier') {
-    if ($Prior.$field -cne $Latest.$field) { return $false }
+  foreach ($field in 'dispatchBindingIdentity', 'routingPricingIdentity') {
+    if ($Prior.$field -isnot [string] -or $Latest.$field -isnot [string] -or
+        $Latest.$field -cnotmatch '\A[0-9a-f]{64}\z' -or $Prior.$field -cne $Latest.$field) { return $false }
   }
-  return (($Prior.bytes -is [int] -or $Prior.bytes -is [long]) -and $Prior.bytes -gt 0 -and
-    ($Latest.bytes -is [int] -or $Latest.bytes -is [long]) -and $Latest.bytes -ge $Prior.bytes)
+  # The producer also hashes JSON null when it cannot bind the transcript to a dispatch.
+  if ($Latest.dispatchBindingIdentity -ceq '74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b') { return $false }
+  if (($Prior.bytes -isnot [int] -and $Prior.bytes -isnot [long]) -or $Prior.bytes -le 0 -or
+      ($Latest.bytes -isnot [int] -and $Latest.bytes -isnot [long]) -or $Latest.bytes -lt $Prior.bytes) { return $false }
+  $priorTime = ConvertFrom-DigestCostTimestamp $Prior.ts
+  $latestTime = ConvertFrom-DigestCostTimestamp $Latest.ts
+  if ($null -eq $priorTime -or $null -eq $latestTime -or $latestTime -lt $priorTime -or
+      ($latestTime -eq $priorTime -and ($Latest.bytes -ne $Prior.bytes -or $Latest.usd -ne $Prior.usd))) { return $false }
+  if ($Latest.costSource -ceq 'stream-json') { return $true }
+
+  foreach ($field in 'billedPriceEffectiveUtc', 'pricingContextTier', 'pricingContextThresholdInputTokens') {
+    if ($null -eq $Latest.$field -or $Prior.$field -cne $Latest.$field) { return $false }
+  }
+  if ($null -eq (ConvertFrom-DigestCostTimestamp $Latest.billedPriceEffectiveUtc)) { return $false }
+  foreach ($field in 'billedPriceInPerM', 'billedPriceOutPerM') {
+    $previousRate = Get-DigestCostAmount $Prior.$field
+    $latestRate = Get-DigestCostAmount $Latest.$field
+    if ($null -eq $previousRate -or $null -eq $latestRate -or $previousRate -ne $latestRate) { return $false }
+  }
+  foreach ($field in 'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'reasoningOutputTokens') {
+    $previousCount = $Prior.$field
+    $latestCount = $Latest.$field
+    if (($previousCount -isnot [int] -and $previousCount -isnot [long]) -or $previousCount -lt 0 -or
+        ($latestCount -isnot [int] -and $latestCount -isnot [long]) -or $latestCount -lt $previousCount) { return $false }
+  }
+  # The price uses uncached input, so validate it separately from total input.
+  $previousPlain = [decimal]$Prior.inputTokens - $Prior.cachedInputTokens - $Prior.cacheWriteInputTokens
+  $latestPlain = [decimal]$Latest.inputTokens - $Latest.cachedInputTokens - $Latest.cacheWriteInputTokens
+  return ($previousPlain -ge 0 -and $latestPlain -ge $previousPlain -and
+    $Prior.reasoningOutputTokens -le $Prior.outputTokens -and $Latest.reasoningOutputTokens -le $Latest.outputTokens)
 }
 
 function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
