@@ -711,6 +711,53 @@ function Get-ReviewReceiptValidation($Row, [object]$Vocabulary = $null) {
   }
 }
 
+# Splits the first $Length bytes of $Stream into lines with StreamReader.ReadLine
+# rules (CR, LF or CRLF; a leading UTF-8 BOM is skipped). A final segment with no
+# terminator is returned separately so the caller can tell a committed last row
+# from an append still being written.
+function Read-ReviewHistorySnapshotLines([IO.Stream]$Stream, [int64]$Length) {
+  $lines = [Collections.Generic.List[string]]::new()
+  $encoding = [Text.UTF8Encoding]::new($false)
+  $buffer = [byte[]]::new(1048576)
+  $segment = [IO.MemoryStream]::new()
+  $remaining = $Length
+  $first = $true
+  $skipLf = $false
+  while ($remaining -gt 0) {
+    $read = $Stream.Read($buffer, 0, [int][Math]::Min([int64]$buffer.Length, $remaining))
+    if ($read -le 0) { throw 'HISTORY_SNAPSHOT_SHORT' }
+    $remaining -= $read
+    $offset = 0
+    if ($first) {
+      $first = $false
+      if ($read -ge 3 -and $buffer[0] -eq 0xEF -and $buffer[1] -eq 0xBB -and $buffer[2] -eq 0xBF) { $offset = 3 }
+    }
+    if ($skipLf) {
+      $skipLf = $false
+      if ($buffer[$offset] -eq 10) { $offset += 1 }
+    }
+    while ($offset -lt $read) {
+      $lf = [Array]::IndexOf[byte]($buffer, [byte]10, $offset, $read - $offset)
+      $cr = [Array]::IndexOf[byte]($buffer, [byte]13, $offset, $read - $offset)
+      $end = if ($lf -lt 0) { $cr } elseif ($cr -lt 0) { $lf } else { [Math]::Min($lf, $cr) }
+      if ($end -lt 0) {
+        $segment.Write($buffer, $offset, $read - $offset)
+        break
+      }
+      $segment.Write($buffer, $offset, $end - $offset)
+      $lines.Add($encoding.GetString($segment.GetBuffer(), 0, [int]$segment.Length))
+      $segment.SetLength(0)
+      $offset = $end + 1
+      if ($buffer[$end] -eq 13) {
+        if ($offset -lt $read) { if ($buffer[$offset] -eq 10) { $offset += 1 } }
+        else { $skipLf = $true }
+      }
+    }
+  }
+  $tail = if ($segment.Length -gt 0) { $encoding.GetString($segment.GetBuffer(), 0, [int]$segment.Length) } else { $null }
+  [pscustomobject]@{ lines = $lines; tail = $tail; tailBytes = [int64]$segment.Length }
+}
+
 function Read-ExactHeadReviewHistory(
   [string]$Path,
   [int]$MaxRows = 400000,
@@ -732,15 +779,27 @@ function Read-ExactHeadReviewHistory(
   }
   try {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    $audit.bytes = [int64]$item.Length
-    if ($item.Length -gt $MaxBytes) {
-      $audit.pathStatus = "oversize"
-      $audit.truncated = $true
-      return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_TRUNCATED" }
-    }
+    # Appenders share this file (#85): open with write sharing, read only the
+    # bytes present at open, and release the handle before parsing.
+    $stream = [IO.FileStream]::new($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 65536, [IO.FileOptions]::SequentialScan)
+    try {
+      $audit.bytes = [int64]$stream.Length
+      if ($stream.Length -gt $MaxBytes) {
+        $audit.pathStatus = "oversize"
+        $audit.truncated = $true
+        return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_TRUNCATED" }
+      }
+      $snapshot = Read-ReviewHistorySnapshotLines -Stream $stream -Length $audit.bytes
+      if ($snapshot.tailBytes -gt 0 -and $stream.Length -gt $audit.bytes) {
+        # The unterminated tail grew after the snapshot: an append was in
+        # flight. It belongs to a later snapshot, not to this one.
+        $audit.bytes -= $snapshot.tailBytes
+      } elseif ($snapshot.tailBytes -gt 0) {
+        $snapshot.lines.Add($snapshot.tail)
+      }
+    } finally { $stream.Dispose() }
     $lineNumber = 0
-    $reader = [IO.File]::OpenText($item.FullName)
-    try { while ($null -ne ($line = $reader.ReadLine())) {
+    try { foreach ($line in $snapshot.lines) {
       $lineNumber += 1
       if ($lineNumber -gt $MaxRows) {
         $audit.truncated = $true
@@ -785,7 +844,7 @@ function Read-ExactHeadReviewHistory(
         $audit.malformedLineNumbers += $lineNumber
       }
     }
-    } finally { $reader.Dispose() }
+    } finally { $snapshot.lines.Clear() }
     $audit.pathStatus = if ($audit.truncated) { "truncated" } elseif ($audit.malformedRows) { "malformed" } else { "ok" }
   } catch {
     $audit.pathStatus = "unreadable"
