@@ -19,12 +19,12 @@ This directory is NOT the chase-sets repository. It is the container that holds 
 
 ## Layout
 
-- `main/` — canonical checkout of chase-sets and a **read-only reference**. Never edit, commit, or install dependencies here. It is synced to `origin/main` by `./UPDATE_MAIN_FROM_ORIGIN.ps1` (a scheduled task runs `.orchestrator/run-main-sync.vbs`, which launches `.orchestrator/run-main-sync.ps1` without a console window); local changes in `main/` are discarded unconditionally, and every sync sweeps all ignored/untracked clutter (stray `node_modules`, logs, artifacts, orphaned workspace dirs). Only `.env.*.local` files survive.
+- `main/` — canonical checkout of chase-sets and a **read-only reference**. Never edit, commit, or install dependencies here. A scheduled task syncs it to `origin/main` through `./UPDATE_MAIN_FROM_ORIGIN.ps1`, discarding local changes and all ignored or untracked clutter; only `.env.*.local` files survive.
 - `lane-01/` … `lane-NN/` — persistent delivery-lane worktrees.
 - `YYYYMMDD-<topic>/` — ad-hoc worktrees. Spawn siblings with `git -C main worktree add ../<name> <ref>` or `node main/scripts/worktree-add.mjs`.
-- `.orchestrator/` — delivery-loop state. Scripts and reviewed controller-skill releases under `.orchestrator/controller-skills/` are tracked; logs, lease, and salvage are machine-local. Install controller releases only with `.orchestrator/install-controller-skills.ps1 -ReleaseTag controller-vX.Y` (annotated tags on `chase-sets/chase-sets-controller`, released by the controller loop after review and a clean scan); never edit this checkout of `.orchestrator` directly. Controller work happens in `D:\Users\ToddS\Source\Repos\chase-sets-controller`.
-- `.agents/` — directory junction into `main/`, so Codex launched at the container root sees the repo's skills. Recreate with `./bootstrap-container.ps1` if missing. Never copy files into it; edit the repo instead.
-- `.claude/` — real directory reserved for container-level Claude Code settings (currently holds only machine-local state; no settings file exists yet). Repo skills are auto-discovered from `main/.claude/skills` (they appear scoped as `main:<skill>`).
+- `.orchestrator/` — delivery-loop state. Scripts and reviewed controller-skill releases under `.orchestrator/controller-skills/` are tracked; logs, lease, and salvage are machine-local. Never edit this checkout of `.orchestrator` directly; install controller releases only with `.orchestrator/install-controller-skills.ps1 -ReleaseTag controller-vX.Y` (tags on `chase-sets/chase-sets-controller` released by the controller loop). Controller work happens in `D:\Users\ToddS\Source\Repos\chase-sets-controller`.
+- `.agents/` — directory junction into `main/` so Codex at the container root sees the repo's skills; recreate it with `./bootstrap-container.ps1`. Never copy files into it; edit the repo instead.
+- `.claude/` — reserved for container-level Claude Code settings (machine-local state only so far). Repo skills are discovered from `main/.claude/skills` as `main:<skill>`.
 
 ## Git identity
 
@@ -32,17 +32,10 @@ This container is itself a small meta-repo that tracks container config (this fi
 
 ## Background process windows
 
-Todd requested that background orchestration jobs never open console windows.
-Hide the outer launcher, not just its PowerShell or worker child, and preserve
-stdout/stderr logging and the existing canonical dispatch/verification paths.
-For `Start-Process`, always supply `-WindowStyle Hidden`. For WMI/CIM launches,
-create a `Win32_ProcessStartup` instance with `ShowWindow = [uint16]0` and pass
-it as `ProcessStartupInformation` to `Win32_Process.Create`; omitting that
-argument opens visible `cmd.exe`/PowerShell windows even with redirected output.
-Do not terminate or restart active workers just to hide their windows.
+Background orchestration jobs never open console windows. Hide the outer launcher, not just its PowerShell or worker child, and keep stdout/stderr logging and the canonical dispatch/verification paths. Pass `-WindowStyle Hidden` to `Start-Process`; for WMI/CIM, pass a `Win32_ProcessStartup` with `ShowWindow = [uint16]0` as `ProcessStartupInformation` to `Win32_Process.Create`, or visible windows open even with redirected output. Do not terminate or restart active workers just to hide their windows.
 
 ## Dependencies
 
-Every checkout on this drive shares pnpm's per-drive content-addressed store (`D:\.pnpm-store`) automatically; `pnpm run deps:install` inside a worktree is cheap after the first install. Set `CHASE_SETS_PNPM_STORE_DIR` only if the store must live elsewhere.
+Every checkout on this drive shares pnpm's content-addressed store (`D:\.pnpm-store`), so `pnpm run deps:install` in a worktree is cheap after the first install. Set `CHASE_SETS_PNPM_STORE_DIR` only to move the store.
 
 Repo-wide engineering instructions live in `main/AGENTS.md`.
