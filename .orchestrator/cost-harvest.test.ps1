@@ -27,7 +27,7 @@ function New-Transcript {
   $path = Join-Path $testRoot $Name
   $lines = @(
     '{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}',
-    ('{"type":"system","subtype":"init","cwd":"C:\\x","model":"' + $Model + '"}'),
+    ('{"type":"system","subtype":"init","session_id":"11000000-0000-4000-a000-000000000001","cwd":"C:\\x","model":"' + $Model + '"}'),
     '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
   )
   if (-not $NoResult) {
@@ -64,6 +64,7 @@ Assert-True ($row.durationSec -eq 498) "duration_ms converted to seconds (got $(
 Assert-True ($row.numTurns -eq 52) "num_turns extracted (got $($row.numTurns))"
 Assert-True ($row.model -eq "claude-opus-5") "model read from init record (got $($row.model))"
 Assert-True ($row.costSource -eq "stream-json") "costSource tagged"
+Assert-True ($row.transcriptSeriesIdentity -cmatch '^[0-9a-f]{64}$') "Claude init supplies a digested series identity"
 $stampRow = Get-Content -LiteralPath $ledger | ConvertFrom-Json -DateKind String
 Assert-True ($stampRow.recordedAt -cmatch 'Z$' -and [datetimeoffset]$stampRow.recordedAt -ge $harvestStart -and [datetimeoffset]$stampRow.recordedAt -le [datetime]::UtcNow) "recordedAt is UTC harvest time even for backfilled transcripts"
 Assert-True ([datetimeoffset]$stampRow.ts -eq [IO.File]::GetLastWriteTimeUtc($sample)) "ts remains the original transcript time"
@@ -85,7 +86,42 @@ Write-Output "PASS cost-harvest is idempotent"
 Assert-True ((Get-Ledger).Count -gt $before) "-Force appends a fresh row"
 $latest = (Get-Latest)["lane-03-6072-opus5-high-ready-gate-repair.jsonl"]
 Assert-True ([math]::Abs($latest.usd - 4.07) -lt 0.001) "latest row still correct after -Force"
+Assert-True ($latest.transcriptSeriesIdentity -ceq $row.transcriptSeriesIdentity) "repeated harvest keeps the same series identity"
 Write-Output "PASS cost-harvest -Force re-harvests and latest row wins"
+
+# A canonical label may be reused for a fresh native launch. Model, effort and path stay the same.
+$seriesRoot = Join-Path $testRoot 'same-label-series'
+New-Item -ItemType Directory -Path $seriesRoot | Out-Null
+$seriesName = 'same-label.jsonl'
+$seriesPath = Join-Path $seriesRoot $seriesName
+$seriesLedger = Join-Path $seriesRoot 'cost-ledger.jsonl'
+$dispatchPath = Join-Path $seriesRoot 'dispatch-log.jsonl'
+$sameDispatch = '{"kind":"dispatch","transcript":"same-label.jsonl","model":"gpt-6.1-sol","effort":"high"}'
+[IO.File]::WriteAllLines($dispatchPath, @($sameDispatch))
+$startA = '{"type":"thread.started","thread_id":"12000000-0000-4000-a000-000000000001"}'
+$startB = '{"type":"thread.started","thread_id":"12000000-0000-4000-a000-000000000002"}'
+$turnA = '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50}}'
+$turnB = '{"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":200}}'
+[IO.File]::WriteAllLines($seriesPath, @($startA,$turnA))
+& $harvestScript -TranscriptDir $seriesRoot -Ledger $seriesLedger -Backfill | Out-Null
+[IO.File]::AppendAllLines($seriesPath, [string[]]@($turnB))
+& $harvestScript -TranscriptDir $seriesRoot -Ledger $seriesLedger -Backfill | Out-Null
+[IO.File]::AppendAllLines($dispatchPath, [string[]]@($sameDispatch))
+[IO.File]::WriteAllLines($seriesPath, @($startB,$turnA,$turnB,$turnB))
+& $harvestScript -TranscriptDir $seriesRoot -Ledger $seriesLedger -Backfill | Out-Null
+$seriesRows = @(Get-Content -LiteralPath $seriesLedger | ConvertFrom-Json)
+Assert-True ($seriesRows.Count -eq 3 -and $seriesRows[0].transcriptSeriesIdentity -cmatch '^[0-9a-f]{64}$' -and
+  $seriesRows[0].transcriptSeriesIdentity -ceq $seriesRows[1].transcriptSeriesIdentity) "an appended Codex transcript keeps its series identity"
+Assert-True ($seriesRows[2].transcriptSeriesIdentity -cmatch '^[0-9a-f]{64}$' -and
+  $seriesRows[2].transcriptSeriesIdentity -cne $seriesRows[1].transcriptSeriesIdentity -and
+  $seriesRows[2].dispatchBindingIdentity -ceq $seriesRows[1].dispatchBindingIdentity) "a replacement launch at the same path and binding has a distinct series identity"
+[IO.File]::WriteAllLines($seriesPath, @($startA,$startB,$turnB))
+& $harvestScript -TranscriptDir $seriesRoot -Ledger $seriesLedger -Force | Out-Null
+Assert-True ($null -eq (Get-Content -LiteralPath $seriesLedger -Tail 1 | ConvertFrom-Json).transcriptSeriesIdentity) "conflicting roots cannot prove a cumulative series"
+[IO.File]::WriteAllLines($seriesPath, @($startA,$turnB,'{"type":"result","total_cost_usd":1.23}'))
+& $harvestScript -TranscriptDir $seriesRoot -Ledger $seriesLedger -Force | Out-Null
+Assert-True ($null -eq (Get-Content -LiteralPath $seriesLedger -Tail 1 | ConvertFrom-Json).transcriptSeriesIdentity) "mixed provider usage cannot prove a cumulative series"
+Write-Output "PASS cost-harvest separates native transcript series across same-label launches"
 
 # --- 5. a transcript with no result record yields no cost, not a crash -----
 New-Transcript -Name "6045-sol-ready-resume.jsonl" -NoResult | Out-Null

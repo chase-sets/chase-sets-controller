@@ -190,7 +190,7 @@ function Get-LiveDispatchOwnership {
   Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound)'
   function New-ObservedCostRow($Name,$When,$Usd,$Bytes,$Source='stream-json',$Model='fixture-model') {
     @{transcript=$Name;ts=([datetimeoffset]$When).AddDays(-2).ToString('o');recordedAt=$When;usd=$Usd;bytes=$Bytes;costSource=$Source;model=$Model
-      dispatchBindingIdentity=('a'*64);routingPricingIdentity=('b'*64)}
+      dispatchBindingIdentity=('a'*64);routingPricingIdentity=('b'*64);transcriptSeriesIdentity=('d'*64)}
   }
   $observedCostRows=@(
     (New-ObservedCostRow 'delta' $costYesterday 8 100),
@@ -219,7 +219,10 @@ function Get-LiveDispatchOwnership {
   [IO.File]::WriteAllLines($costFixture,([string[]]@($badObserved|ConvertTo-Json -Compress)))
   Assert-CostDigest 'unknown (malformed recorded cost timestamp)'
   $seriesCases=@(
-    @{name='unchanged binding, price, growing usage';edit={};expected='USD 1.00 (token-derived estimate; net newly recorded changes)'},
+    @{name='same transcript series with growing usage';edit={};expected='USD 1.00 (token-derived estimate; net newly recorded changes)'},
+    @{name='different native launches, same transcript label and binding';edit={$latest.transcriptSeriesIdentity='e'*64}},
+    @{name='historical baseline has no transcript series';edit={$prior.Remove('transcriptSeriesIdentity')}},
+    @{name='invalid transcript series';edit={$latest.transcriptSeriesIdentity='not-a-series'}},
     @{name='binding changed';edit={$latest.dispatchBindingIdentity='c'*64}},
     @{name='pricing authority changed';edit={$latest.routingPricingIdentity='c'*64}},
     @{name='cumulative input reset';edit={$prior.cachedInputTokens=$latest.cachedInputTokens=0L;$prior.cacheWriteInputTokens=$latest.cacheWriteInputTokens=0L;$latest.inputTokens=0L}},

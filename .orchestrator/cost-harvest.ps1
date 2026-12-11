@@ -212,6 +212,27 @@ function Get-UsableTokenCount($Value) {
   return [long]$Value
 }
 
+function Get-HarvestNativeRoot([string]$Line, [string]$Provider) {
+  $doc = $null
+  try {
+    $doc = [Text.Json.JsonDocument]::Parse($Line)
+    if ($doc.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return }
+    $values = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($field in $doc.RootElement.EnumerateObject()) {
+      if ($values.ContainsKey($field.Name)) { return }
+      $values.Add($field.Name, $(if ($field.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $field.Value.GetString() }))
+    }
+    $root = if ($Provider -ceq 'codex' -and $values['type'] -ceq 'thread.started') {
+      $values['thread_id']
+    } elseif ($Provider -ceq 'claude' -and $values['type'] -ceq 'system' -and $values['subtype'] -ceq 'init') {
+      $values['session_id']
+    }
+    if ($root -cmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' -and $root -cne [guid]::Empty.ToString()) { return $root }
+  } catch {
+    # Invalid initialization evidence must not identify a series.
+  } finally { if ($doc) { $doc.Dispose() } }
+}
+
 function Get-RunFacts {
   param([string]$Path)
 
@@ -229,7 +250,11 @@ function Get-RunFacts {
     pricingContextThresholdInputTokens = $longContextThresholdInputTokens
     inputTokens = $null; cachedInputTokens = $null
     cacheWriteInputTokens = $null; outputTokens = $null; reasoningOutputTokens = $null
+    transcriptSeriesIdentity = $null
   }
+  $series = $null
+  $seriesAmbiguous = $false
+  $sawUsage = $false
 
   # Transcripts run to hundreds of MB; stream rather than Get-Content -Raw.
   # FileShare::ReadWrite is REQUIRED: live lanes hold their transcript open for
@@ -248,11 +273,29 @@ function Get-RunFacts {
       # Cheap prefilter — full ConvertFrom-Json on every line of every
       # transcript is the difference between seconds and many minutes.
       $isInit   = $line.Contains('"subtype":"init"')
+      $isThread = $line.Contains('"type":"thread.started"')
       $isResult = $line.Contains('"type":"result"')
       $isTurn   = $line.Contains('"type":"turn.completed"')
-      if (-not ($isInit -or $isResult -or $isTurn)) { continue }
+      if (-not ($isInit -or $isThread -or $isResult -or $isTurn)) { continue }
 
       try { $obj = $line | ConvertFrom-Json } catch { continue }
+
+      $provider = $null
+      if ($isThread -and $obj.type -is [string] -and $obj.type -ceq 'thread.started') {
+        $provider = 'codex'
+      } elseif ($isInit -and $obj.type -is [string] -and $obj.type -ceq 'system' -and
+                $obj.subtype -is [string] -and $obj.subtype -ceq 'init') {
+        $provider = 'claude'
+      }
+      if ($provider) {
+        $root = Get-HarvestNativeRoot $line $provider
+        if (-not $root -or ($sawUsage -and -not $series)) { $seriesAmbiguous = $true }
+        else {
+          $identity = "${provider}:$root"
+          if ($series -and $series -cne $identity) { $seriesAmbiguous = $true }
+          else { $series = $identity }
+        }
+      }
 
       if ($isInit -and -not $facts.model -and $obj.model) {
         $facts.model = [string]$obj.model
@@ -261,6 +304,8 @@ function Get-RunFacts {
       # Codex: one turn.completed per session carrying cumulative token usage.
       # No dollar figure is emitted, so cost is derived from the price table.
       if ($isTurn -and $obj.usage) {
+        $sawUsage = $true
+        if ($series -and -not $series.StartsWith('codex:', [StringComparison]::Ordinal)) { $seriesAmbiguous = $true }
         $u = $obj.usage
         if ($null -ne $u.input_tokens)            { $facts.inputTokens = [long]$u.input_tokens }
         if ($null -ne $u.cached_input_tokens)     { $facts.cachedInputTokens = [long]$u.cached_input_tokens }
@@ -272,6 +317,8 @@ function Get-RunFacts {
         if ($null -ne $u.reasoning_output_tokens) { $facts.reasoningOutputTokens = [long]$u.reasoning_output_tokens }
       }
       if ($isResult -and $obj.type -eq "result") {
+        $sawUsage = $true
+        if ($series -and -not $series.StartsWith('claude:', [StringComparison]::Ordinal)) { $seriesAmbiguous = $true }
         # Last result record wins — resumed sessions emit more than one.
         if ($null -ne $obj.total_cost_usd) {
           $facts.usd = [double]$obj.total_cost_usd
@@ -305,6 +352,10 @@ function Get-RunFacts {
   }
   finally { $reader.Dispose() }
 
+  # A dispatch label and its billing configuration can be reused by another launch.
+  if ($series -and -not $seriesAmbiguous) {
+    $facts.transcriptSeriesIdentity = Get-RoutingPayloadDigest $series
+  }
   return $facts
 }
 
@@ -528,6 +579,7 @@ foreach ($t in $transcripts) {
     routingSourceReason = $(if ($routingData) { $routingData.sourceReason } else { $routingSourceReason })
     routingPricingIdentity = $routingPricingIdentity
     dispatchBindingIdentity = $bindingIdentity
+    transcriptSeriesIdentity = $facts.transcriptSeriesIdentity
     pricingContextTier = $facts.pricingContextTier
     pricingContextThresholdInputTokens = $facts.pricingContextThresholdInputTokens
   }

@@ -378,7 +378,7 @@ function Get-DigestCostAmount($Value) {
 function Test-DigestComparableCost($Prior, $Latest) {
   if ($null -eq $Prior -or $Prior.costSource -cne $Latest.costSource -or
       $Latest.model -isnot [string] -or [string]::IsNullOrWhiteSpace($Latest.model) -or $Prior.model -cne $Latest.model) { return $false }
-  foreach ($field in 'dispatchBindingIdentity', 'routingPricingIdentity') {
+  foreach ($field in 'transcriptSeriesIdentity', 'dispatchBindingIdentity', 'routingPricingIdentity') {
     if ($Prior.$field -isnot [string] -or $Latest.$field -isnot [string] -or
         $Latest.$field -cnotmatch '\A[0-9a-f]{64}\z' -or $Prior.$field -cne $Latest.$field) { return $false }
   }
