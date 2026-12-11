@@ -308,7 +308,7 @@ exit $LASTEXITCODE
     $c=New-Case 'native-helper';$wrapper=New-Wrapper $c (Join-Path $PSScriptRoot 'dispatch-lane.ps1') -Helper
     $r=Run-Native (Join-Path $PSScriptRoot 'landed-integration-dispatch.ps1') (Producer-Args $c $wrapper) (Join-Path $c.root 'candidate');Check ($r.exit-eq0) "producer native exit $($r.stderr)"
     $ack=@(Get-ChildItem $c.runtime -Filter 'dispatch-start-*.json'|ForEach-Object{Read-RebaseJson $_.FullName})[0];$spec=Read-RebaseJson (Join-Path $c.runtime "watchdog-lane-$($ack.label).json")
-    $rows=@(Get-Content $c.history|ForEach-Object{$_|ConvertFrom-Json -DateKind String})
+    $rows=@(Read-SyntheticNextWorkIntegrationLedger $c.history)
     foreach($v in @($ack,$spec)+@($rows|Where-Object{-not$_.integrationAuthoritySchema})){Check ($v.harness-ceq'codex'-and$v.model-ceq'gpt-6.1-sol'-and$v.effort-ceq'high'-and[int]$v.row-eq7-and$v.placement-ceq'provisional') 'actual emitted tuple'}
     Check (@($rows|Where-Object{$_.integrationAuthoritySchema-and-not$_.model-and$_.kind-ceq'rule-change'}).Count-eq1) 'synthetic eligibility acquired execution attribution'
     $a=Read-RebaseJson (Join-Path $c.root 'arguments.json');foreach($name in @('-Pr','-ReviewedHead','-NewBase','-SourcePassReceiptIdentity','-IntegrationLane','-Worktree','-RuntimeRoot','-HistoryPath','-NonInteractive')){Check ($name-cin$a) "actual helper missing $name"}

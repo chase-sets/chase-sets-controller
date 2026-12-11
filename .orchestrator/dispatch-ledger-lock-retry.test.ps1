@@ -110,12 +110,13 @@ try {
   }
   if ($writerOnly) { return }
   $source = [IO.File]::ReadAllText($logger)
-  $needle = '$bytes = [Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)'
-  Assert-Retry ($source.Contains($needle)) 'logger observation seam absent'
-  $source = $source.Replace($needle, "$needle`n  [IO.File]::WriteAllText(`$env:SYNTHETIC_8604_ATTEMPT, 'append-attempt')")
+  $needle = '$stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target)) -ReadBeforeAppend:$landed'
+  Assert-Retry ([regex]::Matches($source,[regex]::Escape($needle)).Count -eq 1) 'logger observation seam absent or ambiguous'
+  $source = $source.Replace($needle, "[IO.File]::WriteAllText(`$env:SYNTHETIC_8604_ATTEMPT, 'append-attempt')`n  $needle")
   Write-TestFile $logger $source
-  . (Join-Path $scripts 'routing-data-test-support.ps1')
+  . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
   $routingScope = Enter-RoutingDataTestScope
+  Initialize-SyntheticControllerDispatchRoot $subject
 
   $worktree = Join-Path $root 'synthetic-seat'
   [void][IO.Directory]::CreateDirectory($worktree)

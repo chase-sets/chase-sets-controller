@@ -450,7 +450,7 @@ function Invoke-ReaderInventory {
     'long-product-gate.test.ps1'=@(212,219,235,875)
     'host-heavy-verifier.test.ps1'=@(1280)
     # Immutable fixture priority-launch metadata, not a live owner snapshot.
-    'lane-priority.test.ps1'=@(41)
+    'lane-priority.test.ps1'=@(42)
     'invoke-fleet-exclusive-gate.test.ps1'=@(309,310)
     'landed-integration-dispatch.test.ps1'=@(540)
     'interrupted-integration-test-support.ps1'=@(1014)
@@ -461,7 +461,7 @@ function Invoke-ReaderInventory {
     'product-census-budget.test.ps1'=@(396,455,509,548)
     # Source-conservation checker reads a synthetic ownership path for its
     # static contract; it is not a production owner publication reader.
-    'controller-ci-coverage.check.ps1'=@(172)
+    'controller-ci-coverage.check.ps1'=@(178)
   }
   foreach($name in $fixtures.Keys) {
     $lines=(Read-Source $name)-split "`n"

@@ -78,8 +78,13 @@ breaker change or two-hour check-in, <=1,500 bytes; disclose unavailable state.
 
 ## 4. Work selection and ready gate
 
-Use the trusted default-branch `next-work/v1` frontier. Only committed outcomes
-enter the pull window. Never infer rank from titles, dates or board position.
+Use the trusted default-branch `next-work/v1` frontier. Its inputs come from
+live issues, milestone descriptions/exit gates, native dependencies, labels and
+Todd decisions, using `scripts/milestone-policy.mjs` and `scripts/dispatch-window.mjs`.
+Example marker:
+`<!-- outcome: {"version":1,"track":"commerce","order":100,"status":"committed"} -->`.
+Only committed outcomes enter the pull window; candidate/malformed metadata
+does not dispatch. Never infer order from titles, numbers, dates or board position.
 
 Todd owns product priority and accepted scope changes. Agents create/split/rank
 inside it: Todd steering first, then gates/dependencies, blocking criticality,

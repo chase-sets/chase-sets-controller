@@ -555,6 +555,7 @@ function New-AdmissionLauncherSubject(
   $subjectRoot = Join-Path $admissionMatrixRoot "subject-$Name"
   $scriptRoot = Join-Path $subjectRoot ".orchestrator"
   New-Item -ItemType Directory -Path (Join-Path $scriptRoot "contracts") -Force | Out-Null
+  Initialize-SyntheticControllerDispatchRoot $subjectRoot
   foreach ($relative in @(
     "agentpools-endpoint.ps1",
     "agentpools-work-advice.ps1",
@@ -566,6 +567,7 @@ function New-AdmissionLauncherSubject(
     "heavy-admission-preload.cjs",
     "invoke-heavy-verifier.ps1",
     "log-event.ps1",
+    "next-work-dispatch.psm1",
     "orchestration-log-lock.psm1",
     "review-head-contract.psm1",
     "routing-data.ps1"
@@ -2110,7 +2112,9 @@ $supportedGates = @("verify:static", "check:static", "test:scripts", "verify:tes
     Assert-True ($observed.status-ceq'LIVE_SLOW') "automatic row-$($selection.row) plan was not accepted by the watchdog"
     Write-Output "PASS F3 automatic row=$($selection.row) harness=$($plan.harness) placement=$($selection.placement) watchdog=$($observed.status)"
   }
-  $placementMutantRoot=Join-Path $testRoot 'dispatch-placement-mutant';New-Item -ItemType Directory -Force -Path $placementMutantRoot|Out-Null
+  $placementSubjectRoot=Join-Path $testRoot 'dispatch-placement-mutant'
+  $placementMutantRoot=Join-Path $placementSubjectRoot '.orchestrator';New-Item -ItemType Directory -Force -Path $placementMutantRoot|Out-Null
+  Initialize-SyntheticControllerDispatchRoot $placementSubjectRoot
   Get-ChildItem $PSScriptRoot -File|Copy-Item -Destination $placementMutantRoot
   $placementMutant=Join-Path $placementMutantRoot 'dispatch-lane.ps1';$placementSource=Get-Content -LiteralPath $launcher -Raw
   $placementNeedle="`$automaticPolicyPlacement = if ([string]`$dispatchRouting.placement -ceq 'reserve') { 'override-Todd' } else { [string]`$dispatchRouting.placement }";Assert-True (([regex]::Matches($placementSource,[regex]::Escape($placementNeedle))).Count-eq1) 'F3 reserve mapping mutation anchor is not unique'

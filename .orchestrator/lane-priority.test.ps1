@@ -12,6 +12,7 @@ $root=Join-Path ([IO.Path]::GetTempPath()) ('lane-priority-test-'+[guid]::NewGui
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
 $scope=Enter-RoutingDataTestScope
 try {
+  Initialize-SyntheticControllerDispatchRoot $root
   $runtime=Join-Path $root '.orchestrator'
   Copy-Item -LiteralPath $PSScriptRoot -Destination $runtime -Recurse
   $worktree=Join-Path $root 'lane-23';[void][IO.Directory]::CreateDirectory($worktree)

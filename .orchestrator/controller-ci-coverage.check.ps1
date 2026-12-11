@@ -794,8 +794,36 @@ foreach($mutant in $heldDiagnosticMutants){
   Refuses-Coverage { Assert-R3HeldCarrierDiagnostics $r3Source.Replace($mutant[0],$mutant[1]) }
 }
 Write-Output 'PASS r3 held-carrier diagnostics: failure-only stderr publication, closed carrier/pair projections, secret/path suppression, UTF-8 bounds and original failure preservation; removal, unbounded, stdout, unredacted, over-limit and swallowed-throw mutants refused'
-# Keep the full proof/helper source immutable: only entrypoint routing changes.
-$completedBaseline=ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','1238d8ae56ba7142013a2c0076a7349b1d569266'))
+# Keep the historical proof/helper bytes, with only three explicit next-work
+# fixture seams: provision ranked input, pass it, and verify the paired row.
+function Update-R3CompletedNextWorkExpectation([string]$Source) {
+  $source=$Source.Replace("`r`n","`n")
+  $configRead="`n"+'$cfg=Get-Content -Raw $env:SYNTHETIC_7926_CONFIG | ConvertFrom-Json -DateKind String'+"`n"+'& $cfg.dispatch'
+  $frontierRead='$frontier = if ($cfg.nextWorkPath) { @{Issue=$cfg.pr;NextWorkPath=$cfg.nextWorkPath} } else { @{} }'
+  $fixtureConfig='    $configPath=Join-Path $case ''config.json'';[IO.File]::WriteAllText($configPath,($cfg|ConvertTo-Json -Compress));$env:SYNTHETIC_7926_CONFIG=$configPath'
+  $executionGuard='    if(-not(Test-Path $resultPath)){throw "7926 $mode execution failed: $($execution.stdout) $($execution.stderr)"}'
+  $edits=@(
+    @{before=$configRead; after=$configRead.Replace('& $cfg.dispatch',($frontierRead+"`n"+'& $cfg.dispatch'))}
+    @{before='-TestRuntimeRoot $cfg.runtime'; after='-TestRuntimeRoot $cfg.runtime @frontier'}
+    @{before=$fixtureConfig; after=(@'
+    if (-not $cfg.legacy -and $cfg.role -ceq 'implementation') {
+      $cfg.nextWorkPath=New-SyntheticNextWorkFrontier $runtime $pr
+    }
+'@) + "`n" + $fixtureConfig}
+    @{before=$executionGuard; after=$executionGuard + "`n" + (@'
+    if ($cfg.nextWorkPath) {
+      $launchRows=@([IO.File]::ReadAllLines($history) | Select-Object -First 2 | ForEach-Object { $_ | ConvertFrom-Json -DateKind String })
+      Assert-SyntheticNextWorkPair $launchRows[0] $launchRows[1] 'enforced'
+    }
+'@)}
+  )
+  foreach ($edit in $edits) {
+    Assert-Ci ([regex]::Matches($source,[regex]::Escape($edit.before)).Count -eq 1) "completed-rebase next-work fixture seam missing or ambiguous: $($edit.before)"
+    $source=$source.Replace($edit.before,$edit.after)
+  }
+  return $source
+}
+$completedBaseline=Update-R3CompletedNextWorkExpectation (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','1238d8ae56ba7142013a2c0076a7349b1d569266')))
 $completedSupport=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'landed-integration-evidence-test-support.ps1'))
 $completedOwners=[ordered]@{
   'three-completed-rebase-prospective'='prospective'
@@ -922,6 +950,13 @@ function Update-R3NativeNoFallbackExpectation([string]$Baseline) {
   Assert-Ci (([regex]::Matches($source,[regex]::Escape($original))).Count-eq1) 'native no-fallback expectation requires one historical control seam'
   return $source.Replace($original,$updated)
 }
+function Update-R3NativeNextWorkExpectation([string]$Baseline) {
+  $source=Update-R3NativeNoFallbackExpectation $Baseline
+  $original='    $rows=@(Get-Content $c.history|ForEach-Object{$_|ConvertFrom-Json -DateKind String})'+"`n"
+  $updated='    $rows=@(Read-SyntheticNextWorkIntegrationLedger $c.history)'+"`n"
+  Assert-Ci (([regex]::Matches($source,[regex]::Escape($original))).Count-eq1) 'native next-work expectation requires one historical ledger reader seam'
+  return $source.Replace($original,$updated)
+}
 $aggregateBase='67ecf1ff740ad8a65aa27689eb49e345854e2e68'
 $aggregateSources=@{
   'interrupted-integration-test-support.ps1'=@{blob='d727ffd657698017569d7ae4dcf3d9823238f368';functions=@('Test-9334OrdinaryCarrier','Test-7963ResumeCarrier','Invoke-9334OrdinaryCarriers')}
@@ -978,8 +1013,9 @@ foreach($leaf in $aggregateSources.Keys){
   $entry=$aggregateSources[$leaf]
   Assert-Ci ((ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('rev-parse',"${aggregateBase}:.orchestrator/$leaf"))).Trim()-ceq$entry.blob) "aggregate baseline blob mismatch: $leaf"
   $before=ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$entry.blob))
+  if($leaf-ceq'landed-integration-evidence-test-support.ps1'){$before=Update-R3CompletedNextWorkExpectation $before}
   if($leaf-ceq'integration-dispatch-test-support.ps1'){
-    $before=Update-R3NativeNoFallbackExpectation $before
+    $before=Update-R3NativeNextWorkExpectation $before
     $r3NativeAggregateExpected=$before
   }
   $after=[IO.File]::ReadAllText((Join-Path $PSScriptRoot $leaf)).Replace("`r`n","`n")
@@ -1085,7 +1121,7 @@ foreach($kind in @('ordinary','native')){
   $after=[IO.File]::ReadAllText((Join-Path $PSScriptRoot $leaf)).Replace("`r`n","`n")
   $parts=@($r3Item.parts.name|Where-Object{if($kind -ceq 'ordinary'){$_ -clike 'ordinary-*'}else{$_ -clike 'three-native-*'}})
   if($kind-ceq'native'){
-    $before=Update-R3NativeNoFallbackExpectation $before
+    $before=Update-R3NativeNextWorkExpectation $before
     $r3NativeSplitParts=$parts
   }
   $count=Assert-R3SplitProofs $after $before $kind $parts
@@ -1205,7 +1241,7 @@ function Assert-CarrierOwnerMap([object[]]$Entries,$Expected,[string[]]$Parts){
       $entry.Value -ceq $Expected[$entry.Key] -and $entry.Value -cin $Parts) "historical suite proof key missing/duplicated/misowned: $($entry.Key)"
   }
 }
-$nativeSplitBaseline=Update-R3NativeNoFallbackExpectation (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$r3SplitBlobs.native)))
+$nativeSplitBaseline=Update-R3NativeNextWorkExpectation (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$r3SplitBlobs.native)))
 $nativeSplitSource=ConvertTo-R3ProofText ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'integration-dispatch-test-support.ps1')))
 Assert-CarrierProofCensus $nativeSplitSource $nativeSplitBaseline
 Refuses-Coverage { Assert-CarrierProofCensus ($nativeSplitSource.Replace("throw 'synthetic authority/request/call witnesses missing'",'Write-Output ''removed witness guard''')) $nativeSplitBaseline }

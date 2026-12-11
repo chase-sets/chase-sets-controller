@@ -515,7 +515,11 @@ try{
       $cycleEntry=Poll-Clock 'AC8186-two-cycles' 4
       $r=Batch @((Lane $A),(Lane $P)) 'AC8186-two-cycles' @('-ReducerScript',$dayStub) $cycleEntry 8 2
       Reducer-Failure $r 'REDUCER_EXIT' '8186 two cycles: error lane stays a contained, unresolved REDUCER_EXIT' 'WINDOW_EXPIRED' $A.label
-      Check (@(Events $r REDUCER_FAILURE $A.label).Count-ge2-and@(Events $r OBSERVATION $P.label|Where-Object status -ceq OBSERVATION_ONLY).Count-ge2-and@(Events $r OBSERVATION $P.label|Where-Object status -cne OBSERVATION_ONLY).Count-eq0-and@(Events $r OBSERVATION $A.label).Count-eq0) '8186 two cycles: error and observation-only lanes both stayed watched into a second cycle'
+      $errorCycles=@(Events $r REDUCER_FAILURE $A.label).Count
+      $planningObservations=@(Events $r OBSERVATION $P.label)
+      $observationCycles=@($planningObservations|Where-Object status -ceq OBSERVATION_ONLY).Count
+      $errorLaneObservations=@(Events $r OBSERVATION $A.label).Count
+      Check ($errorCycles-ge2-and$observationCycles-ge2-and$planningObservations.Count-eq$observationCycles-and$errorLaneObservations-eq0) "8186 two cycles: error and observation-only lanes both stayed watched into a second cycle (errors=$errorCycles; planning=$observationCycles/$($planningObservations.Count); errorObservations=$errorLaneObservations)"
       Cadence $r 2
       $mutant=Mutate 'mark-observation-terminal' "`$lane.terminal=`$result.status-cin@('TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP')" "`$lane.terminal=`$result.status-cin@('TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','OBSERVATION_ONLY')"
       $mutant=Poll-Clock 'AC8186-two-cycles-terminal-mutant' 4 $mutant
