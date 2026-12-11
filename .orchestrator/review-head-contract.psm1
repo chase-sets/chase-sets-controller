@@ -751,10 +751,10 @@ namespace ChaseSets.Controller {
 '@
   }
   $copy = $History.PSObject.Copy()
-  $audit = [ordered]@{}
-  foreach ($key in $History.audit.Keys) { $audit[$key] = $History.audit[$key] }
-  $audit.malformedLineNumbers = $History.audit.malformedLineNumbers.Clone()
-  $copy.audit = $audit
+  $auditCopy = [ordered]@{}
+  foreach ($key in $History.audit.Keys) { $auditCopy[$key] = $History.audit[$key] }
+  $auditCopy.malformedLineNumbers = $History.audit.malformedLineNumbers.Clone()
+  $copy.audit = $auditCopy
   $copy.rows = [ChaseSets.Controller.ExactHeadHistoryCopy]::CopyRows($History.rows)
   return $copy
 }
