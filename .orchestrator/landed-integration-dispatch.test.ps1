@@ -788,28 +788,72 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   ($recomputed | Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'
   Invoke-GraphControl 'open-roster-merge-state-recomputed' $recomputed $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason CONFLICTING
 
+  function Add-MergeSettleSteps($Queue,[int]$Pr,[object[]]$Observations){
+    $steps=[Collections.Generic.List[object]]::new()
+    foreach($step in $Queue){
+      $steps.Add($step)
+      if($step.name-ceq"target-$Pr-after"){
+        foreach($observation in $Observations){
+          Add-GraphStep $steps "target-$Pr-settle" $step.queryContains $step.variables $observation
+        }
+      }
+    }
+    return @($steps)
+  }
+  $resolved=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1
+  $unresolved=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+  $unknown=New-GraphQueue -TargetFileCount 1
+  foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){$step.payload=$unresolved}
+  Invoke-GraphControl 'unknown-merge-state-settles' (Add-MergeSettleSteps $unknown 910001 @($resolved,$resolved)) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason INTERSECTING
+  $partial=@{data=$resolved.data;errors=@(@{message='unmistakably synthetic partial reply'})}
+  Invoke-GraphControl 'merge-state-retry-rejects-partial-graph' (Add-MergeSettleSteps $unknown 910001 @($resolved,$partial)) $false -ExpectedFailure 'CENSUS_UNKNOWN_GRAPH_ERROR'
+
   $moving=New-GraphQueue -TargetFileCount 1
   $after=($moving | Where-Object name -CEQ 'target-910001-after')
-  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'CLEAN' 1
-  Invoke-GraphControl 'direct-mergeable-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+  $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'CONFLICTING' 'DIRTY' 1
+  Invoke-GraphControl 'direct-mergeable-settles' (Add-MergeSettleSteps $moving 910001 @($after.payload)) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason CONFLICTING
 
   $moving=New-GraphQueue -TargetFileCount 1
   $after=($moving | Where-Object name -CEQ 'target-910001-after')
   $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1
-  Invoke-GraphControl 'direct-merge-state-status-moved' $moving $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED'
+  Invoke-GraphControl 'direct-merge-state-status-settles' (Add-MergeSettleSteps $moving 910001 @($after.payload)) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason DIRTY
+
+  foreach($field in 'number','state','headRefOid','headRefName','changedFiles','milestone'){
+    $moved=New-GraphQueue -TargetFileCount 1
+    $after=($moved|Where-Object name -CEQ 'target-910001-after')
+    $after.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+    $after.payload.data.repository.pullRequest[$field]=switch($field){
+      'number'{910009L} 'state'{'CLOSED'} 'headRefOid'{'9'*40} 'headRefName'{'synthetic/moved'}
+      'changedFiles'{2L} 'milestone'{@{number=99L}}
+    }
+    # No retry response is present; reaching Invoke-Graph would return a different refusal.
+    $phase=if($field-ceq'milestone'){'settle'}else{'after'}
+    Invoke-GraphControl "identity-$field-moves-with-unknown" $moved $false -ExpectedFailure "CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=$phase fields=$field"
+  }
+  $movedOnRetry=New-CorePayload 910001 'OPEN' ('9'*40) 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1
+  Invoke-GraphControl 'identity-moves-on-first-retry' (Add-MergeSettleSteps $unknown 910001 @($movedOnRetry)) $false -ExpectedFailure 'CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=settle fields=headRefOid'
 
   $nonString=New-GraphQueue -TargetFileCount 1
   foreach($step in @($nonString|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
     $step.payload.data.repository.pullRequest.mergeable=@('MERGEABLE')
   }
-  Invoke-GraphControl 'direct-mergeable-array' $nonString $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'
+  Invoke-GraphControl 'direct-mergeable-array' $nonString $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=910001 fields=mergeable values=INVALID'
 
-  $unknown=New-GraphQueue -TargetFileCount 1
-  foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
-    $step.payload.data.repository.pullRequest.mergeable='UNKNOWN'
-    $step.payload.data.repository.pullRequest.mergeStateStatus='UNKNOWN'
-  }
-  Invoke-GraphControl 'direct-merge-state-still-unknown' $unknown $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'
+  Invoke-GraphControl 'direct-merge-state-still-unknown' (Add-MergeSettleSteps $unknown 910001 (@($unresolved)*6)) $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=910001 fields=mergeable,mergeStateStatus values=UNKNOWN,UNKNOWN'
+  Invoke-GraphControl 'merge-state-settles-at-attempt-cap' (Add-MergeSettleSteps $unknown 910001 (@($unresolved)*4+@($resolved)*2)) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason INTERSECTING
+  $flapping=New-GraphQueue -TargetFileCount 1
+  $dirty=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'DIRTY' 1
+  ($flapping|Where-Object name -CEQ 'target-910001-after').payload=$dirty
+  Invoke-GraphControl 'resolved-merge-state-never-agrees' (Add-MergeSettleSteps $flapping 910001 (@($resolved,$dirty)*3)) $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=910001 fields=mergeStateStatus values=CLEAN/DIRTY'
+  $two=New-GraphQueue -OuterCount 2 -TargetFileCount 1
+  $second=($two|Where-Object name -CEQ 'target-910002-before').payload.data.repository.pullRequest
+  $secondUnknown=New-CorePayload 910002 'OPEN' $second.headRefOid $second.headRefName 'MERGEABLE' 'UNKNOWN' 1
+  foreach($step in @($two|Where-Object name -CIn @('target-910001-before','target-910001-after'))){$step.payload=$unresolved}
+  foreach($step in @($two|Where-Object name -CIn @('target-910002-before','target-910002-after'))){$step.payload=$secondUnknown}
+  # First target needs 31s of backoff, then the second can spend only 15s before its next backoff would exceed 60s.
+  $two=Add-MergeSettleSteps $two 910001 (@($unresolved)*3+@($resolved)*2)
+  $two=Add-MergeSettleSteps $two 910002 (@($secondUnknown)*4)
+  Invoke-GraphControl 'merge-settle-budget-shared-across-targets' $two $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=910002 fields=mergeStateStatus values=UNKNOWN'
 
   $headMismatch=New-GraphQueue -TargetFileCount 1
   ($headMismatch | Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0].headRefOid=('9'*40)

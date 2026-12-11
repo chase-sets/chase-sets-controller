@@ -40,19 +40,33 @@ $graphFixtureIndex=0
 $ownershipInvalid=@{}
 $ownershipSnapshots=@{}
 $platformRepository='todd-skelton/orchestration-platform'
+$resolvedMergeable=@('MERGEABLE','CONFLICTING')
+$resolvedMergeState=@('BEHIND','BLOCKED','CLEAN','DIRTY','DRAFT','HAS_HOOKS','UNSTABLE')
 if($GraphFixturePath){
   $graphFixture=@(Get-Content -LiteralPath $GraphFixturePath -Raw|ConvertFrom-Json -DateKind String -ErrorAction Stop)
   if($graphFixture.Count-lt1){throw 'CENSUS_UNKNOWN_GRAPH_FIXTURE'}
 }
 
-function Invoke-Native([string]$File,[string[]]$Arguments){
+function Invoke-Native([string]$File,[string[]]$Arguments,[int]$TimeoutMs=0){
   $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName=$File;$start.UseShellExecute=$false
   $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
   foreach($argument in $Arguments){[void]$start.ArgumentList.Add($argument)}
   $process=[Diagnostics.Process]::Start($start)
+  if($TimeoutMs-gt0){
+    try{
+      $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+      $completion=[Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($stdout,$stderr,$process.WaitForExitAsync()))
+      if(-not$completion.Wait($TimeoutMs)){throw 'CENSUS_UNKNOWN_MERGE_SETTLE_TIMEOUT'}
+      if($process.ExitCode-ne0){throw 'CENSUS_UNKNOWN_GRAPH_ERROR'}
+      return $stdout.Result.Trim()
+    }finally{
+      if(-not$process.HasExited){try{$process.Kill($true)}catch{}}
+      $process.Dispose()
+    }
+  }
   try{$stdout=$process.StandardOutput.ReadToEnd();$stderr=$process.StandardError.ReadToEnd();$process.WaitForExit();if($process.ExitCode-ne0){throw "$File failed ($($stderr.Trim()))"};return $stdout.Trim()}finally{$process.Dispose()}
 }
-function Invoke-Graph([string]$Query,[hashtable]$Variables){
+function Invoke-Graph([string]$Query,[hashtable]$Variables,[int]$TimeoutMs=0){
   if($GraphFixturePath){
     if($script:graphFixtureIndex-ge$script:graphFixture.Count){throw 'CENSUS_UNKNOWN_GRAPH_ERROR'}
     $entry=$script:graphFixture[$script:graphFixtureIndex++]
@@ -71,7 +85,11 @@ function Invoke-Graph([string]$Query,[hashtable]$Variables){
     [IO.File]::WriteAllText($queryFile,$Query,[Text.UTF8Encoding]::new($false))
     $arguments=[Collections.Generic.List[string]]::new();@('api','graphql','-F',"query=@$queryFile")|ForEach-Object{$arguments.Add($_)}
     foreach($entry in $Variables.GetEnumerator()){$arguments.Add('-F');$arguments.Add("$($entry.Key)=$($entry.Value)")}
-    return (Invoke-Native 'gh' @($arguments))|ConvertFrom-Json -DateKind String -ErrorAction Stop
+    $output=Invoke-Native 'gh' @($arguments) $TimeoutMs
+    try{return $output|ConvertFrom-Json -DateKind String -ErrorAction Stop}catch{
+      if($TimeoutMs-le0){throw}
+      throw 'CENSUS_UNKNOWN_GRAPH_PAYLOAD'
+    }
   }finally{Remove-Item -LiteralPath $queryFile -Force -ErrorAction SilentlyContinue}
 }
 function Get-Connection([string]$Query,[hashtable]$Variables,[scriptblock]$Select){
@@ -94,6 +112,67 @@ function Get-Connection([string]$Query,[hashtable]$Variables,[scriptblock]$Selec
   }while($null-ne$cursor)
   if($nodes.Count-ne$expected){throw 'CENSUS_UNKNOWN_COUNT_MISMATCH'}
   return [pscustomobject]@{complete=$true;totalCount=$expected;nodes=@($nodes)}
+}
+function Get-CensusMergeObservations($Pr){
+  foreach($field in 'mergeable','mergeStateStatus'){
+    $allowed=if($field-ceq'mergeable'){$resolvedMergeable}else{$resolvedMergeState}
+    $value=$Pr.$field
+    if($value-is[string]-and$value-cin$allowed){$value}
+    elseif($value-is[string]-and$value-ceq'UNKNOWN'){'UNKNOWN'}
+    else{'INVALID'}
+  }
+}
+function Assert-CensusTargetUnmoved($Expected,$Observed,[string]$Phase){
+  $fields=@(
+    if($Observed.number-isnot[long]-or$Observed.number-ne$Expected.number){'number'}
+    if($Observed.state-isnot[string]-or$Observed.state-cne'OPEN'){'state'}
+    foreach($field in 'headRefOid','headRefName'){
+      if($Observed.$field-isnot[string]-or$Observed.$field-cne$Expected.$field){$field}
+    }
+    if($Observed.changedFiles-isnot[long]-or$Observed.changedFiles-ne$Expected.changedFiles){'changedFiles'}
+    if($Phase-ceq'settle'-and($null-eq$Observed.PSObject.Properties['milestone']-or
+      (Get-RebaseRecordIdentity $Observed.milestone)-cne(Get-RebaseRecordIdentity $Expected.milestone))){'milestone'}
+  )
+  if($fields.Count){throw "CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=$($Expected.number) phase=$Phase fields=$($fields -join ',')"}
+}
+function Resolve-CensusMergeObservation($Before,$After,[string]$Query,[hashtable]$Variables,$Budget){
+  $previous=@(Get-CensusMergeObservations $Before);$current=@(Get-CensusMergeObservations $After)
+  $fields=@('mergeable','mergeStateStatus')
+  $delaysMs=@(1000,2000,4000,8000,16000,24000)
+  # Two consecutive exact-identity, resolved observations must agree; all PRs share one retry deadline.
+  for($attempt=0;;$attempt++){
+    $different=@(0..1|Where-Object{$current[$_]-cin@('UNKNOWN','INVALID')-or$previous[$_]-cne$current[$_]})
+    if($different.Count-eq0){return $After}
+    if($previous-ccontains'INVALID'-or$current-ccontains'INVALID'-or$attempt-ge$delaysMs.Count){break}
+    if($script:ownershipInvalid[[int]$Before.number]){
+      throw "CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=$($Before.number) phase=settle fields=milestone"
+    }
+    if(-not$Budget.clock.IsRunning){$Budget.clock.Start()}
+    $elapsed=if($GraphFixturePath){$Budget.fixtureElapsed}else{$Budget.clock.ElapsedMilliseconds}
+    if($elapsed+$delaysMs[$attempt]-ge60000){break}
+    if($GraphFixturePath){$Budget.fixtureElapsed+=$delaysMs[$attempt]}
+    else{Start-Sleep -Milliseconds $delaysMs[$attempt]}
+    $elapsed=if($GraphFixturePath){$Budget.fixtureElapsed}else{$Budget.clock.ElapsedMilliseconds}
+    if($elapsed-ge60000){break}
+    try{
+      $payload=Invoke-Graph $Query $Variables ([int](60000-$elapsed))
+      if($payload.errors){throw 'CENSUS_UNKNOWN_GRAPH_ERROR'}
+      $observed=$payload.data.repository.pullRequest
+    }catch{
+      if($_.Exception.Message-cne'CENSUS_UNKNOWN_MERGE_SETTLE_TIMEOUT'){throw}
+      break
+    }
+    Assert-CensusTargetUnmoved $Before $observed 'settle'
+    Assert-CensusKeys $observed @('number','state','headRefOid','headRefName','mergeable','mergeStateStatus','changedFiles','milestone')
+    if(-not$GraphFixturePath-and$Budget.clock.ElapsedMilliseconds-ge60000){break}
+    $After=$observed
+    $previous=$current;$current=@(Get-CensusMergeObservations $After)
+  }
+  $refusedFields=@($different|ForEach-Object{$fields[$_]})
+  $refusedValues=@($different|ForEach-Object{
+    if($previous[$_]-cne$current[$_]){"$($previous[$_])/$($current[$_])"}else{$current[$_]}
+  })
+  throw "CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=$($Before.number) fields=$($refusedFields -join ',') values=$($refusedValues -join ',')"
 }
 function Get-ProductionCensus{
   $owner,$name=$Repository.Split('/')
@@ -130,6 +209,7 @@ function Get-ProductionCensus{
   $base=[string]$basePayload.data.repository.defaultBranchRef.target.oid
   if($base-cnotmatch'^[a-f0-9]{40}$'){throw 'CENSUS_UNKNOWN_DEFAULT_HEAD'}
   $targetCoreQuery='query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){pullRequest(number:$pr){number state headRefOid headRefName mergeable mergeStateStatus changedFiles milestone{number}}}}'
+  $mergeBudget=@{clock=[Diagnostics.Stopwatch]::new();fixtureElapsed=0}
   $openNumbers=[Collections.Generic.HashSet[long]]::new()
   foreach($pr in @($open.nodes)){
     Assert-CensusKeys $pr @('number','headRefOid','headRefName','mergeable','mergeStateStatus','changedFiles') @('milestone')
@@ -156,17 +236,12 @@ function Get-ProductionCensus{
     )
     if($beforeFields.Count){throw "CENSUS_UNKNOWN_OPEN_PR_IDENTITY: pr=$($pr.number) phase=before fields=$($beforeFields -join ',')"}
     $pr|Add-Member -NotePropertyName files -NotePropertyValue (Get-PrFiles ([int]$pr.number) ([string]$pr.headRefOid) ([int64]$before.changedFiles)) -Force
-    $after=(Invoke-Graph $targetCoreQuery @{owner=$owner;name=$name;pr=[int]$pr.number}).data.repository.pullRequest
+    $targetVariables=@{owner=$owner;name=$name;pr=[int]$pr.number}
+    $after=(Invoke-Graph $targetCoreQuery $targetVariables).data.repository.pullRequest
+    Assert-CensusTargetUnmoved $before $after 'after'
     Assert-CensusKeys $after @('number','state','headRefOid','headRefName','mergeable','mergeStateStatus','changedFiles') @('milestone')
     if($null-eq$after.PSObject.Properties['milestone']-or(Get-RebaseRecordIdentity $after.milestone)-cne(Get-RebaseRecordIdentity $before.milestone)){$script:ownershipInvalid[[int]$pr.number]=$true}
-    if($null-eq$after-or$after.number-isnot[long]-or[string]$after.state-cne'OPEN'-or[int64]$after.number-ne[int64]$before.number-or
-      [string]$after.headRefOid-cne[string]$before.headRefOid-or[string]$after.headRefName-cne[string]$before.headRefName-or
-      [string]$after.mergeable-cne[string]$before.mergeable-or[string]$after.mergeStateStatus-cne[string]$before.mergeStateStatus-or
-      $after.changedFiles-isnot[long]-or[int64]$after.changedFiles-ne[int64]$before.changedFiles){throw 'CENSUS_UNKNOWN_OPEN_PR_MOVED'}
-    if($before.mergeable-isnot[string]-or$before.mergeStateStatus-isnot[string]-or
-      $after.mergeable-isnot[string]-or$after.mergeStateStatus-isnot[string]){throw 'CENSUS_UNKNOWN_NATIVE_MERGEABILITY'}
-    # Merge state is computed, not identity. Use the agreeing per-PR reads
-    # that bracketed its file inventory, not a value from the older roster.
+    $after=Resolve-CensusMergeObservation $before $after $targetCoreQuery $targetVariables $mergeBudget
     $pr.mergeable=$after.mergeable
     $pr.mergeStateStatus=$after.mergeStateStatus
   }
@@ -600,8 +675,6 @@ $refusals=[Collections.Generic.List[string]]::new()
 $authorityDeferrals=@{}
 $nativeIdentities=@{}
 $orderedPullRequests=@($census.openPullRequests.nodes|Sort-Object number)
-$resolvedMergeable=@('MERGEABLE','CONFLICTING')
-$resolvedMergeState=@('BEHIND','BLOCKED','CLEAN','DIRTY','DRAFT','HAS_HOOKS','UNSTABLE')
 $numbers=[Collections.Generic.HashSet[long]]::new()
 foreach($pr in $orderedPullRequests){
   Assert-CensusKeys $pr @('number','headRefOid','headRefName','mergeable','mergeStateStatus','files') @('worktree','changedFiles','milestone')
