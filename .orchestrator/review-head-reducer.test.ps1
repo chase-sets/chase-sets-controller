@@ -487,7 +487,110 @@ try {
   Assert-True ($mixedUncertain.state -eq "unknown" -and
     $mixedUncertain.reason -eq "RELEVANT_RECEIPT_UNVERIFIABLE") "later legacy terminal evidence fails closed"
 
-  Import-Module (Join-Path $PSScriptRoot "review-head-contract.psm1") -Force -DisableNameChecking
+  $cacheFixtureModule = Import-Module (Join-Path $PSScriptRoot "review-head-contract.psm1") -Force -DisableNameChecking -PassThru
+  $cachePath = Join-Path $testRoot 'cache-snapshot.jsonl'
+  $noBom = [Text.UTF8Encoding]::new($false)
+  $ordinary = '{"tag":"A","nested":[{"ids":[1],"empty":[]}],"none":null,"big":99999999999999999999999}' + "`r`n`r`n" + '"root scalar"' + "`n" + '[[{"leaf":"inside"}],[]]' + "`n"
+  [IO.File]::WriteAllText($cachePath,$ordinary,$noBom)
+  $uncached = Read-ExactHeadReviewHistory $cachePath -NoCache | ConvertTo-Json -Compress -Depth 100
+  $seed = Read-ExactHeadReviewHistory $cachePath
+  Assert-True ($seed.complete -and $seed.rows.Count -eq 3 -and
+    ($seed | ConvertTo-Json -Compress -Depth 100) -ceq $uncached) 'cold snapshot matches no-cache read'
+  $seed.audit.rows = -1
+  $seed.rows[0].line = -1
+  $seed.rows[0].value.nested[0].ids[0] = -1
+  $seed.rows[0].value | Add-Member synthetic $true
+  $seed.rows[1] = $null
+  $seed.rows[2].value[0][0].leaf = 'changed'
+  # A warm read must not invoke the JSON parser, even after a caller mutates
+  # the cold result. Scope this negative control to the current module call.
+  $hit = & $cacheFixtureModule {
+    param($Path)
+    function script:ConvertFrom-Json { throw 'a cache hit must not reparse JSON' }
+    try {
+      $fresh = Read-ExactHeadReviewHistory $Path -NoCache
+      if ($fresh.reason -cne 'HISTORY_MALFORMED') { throw '-NoCache must reach the parser' }
+      Read-ExactHeadReviewHistory $Path
+    }
+    finally { Remove-Item -LiteralPath Function:ConvertFrom-Json }
+  } $cachePath
+  Assert-True (($hit | ConvertTo-Json -Compress -Depth 100) -ceq $uncached) 'warm snapshot neither reparses nor exposes the cold graph'
+  $hit.audit.malformedLineNumbers = @(-1)
+  $hit.rows[0].value.nested[0].ids[0] = -2
+  $hit.rows[1].value | Add-Member synthetic $true
+  Assert-True (((Read-ExactHeadReviewHistory $cachePath) | ConvertTo-Json -Compress -Depth 100) -ceq $uncached) 'warm results cannot mutate the cached graph'
+  # A root [] row decodes to AutomationNull; a forced hit must still read as $null.
+  $rootPath = Join-Path $testRoot 'cache-root-shapes.jsonl'
+  [IO.File]::WriteAllText($rootPath,'[]'+"`n"+'{"after":1}'+"`n"+'null'+"`n"+'[[]]'+"`n",$noBom)
+  $rootUncached = Read-ExactHeadReviewHistory $rootPath -NoCache
+  $null = Read-ExactHeadReviewHistory $rootPath
+  $rootHit = & $cacheFixtureModule {
+    param($Path)
+    function script:ConvertFrom-Json { throw 'a cache hit must not reparse JSON' }
+    try { Read-ExactHeadReviewHistory $Path } finally { Remove-Item -LiteralPath Function:ConvertFrom-Json }
+  } $rootPath
+  Assert-True ($rootHit.complete -and $null -eq $rootHit.rows[0].value -and $null -eq $rootUncached.rows[0].value -and
+    ($rootHit | ConvertTo-Json -Compress -Depth 100) -ceq ($rootUncached | ConvertTo-Json -Compress -Depth 100)) 'forced cache hit keeps root [] and null rows identical to a fresh parse'
+
+  function Assert-HistoryCacheParity([string]$Reason, [hashtable]$ReadLimits = @{}) {
+    $left = Read-ExactHeadReviewHistory $cachePath @ReadLimits -NoCache
+    $right = Read-ExactHeadReviewHistory $cachePath @ReadLimits
+    $again = Read-ExactHeadReviewHistory $cachePath @ReadLimits
+    $expectedJson = $left | ConvertTo-Json -Compress -Depth 100
+    Assert-True ($left.reason -ceq $Reason -and
+      ($right | ConvertTo-Json -Compress -Depth 100) -ceq $expectedJson -and
+      ($again | ConvertTo-Json -Compress -Depth 100) -ceq $expectedJson) "snapshot cache parity ($Reason)"
+    return $right
+  }
+
+  $length = (Get-Item -LiteralPath $cachePath).Length
+  $changed = [IO.File]::Open($cachePath, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+  try {
+    $changed.Position = $ordinary.IndexOf('A',[StringComparison]::Ordinal)
+    $changed.WriteByte([byte][char]'B')
+  } finally { $changed.Dispose() }
+  $replaced = Assert-HistoryCacheParity 'HISTORY_COMPLETE'
+  Assert-True ($replaced.audit.bytes -eq $length -and $replaced.rows[0].value.tag -ceq 'B' -and
+    ($replaced | ConvertTo-Json -Compress -Depth 100) -cne $uncached) 'same-length in-place byte change invalidates the cached parse'
+
+  [IO.File]::AppendAllText($cachePath,'{"tag":"C"}'+"`n",$noBom)
+  $appended = Assert-HistoryCacheParity 'HISTORY_COMPLETE'
+  Assert-True ($appended.rows.Count -eq 4 -and $appended.rows[-1].line -eq 5 -and $appended.rows[-1].value.tag -ceq 'C') 'append reobserves rows and physical line numbers'
+  $null = Assert-HistoryCacheParity 'HISTORY_TRUNCATED' @{MaxRows=4}
+  $null = Assert-HistoryCacheParity 'HISTORY_TRUNCATED' @{MaxBytes=$length}
+  $null = Assert-HistoryCacheParity 'HISTORY_COMPLETE'
+  [IO.File]::AppendAllText($cachePath,'{"partial":',$noBom)
+  $malformed = Assert-HistoryCacheParity 'HISTORY_MALFORMED'
+  Assert-True ($malformed.audit.malformedLineNumbers[0] -eq 6) 'malformed tail remains fail-closed with physical line number'
+  [IO.File]::WriteAllText($cachePath,$ordinary,[Text.UTF8Encoding]::new($true))
+  $null = Assert-HistoryCacheParity 'HISTORY_COMPLETE'
+  [IO.File]::WriteAllText($cachePath,$ordinary,[Text.Encoding]::Unicode)
+  $null = Assert-HistoryCacheParity 'HISTORY_COMPLETE'
+  Write-Output 'PASS review history cache: exact-byte hit, defensive copies, no-cache parity, same-size rewrite, append, refusal bounds and BOM decoding'
+
+  # #85: appenders share the ledger with readers. The reader must not refuse a
+  # concurrent append handle, must read only the bytes present at open, and
+  # must keep failing closed on a committed partial row.
+  $sharedPath=Join-Path $testRoot 'shared-append.jsonl'
+  [IO.File]::WriteAllText($sharedPath,($headAPass|ConvertTo-Json -Compress -Depth 6)+"`n",[Text.UTF8Encoding]::new($false))
+  $appender=[IO.File]::Open($sharedPath,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+  try {
+    $sharedHistory=Read-ExactHeadReviewHistory -Path $sharedPath
+    Assert-True ($sharedHistory.reason-ceq'HISTORY_COMPLETE'-and$sharedHistory.audit.rows-eq1) "a held append handle must not make history unreadable: $($sharedHistory.reason)"
+    $baselineShared=& $script:equivalenceBaseline {param($p) Read-ExactHeadReviewHistory -Path $p} $sharedPath
+    Assert-True ($baselineShared.reason-ceq'HISTORY_UNREADABLE') "negative control: the write-exclusive baseline reader refuses a held append handle"
+    $partial=[Text.Encoding]::UTF8.GetBytes('{"kind":"review-complete"')
+    $appender.Write($partial,0,$partial.Length);$appender.Flush()
+    $partialHistory=Read-ExactHeadReviewHistory -Path $sharedPath
+    Assert-True ($partialHistory.reason-ceq'HISTORY_MALFORMED'-and$partialHistory.audit.bytes-eq(Get-Item -LiteralPath $sharedPath).Length) "a committed unterminated row still fails closed"
+  } finally { $appender.Dispose() }
+  # The parse reads the captured copy with File.OpenText's decoding, so BOM
+  # detection matches the write-exclusive baseline reader.
+  $utf16Path=Join-Path $testRoot 'utf16-history.jsonl'
+  [IO.File]::WriteAllText($utf16Path,($headAPass|ConvertTo-Json -Compress -Depth 6)+"`r`n",[Text.UnicodeEncoding]::new($false,$true))
+  $utf16=Read-ExactHeadReviewHistory -Path $utf16Path
+  $utf16Baseline=& $script:equivalenceBaseline {param($p) Read-ExactHeadReviewHistory -Path $p} $utf16Path
+  Assert-True ($utf16.reason-ceq$utf16Baseline.reason-and$utf16.reason-ceq'HISTORY_COMPLETE'-and$utf16.rows[0].rawSha256-ceq$utf16Baseline.rows[0].rawSha256) "a BOM-marked UTF-16 history reads as the baseline reads it"
   function New-StrictControllerRow([string]$Kind,[string]$Authority,[string]$Outcome="",[string]$Head=$headA,[int]$Issue=6335,[string]$Author="controller-author",[string]$Reviewer="controller-reviewer",[string]$Version="v1") {
     $row=[ordered]@{
       ts=$baseInstant.AddMinutes($(if($Kind-eq"dispatch"){10}else{11})).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")

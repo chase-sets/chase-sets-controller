@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "suite-parts.ps1")
 Assert-SuiteSelection $Part @('candidate','exact-head','executed-red','focused-mutants') $PSBoundParameters @('SuiteResultOut')
-$expectedLandingPreflightBlob = "cfe422eba7fbb3b92b4c2430777049482fd0b332"
+$expectedLandingPreflightBlob = "29d3165413e43313c5c94433d07ec4d870d297cf"
 $controller = [IO.Path]::GetFullPath($ControllerRoot)
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("issue-6254-guard-evidence-" + [guid]::NewGuid().ToString("N"))
 $cloneRoot = Join-Path $testRoot "controller"
@@ -237,6 +237,8 @@ try {
   # unchanged 16-mutation manifest (all applied once and killed).
   # 3f89a50 added exact-head check-suite identity and changed the production
   # blob; the same 16-mutation manifest remains the guard against regressions.
+  # #295 raised only the default history read bounds (MaxHistoryRows/Bytes);
+  # the same 16-mutation manifest is applied and killed against this blob.
   Assert-6254Evidence ($LASTEXITCODE -eq 0 -and
     $candidateBlob -ceq $expectedLandingPreflightBlob) `
     "production landing-preflight blob changed (observed=$candidateBlob)"

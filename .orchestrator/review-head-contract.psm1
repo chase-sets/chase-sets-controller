@@ -472,8 +472,8 @@ function Get-ExactHeadReviewContract {
   [pscustomobject][ordered]@{
     receiptSchema = 'exact-head-review-receipt/v2'
     reducerSchema = $script:ReviewReducerSchema
-    maxHistoryBytes = 33554432
-    maxHistoryRows = 50000
+    maxHistoryBytes = 268435456
+    maxHistoryRows = 400000
   }
 }
 
@@ -711,11 +711,68 @@ function Get-ReviewReceiptValidation($Row, [object]$Vocabulary = $null) {
   }
 }
 
+# Retain at most one complete snapshot per module instance. The private
+# history graph is never returned: callers can annotate or extend their copy.
+$script:exactHeadHistoryCache = $null
+
+function Copy-ExactHeadReviewHistory($History) {
+  # Keep the copy in-process and preserve PSObject member order and exact
+  # numeric and scalar types without reserializing or invoking PowerShell per row.
+  if ($null -eq ('ChaseSets.Controller.ExactHeadHistoryCopy' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System.Management.Automation;
+
+namespace ChaseSets.Controller {
+  public static class ExactHeadHistoryCopy {
+    public static object[] CopyRows(object[] rows) {
+      var copy = new object[rows.Length];
+      for (int i = 0; i < rows.Length; i++) copy[i] = CopyValue(rows[i]);
+      return copy;
+    }
+
+    private static object CopyValue(object value) {
+      // A row of root `[]` decodes to AutomationNull; keep the sentinel so a
+      // cache hit reads as $null exactly like a fresh parse.
+      if (object.ReferenceEquals(value, System.Management.Automation.Internal.AutomationNull.Value)) return value;
+      if (value is PSObject wrapped) {
+        if (wrapped.BaseObject is object[] wrappedArray) {
+          return PSObject.AsPSObject(CopyRows(wrappedArray));
+        }
+        PSObject copy = wrapped.Copy();
+        if (wrapped.BaseObject is PSCustomObject) {
+          foreach (PSPropertyInfo property in copy.Properties) {
+            property.Value = CopyValue(property.Value);
+          }
+        }
+        return copy;
+      }
+      if (value is object[] array) return CopyRows(array);
+      return value; // JSON scalars are immutable.
+    }
+  }
+}
+'@
+  }
+  $copy = $History.PSObject.Copy()
+  $auditCopy = [ordered]@{}
+  foreach ($key in $History.audit.Keys) { $auditCopy[$key] = $History.audit[$key] }
+  $auditCopy.malformedLineNumbers = $History.audit.malformedLineNumbers.Clone()
+  $copy.audit = $auditCopy
+  $copy.rows = [ChaseSets.Controller.ExactHeadHistoryCopy]::CopyRows($History.rows)
+  return $copy
+}
+
 function Read-ExactHeadReviewHistory(
   [string]$Path,
-  [int]$MaxRows = 50000,
-  [long]$MaxBytes = 33554432
+  [int]$MaxRows = 400000,
+  [long]$MaxBytes = 268435456,
+  [switch]$NoCache
 ) {
+  $cached = $null
+  if (-not $NoCache) {
+    $cached = $script:exactHeadHistoryCache
+    $script:exactHeadHistoryCache = $null
+  }
   $audit = [ordered]@{
     pathStatus = "unknown"
     bytes = 0
@@ -732,14 +789,43 @@ function Read-ExactHeadReviewHistory(
   }
   try {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    $audit.bytes = [int64]$item.Length
-    if ($item.Length -gt $MaxBytes) {
-      $audit.pathStatus = "oversize"
-      $audit.truncated = $true
-      return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_TRUNCATED" }
+    # Appenders share this file (#85): open with write sharing, copy only the
+    # bytes present at open, and release the handle before parsing. Parsing
+    # then reads that copy exactly as File.OpenText read the file.
+    $stream = [IO.FileStream]::new($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 65536, [IO.FileOptions]::SequentialScan)
+    try {
+      $audit.bytes = [int64]$stream.Length
+      if ($audit.bytes -gt $MaxBytes) {
+        $audit.pathStatus = "oversize"
+        $audit.truncated = $true
+        return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_TRUNCATED" }
+      }
+      $snapshot = [byte[]]::new($audit.bytes)
+      $filled = 0
+      while ($filled -lt $snapshot.Length) {
+        $read = $stream.Read($snapshot, $filled, $snapshot.Length - $filled)
+        if ($read -le 0) { throw 'HISTORY_SNAPSHOT_SHORT' }
+        $filled += $read
+      }
+    } finally { $stream.Dispose() }
+    if (-not $NoCache) {
+      $snapshotPath = $item.FullName
+      $snapshotHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($snapshot))
+      if ($null -ne $cached -and $cached.path -ceq $snapshotPath -and
+          $cached.maxRows -eq $MaxRows -and $cached.maxBytes -eq $MaxBytes -and
+          $cached.history.audit.bytes -eq $audit.bytes -and $cached.hash -ceq $snapshotHash) {
+        try {
+          $history = Copy-ExactHeadReviewHistory $cached.history
+          $script:exactHeadHistoryCache = $cached
+          return $history
+        } catch {
+          # Reuse is optional. A copy failure must not change the read verdict.
+        }
+      }
+      $cached = $null
     }
     $lineNumber = 0
-    $reader = [IO.File]::OpenText($item.FullName)
+    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($snapshot, $false), [Text.Encoding]::UTF8, $true)
     try { while ($null -ne ($line = $reader.ReadLine())) {
       $lineNumber += 1
       if ($lineNumber -gt $MaxRows) {
@@ -797,7 +883,18 @@ function Read-ExactHeadReviewHistory(
   if ($audit.malformedRows -gt 0) {
     return [pscustomobject][ordered]@{ complete = $false; rows = @($rows); audit = $audit; reason = "HISTORY_MALFORMED" }
   }
-  [pscustomobject][ordered]@{ complete = $true; rows = @($rows); audit = $audit; reason = "HISTORY_COMPLETE" }
+  $history = [pscustomobject][ordered]@{ complete = $true; rows = @($rows); audit = $audit; reason = "HISTORY_COMPLETE" }
+  if (-not $NoCache) {
+    try {
+      $script:exactHeadHistoryCache = @{
+        path = $snapshotPath; maxRows = $MaxRows; maxBytes = $MaxBytes; hash = $snapshotHash
+        history = Copy-ExactHeadReviewHistory $history
+      }
+    } catch {
+      # Run uncached if the process cannot load or use the copy helper.
+    }
+  }
+  return $history
 }
 
 function Test-LandedIntegrationAuthorityRow($Row) {

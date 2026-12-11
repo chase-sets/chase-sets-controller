@@ -147,6 +147,28 @@ function Get-7962ReplayDiagnostic([int]$ExitCode,[string]$Output,[Nullable[bool]
   return "exit=$ExitCode status=$status reason=$reason hashEqual=$equality"
 }
 
+function Get-7962WatchdogDiagnostic($Run,[int]$SpecCount,[bool]$DispatchEntered) {
+  $status='unavailable';$owner='unavailable';$descendant='unavailable'
+  if($Run.stdout.Length-le16384){
+    foreach($line in ($Run.stdout -split '\r?\n')){
+      if(-not$line.StartsWith('{')){continue}
+      try{$result=ConvertFrom-Json -InputObject $line -AsHashtable -Depth 12 -ErrorAction Stop}catch{continue}
+      if($result.schemaVersion-cne'watchdog-observation-result/v1'){continue}
+      $status=if($result.status-cin@('NO_QUALIFIED_FALLBACK','OWNERSHIP_UNKNOWN','OBSERVATION_ONLY','LIVE_SLOW','TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','RETIRED_MODEL_REQUIRES_REDISPATCH','RESUME_REFUSED','ROUTING_PROVENANCE_REFUSED','DUPLICATE_SKIPPED','LAUNCH_FAILED','LAUNCH_PENDING','RELAUNCHED')){$result.status}else{'other'}
+      $owner=if($result.ownerState-cin@('dead','live','reused','ambiguous')){$result.ownerState}else{'unavailable'}
+      $descendant=if($result.descendantState-cin@('none','possible','ambiguous')){$result.descendantState}else{'unavailable'}
+      break
+    }
+  }
+  $stderrClass=if(-not$Run.stderr){'none'}else{'other'}
+  if($Run.stderr.Length-le16384){
+    foreach($prefix in @('WATCHDOG_UNKNOWN_OWNER_PROVENANCE','WATCHDOG_UNKNOWN_PARTIAL','WATCHDOG_UNKNOWN_HISTORY','INTEGRATION_TARGET_RECONCILIATION_REQUIRED','ORCHESTRATION_LOG_SHARING_RETRY_EXHAUSTED')){
+      if($Run.stderr.Contains($prefix)){$stderrClass=$prefix;break}
+    }
+  }
+  return "exit=$($Run.exit) status=$status owner=$owner descendant=$descendant stderrClass=$stderrClass specCount=$SpecCount dispatchEntered=$DispatchEntered"
+}
+
 # Executed by the existing R3 carrier, focused or inside the canonical battery.
 function Test-7962NativeControls([string]$RepositoryRoot=(Split-Path -Parent $PSScriptRoot),[ValidateSet('','three-native-source','three-native-boundaries','three-native-retained','three-native-watchdog')][string]$Part='') {
   $caseRoot=Join-Path $fixtureRoot 'synthetic-7962';New-Item -ItemType Directory $caseRoot|Out-Null
@@ -586,8 +608,13 @@ exit 0
     # so this no-fallback control names a pool status with the author's model exhausted.
     $exhaustedPool=Join-Path $c2.root 'pool-status-exhausted.json';$retryAfter=[datetimeoffset]::UtcNow.AddDays(1).ToString('o')
     J $exhaustedPool @{error=$null;accounts=@(@{provider='codex';disabled=$false;routingModels=@{'gpt-6.1-sol'=@{status='blocked';next_retry_after=$retryAfter}}})}
-    $r=Run-Native (Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1') @('-Label',$req2.label,'-RuntimeRoot',$c2.runtime,'-HistoryPath',$c2.history,'-PoolStatusFixturePath',$exhaustedPool) (Join-Path $c2.root 'watchdog')
-    Check ($r.exit-eq0-and$r.stdout.Contains('NO_QUALIFIED_FALLBACK')-and@(Get-ChildItem $c2.runtime -Filter 'watchdog-lane-*.json').Count-eq1) 'unavailable integration author fell back'
+    $sink=Join-Path $c2.root 'unexpected-dispatch.ps1';$marker=Join-Path $c2.root 'unexpected-dispatch.entered'
+    [IO.File]::WriteAllText($sink,'[IO.File]::WriteAllText((Join-Path $PSScriptRoot ''unexpected-dispatch.entered''),''entered'');exit 73')
+    $r=Run-Native (Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1') @('-Label',$req2.label,'-RuntimeRoot',$c2.runtime,'-HistoryPath',$c2.history,'-PoolStatusFixturePath',$exhaustedPool,'-IntegrationAuthorityFixturePath',$c2.api,'-DispatchScript',$sink,'-SynchronousDispatch') (Join-Path $c2.root 'watchdog')
+    $specCount=@(Get-ChildItem $c2.runtime -Filter 'watchdog-lane-*.json').Count;$dispatchEntered=[IO.File]::Exists($marker)
+    if($r.exit-ne0-or-not$r.stdout.Contains('NO_QUALIFIED_FALLBACK')-or$specCount-ne1-or$dispatchEntered){
+      Check $false "unavailable integration author did not prove no fallback: $(Get-7962WatchdogDiagnostic $r $specCount $dispatchEntered)"
+    }
   }
   Control 'live-owner-publication-candidate-and-bypass' {
     $c=New-Case 'live-owner';$req=Request $c;$entered=Join-Path $c.root 'entered';$continue=Join-Path $c.root 'continue';$release=Join-Path $c.root 'owner-release'

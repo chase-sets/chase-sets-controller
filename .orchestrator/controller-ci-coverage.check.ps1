@@ -255,7 +255,7 @@ $dispatchBaseline=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob'
 # no-write preparation, v3 capacity evidence and consumed forecast bytes.
 $dispatchReviewRetirement=@{
   baselineSha256='011bfa85488aaefa4c4c8b3f852fbf60490cdc15c063b71dfb194cb9bedd2a31'
-  replacementSha256='feedc01e7bffb742120ad664b9314bcef22b1b3eec1a2e81cbe5520ac3847890'
+  replacementSha256='f77b9678c6aefb4d0116039efd592c6cb45a88adbb5b3447260ffc7493ac41d8'
   helpers=@('function:Set-StrictForecast','function:Get-StrictInventory','function:New-StrictPrelog','function:Complete-StrictRecovery')
 }
 function Get-DispatchReviewBlock([string]$Source,[string]$Start,[string]$End) {
@@ -275,7 +275,7 @@ function Get-DispatchReviewRetirement([string]$Source,[string]$Baseline,$Binding
   }
   $retired=Get-DispatchAssertionCensus $old
   $bound=Get-DispatchAssertionCensus $replacement
-  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 22) 'review retirement/replacement assertion census changed'
+  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 37) 'review retirement/replacement assertion census changed'
   $oldKeys=Get-DispatchCoverageKeys $old
   $newKeys=Get-DispatchCoverageKeys $Source
   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -325,8 +325,9 @@ $dispatchAssertionMoves=[ordered]@{
   'CommandAst:Assert-True ($claudeHelpProcess.ExitCode -eq 0) "installed Claude CLI accepts the exact disallowed-tool argument shape"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: installed Claude --help exit')
   'CommandAst:Assert-True ((Get-Content -Raw -LiteralPath $claudeHelpOutput) -match "--disallowedTools") "installed Claude help confirms the supported disallowed-tools option"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: hosted option check missing --disallowedTools')
 }
-# The unscoped review block retains its 15 replacements and adds seven paced-route controls.
-$dispatchAssertionParts=@{'unscoped'=127;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
+# The unscoped review block retains its 15 replacements, adds seven paced-route controls
+# and 15 product-review work-advice controls (#295).
+$dispatchAssertionParts=@{'unscoped'=142;'dispatch-foundation'=7;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline
@@ -887,6 +888,32 @@ function Assert-R3AggregateOrder([string]$Source,[string]$Baseline,[string]$Func
   Assert-R3AggregateTrace $actual $expected $FunctionName
   return $actual.Count
 }
+# A fixture-only change keeps the original three refusal conditions, supplies
+# synthetic authority and adds a fourth condition for inert sink entry.
+# Amend only the two exact historical lines on the expectation side.
+$r3NativeNoFallbackOriginal=@'
+    $r=Run-Native (Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1') @('-Label',$req2.label,'-RuntimeRoot',$c2.runtime,'-HistoryPath',$c2.history,'-PoolStatusFixturePath',$exhaustedPool) (Join-Path $c2.root 'watchdog')
+    Check ($r.exit-eq0-and$r.stdout.Contains('NO_QUALIFIED_FALLBACK')-and@(Get-ChildItem $c2.runtime -Filter 'watchdog-lane-*.json').Count-eq1) 'unavailable integration author fell back'
+'@
+$r3NativeNoFallbackUpdated=@'
+    $sink=Join-Path $c2.root 'unexpected-dispatch.ps1';$marker=Join-Path $c2.root 'unexpected-dispatch.entered'
+    [IO.File]::WriteAllText($sink,'[IO.File]::WriteAllText((Join-Path $PSScriptRoot ''unexpected-dispatch.entered''),''entered'');exit 73')
+    $r=Run-Native (Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1') @('-Label',$req2.label,'-RuntimeRoot',$c2.runtime,'-HistoryPath',$c2.history,'-PoolStatusFixturePath',$exhaustedPool,'-IntegrationAuthorityFixturePath',$c2.api,'-DispatchScript',$sink,'-SynchronousDispatch') (Join-Path $c2.root 'watchdog')
+    $specCount=@(Get-ChildItem $c2.runtime -Filter 'watchdog-lane-*.json').Count;$dispatchEntered=[IO.File]::Exists($marker)
+    if($r.exit-ne0-or-not$r.stdout.Contains('NO_QUALIFIED_FALLBACK')-or$specCount-ne1-or$dispatchEntered){
+      Check $false "unavailable integration author did not prove no fallback: $(Get-7962WatchdogDiagnostic $r $specCount $dispatchEntered)"
+    }
+'@
+function ConvertTo-R3ProofText([string]$Text) {
+  return $Text.Replace([string][char]13+[char]10,[string][char]10)
+}
+function Update-R3NativeNoFallbackExpectation([string]$Baseline) {
+  $source=ConvertTo-R3ProofText $Baseline
+  $original=ConvertTo-R3ProofText $r3NativeNoFallbackOriginal
+  $updated=ConvertTo-R3ProofText $r3NativeNoFallbackUpdated
+  Assert-Ci (([regex]::Matches($source,[regex]::Escape($original))).Count-eq1) 'native no-fallback expectation requires one historical control seam'
+  return $source.Replace($original,$updated)
+}
 $aggregateBase='67ecf1ff740ad8a65aa27689eb49e345854e2e68'
 $aggregateSources=@{
   'interrupted-integration-test-support.ps1'=@{blob='d727ffd657698017569d7ae4dcf3d9823238f368';functions=@('Test-9334OrdinaryCarrier','Test-7963ResumeCarrier','Invoke-9334OrdinaryCarriers')}
@@ -943,6 +970,10 @@ foreach($leaf in $aggregateSources.Keys){
   $entry=$aggregateSources[$leaf]
   Assert-Ci ((ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('rev-parse',"${aggregateBase}:.orchestrator/$leaf"))).Trim()-ceq$entry.blob) "aggregate baseline blob mismatch: $leaf"
   $before=ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$entry.blob))
+  if($leaf-ceq'integration-dispatch-test-support.ps1'){
+    $before=Update-R3NativeNoFallbackExpectation $before
+    $r3NativeAggregateExpected=$before
+  }
   $after=[IO.File]::ReadAllText((Join-Path $PSScriptRoot $leaf)).Replace("`r`n","`n")
   foreach($name in $entry.functions){
     $count=Assert-R3AggregateOrder $after $before $name
@@ -1045,6 +1076,10 @@ foreach($kind in @('ordinary','native')){
   $before=ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$r3SplitBlobs[$kind]))
   $after=[IO.File]::ReadAllText((Join-Path $PSScriptRoot $leaf)).Replace("`r`n","`n")
   $parts=@($r3Item.parts.name|Where-Object{if($kind -ceq 'ordinary'){$_ -clike 'ordinary-*'}else{$_ -clike 'three-native-*'}})
+  if($kind-ceq'native'){
+    $before=Update-R3NativeNoFallbackExpectation $before
+    $r3NativeSplitParts=$parts
+  }
   $count=Assert-R3SplitProofs $after $before $kind $parts
   $commandName=if($kind -ceq 'ordinary'){'Proof9334'}else{'Control'}
   $proof=@(Get-R3SplitProofs $after $kind|Where-Object key -clike ($commandName+':*'))[0].key.Substring($commandName.Length+1)
@@ -1162,10 +1197,18 @@ function Assert-CarrierOwnerMap([object[]]$Entries,$Expected,[string[]]$Parts){
       $entry.Value -ceq $Expected[$entry.Key] -and $entry.Value -cin $Parts) "historical suite proof key missing/duplicated/misowned: $($entry.Key)"
   }
 }
-$nativeSplitBaseline=ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$r3SplitBlobs.native))
-$nativeSplitSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'integration-dispatch-test-support.ps1'))
+$nativeSplitBaseline=Update-R3NativeNoFallbackExpectation (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob',$r3SplitBlobs.native)))
+$nativeSplitSource=ConvertTo-R3ProofText ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'integration-dispatch-test-support.ps1')))
 Assert-CarrierProofCensus $nativeSplitSource $nativeSplitBaseline
 Refuses-Coverage { Assert-CarrierProofCensus ($nativeSplitSource.Replace("throw 'synthetic authority/request/call witnesses missing'",'Write-Output ''removed witness guard''')) $nativeSplitBaseline }
+$noFallback=ConvertTo-R3ProofText $r3NativeNoFallbackUpdated
+Assert-Ci (([regex]::Matches($nativeSplitSource,[regex]::Escape($noFallback))).Count-eq1) 'native no-fallback negative seam missing or duplicated'
+$dropDispatchRefusal=$nativeSplitSource.Replace($noFallback,$noFallback.Replace('-or$dispatchEntered',''))
+Assert-Ci ($dropDispatchRefusal-cne$nativeSplitSource) 'native no-fallback sink-entry mutant did not alter the source'
+Refuses-Coverage { Assert-R3AggregateOrder $dropDispatchRefusal $r3NativeAggregateExpected 'Test-7962NativeControls' }
+Refuses-Coverage { Assert-R3SplitProofs $dropDispatchRefusal $nativeSplitBaseline 'native' $r3NativeSplitParts }
+Refuses-Coverage { Assert-CarrierProofCensus $dropDispatchRefusal $nativeSplitBaseline }
+Write-Output 'PASS r3 native no-fallback sink-entry refusal conserved by aggregate, split and full-source gates'
 Write-Output 'PASS r3 native full-source conservation: shared fixture/helper/witness assertions, predicates and mutant tables retained; removed witness guard refused'
 # These blobs are the issue's dispatch baseline, not private product history.
 # Keep the older six-suite conservation base above unchanged.

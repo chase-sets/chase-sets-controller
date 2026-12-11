@@ -143,6 +143,31 @@ function Substitute([string]$Old,[string]$New) {
   Assert-Replay (([regex]::Matches($text,[regex]::Escape($Old))).Count -eq 1) "fixture substitution unique $Old"
   [IO.File]::WriteAllText($guard,$text.Replace($Old,$New))
 }
+function Add-ContainmentReclaimWitness {
+  # Instrument only the temporary fixture guard. Observe its original reads
+  # once, at the actual decision, rather than probing a later owner snapshot.
+  Substitute '  if ((Get-ProcessIdentityState $Record.pid ([string]$Record.processStartUtc)) -cne "dead") { return $false }' @'
+  $wrapperState = Get-ProcessIdentityState $Record.pid ([string]$Record.processStartUtc)
+  if ($wrapperState -cne "dead") {
+    [Console]::Error.WriteLine("FIXTURE_RECLAIM_REFUSAL stage=wrapper state=$wrapperState")
+    return $false
+  }
+'@
+  Substitute '    if ($childState -cnotin @("dead", "reused")) { return $false }' @'
+    if ($childState -cnotin @("dead", "reused")) {
+      [Console]::Error.WriteLine("FIXTURE_RECLAIM_REFUSAL stage=child state=$childState")
+      return $false
+    }
+'@
+  Substitute '  if ((Test-PossibleOwnedChild $Record) -ne $false) { return $false }' @'
+  $descendant = Test-PossibleOwnedChild $Record
+  if ($descendant -ne $false) {
+    $state = if ($null -eq $descendant) { 'indeterminate' } else { 'possible' }
+    [Console]::Error.WriteLine("FIXTURE_RECLAIM_REFUSAL stage=descendant state=$state")
+    return $false
+  }
+'@
+}
 function Wait-File([string]$Path,$Call) {
   $watch=[Diagnostics.Stopwatch]::StartNew()
   while (-not (Test-Path -LiteralPath $Path) -and -not $Call.process.HasExited -and $watch.ElapsedMilliseconds -lt 80000) { Start-Sleep -Milliseconds 20 }
@@ -253,12 +278,13 @@ try {
   $published=Get-Content (Join-Path $script:evidence 'base.start.json') -Raw | ConvertFrom-Json -DateKind String
   $exact=Get-Process -Id $published.childPid; [void]$exact.Handle
   Assert-Replay ($exact.StartTime.ToUniversalTime().Ticks -eq [DateTimeOffset]::Parse($published.childProcessStartUtc).UtcTicks) "pre-resume exact published identity actual=$($exact.StartTime.ToUniversalTime().ToString('o')) published=$($published.childProcessStartUtc)"
-  $suspended.process.Kill(); [void]$suspended.process.WaitForExit(3000)
+  $suspended.process.Kill()
+  Assert-Replay ($suspended.process.WaitForExit(3000)) 'pre-resume fixture wrapper exits within its bound'
   Assert-Replay ($exact.WaitForExit(3000) -and -not (Test-Path -LiteralPath (Join-Path $script:evidence 'base.result.json'))) 'host loss before resume kills suspended payload without marker'
   $exact.Dispose(); $suspended.process.Dispose()
   # The dead owner is reclaimed by the real admission path of the next fixture.
   foreach ($behavior in @('hang','spawn-exit')) {
-    Set-Package $behavior; Substitute '$resumeMs+540000' '$resumeMs+5000'
+    Set-Package $behavior; Substitute '$resumeMs+540000' '$resumeMs+5000'; Add-ContainmentReclaimWitness
     $result=Call; Assert-Replay ($result.code -eq 124) "$behavior short deadline exits124 $($result.stderr)"
     $receipt=Receipt; Assert-Replay ($receipt.cleanupComplete -and $receipt.survivorsAfterCleanup -eq 0 -and $receipt.outcome -ceq 'timed-out') "$behavior exact Job cleanup"
     $survivorPath=Join-Path $script:evidence 'survivor.pid'; Assert-Replay (Test-Path -LiteralPath $survivorPath) "$behavior survivor pid published stdout=$($result.stdout) stderr=$($result.stderr)"; $survivor=[int](Get-Content $survivorPath); Assert-Replay (-not (Get-Process -Id $survivor -ErrorAction SilentlyContinue)) "$behavior no surviving descendant"

@@ -138,19 +138,59 @@ function Invoke-ProductCensusGit([string]$Checkout, [string[]]$Arguments, $Budge
   Invoke-ProductCensusGitCore $Checkout $Arguments $Budget
 }
 
+function Test-ProductCensusGitEnvironment($Environment, [string[]]$Arguments) {
+  $overlay = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  # An environment variable named Keys can shadow the adapted dictionary property.
+  $names = $Environment.psbase.Keys
+  foreach ($name in $names) {
+    # Ordinal comparisons: Windows environment names fold case without culture.
+    if ([string]::Equals($name,'GIT_DIR',[StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($name,'GIT_COMMON_DIR',[StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ([string]::Equals($name,'GIT_CONFIG',[StringComparison]::OrdinalIgnoreCase) -or
+        $name.StartsWith('GIT_CONFIG_',[StringComparison]::OrdinalIgnoreCase)) { [void]$overlay.Add($name) }
+  }
+  if ($overlay.Count -eq 0) { return $true }
+  $selectors = [Collections.Generic.HashSet[string]]::new([string[]]@('GIT_WORK_TREE','GIT_INDEX_FILE','GIT_NAMESPACE',
+      'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES'), [StringComparer]::OrdinalIgnoreCase)
+  if (@($names | Where-Object { $selectors.Contains([string]$_) }).Count) { return $false }
+
+  # Only the attached-seat proof's fixed, local operations may inherit a
+  # transport-only overlay. None invokes HTTP or a credential helper.
+  $local = $false
+  foreach ($probe in @(
+    @('rev-parse','--show-toplevel','--git-common-dir','HEAD'),
+    @('rev-parse','--absolute-git-dir'),
+    @('remote','get-url','--all','origin'),
+    @('worktree','list','--porcelain','-z')
+  )) {
+    if ([Linq.Enumerable]::SequenceEqual[string]($Arguments, [string[]]$probe, [StringComparer]::Ordinal)) { $local = $true; break }
+  }
+  if (-not $local -or -not $overlay.Contains('GIT_CONFIG_COUNT')) { return $false }
+  $countText = $Environment['GIT_CONFIG_COUNT']
+  if ($countText -cnotmatch '\A(?:[1-9]|[1-5][0-9]|6[0-4])\z') { return $false }
+  $count = [int]$countText
+  if ($overlay.Count -ne (1 + 2 * $count)) { return $false }
+  $transport = '\A(?:credential(?:\.https://[a-z0-9.-]+(?:/[a-z0-9._~/%-]*)?)?\.(?:helper|usehttppath)|http\.https://[a-z0-9.-]+(?:/[a-z0-9._~/%-]*)?\.(?:followredirects|proactiveauth))\z'
+  for ($i = 0; $i -lt $count; $i++) {
+    $keyName = "GIT_CONFIG_KEY_$i"
+    if (-not $overlay.Contains($keyName) -or -not $overlay.Contains("GIT_CONFIG_VALUE_$i")) { return $false }
+    $key = $Environment[$keyName]
+    if ($key -cnotmatch '\A[\x21-\x7e]{1,1024}\z' -or $key.ToLowerInvariant() -cnotmatch $transport) { return $false }
+  }
+  return $true
+}
+
 function Invoke-ProductCensusGitCore([string]$Checkout, [string[]]$Arguments, $Budget, [string]$RosterSeat) {
   if ($Budget.watch.ElapsedMilliseconds -ge $Budget.deadline) { throw 'git-deadline' }
-  foreach ($name in [Environment]::GetEnvironmentVariables().Keys) {
-    if ([string]$name -match '^(GIT_DIR|GIT_COMMON_DIR|GIT_CONFIG_.*)$') { throw 'git-environment' }
-  }
   $start = [Diagnostics.ProcessStartInfo]::new()
   $start.FileName = 'git'; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
   $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+  if (-not (Test-ProductCensusGitEnvironment $start.Environment $Arguments)) { throw 'git-environment' }
   foreach ($arg in @('--no-optional-locks','-C',$Checkout) + $Arguments) { [void]$start.ArgumentList.Add($arg) }
   # Trace2 is telemetry, never proof input, so it is dropped rather than refused:
   # Git for Windows walks the whole process table for every traced process
   # inside this metered wait (#8594). The caller's own Git keeps its trace.
-  foreach ($name in @($start.Environment.Keys)) { if ($name -like 'GIT_TRACE2*') { [void]$start.Environment.Remove($name) } }
+  foreach ($name in @($start.Environment.psbase.Keys)) { if ($name -like 'GIT_TRACE2*') { [void]$start.Environment.Remove($name) } }
   $process = [Diagnostics.Process]::Start($start)
   $standardOut = $null; $standardErr = $null
   try {
@@ -642,7 +682,8 @@ function Test-DispatchCapacityEvidence($Record) {
   }
   if ($Record.capacityDecisionDigest -isnot [string] -or $Record.capacityDecisionDigest -cnotmatch '^[a-f0-9]{16}$') { return $false }
   if ($null -ne $Record.capacityFlipSkip) {
-    if ($Record.capacityFlipSkip -isnot [string] -or $Record.capacityFlipSkip -cnotin @('SLOT_NOT_ADMITTED','REVIEWER_HISTORY_UNKNOWN','REVIEWER_INDEPENDENCE') -or
+    if ($Record.capacityFlipSkip -isnot [string] -or $Record.capacityFlipSkip -cnotin @('SLOT_NOT_ADMITTED','REVIEWER_HISTORY_UNKNOWN','REVIEWER_INDEPENDENCE','WORK_ADVICE_NOT_ADMITTED') -or
+        ($Record.capacityFlipSkip -ceq 'WORK_ADVICE_NOT_ADMITTED' -and $status -cne 'in-force') -or
         $null -ne $Record.capacityFlip -or $null -ne $Record.capacityShadowFlip) { return $false }
   }
   if (($status -ceq 'shadow' -and $null -ne $Record.capacityFlip) -or

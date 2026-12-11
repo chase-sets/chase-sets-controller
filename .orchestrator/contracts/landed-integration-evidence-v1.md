@@ -271,7 +271,7 @@ history bytes and the landed hook are unchanged.
 
 The shared `Reduce-LandedIntegrationAuthority(history,pr,branch,head)` in
 `review-head-contract.psm1` is the only reducer. It consumes complete history
-bounded at 50,000 rows / 33,554,432 bytes. Malformed, duplicate-JSON-key,
+bounded at 400,000 rows / 268,435,456 bytes. Malformed, duplicate-JSON-key,
 unreadable or capped history, and bindings without safe PR/branch scope, are
 global UNKNOWN. Missing census history is target UNKNOWN; watchdog history
 must be complete. A safely scoped malformed binding or invalid RELEASE makes

@@ -792,6 +792,19 @@
           "replacement": [
             "  return $parameters",
             "}",
+            "function Invoke-WebRequest {",
+            "  [CmdletBinding()]",
+            "  param($Uri,$TimeoutSec,[switch]$NoProxy,$MaximumRedirection)",
+            "  if ($Uri -cnotlike 'https://*/api/work' -or $TimeoutSec -ne 3 -or -not $NoProxy -or $MaximumRedirection -ne 0) {",
+            "    throw 'unexpected routing fixture work-advice request'",
+            "  }",
+            "  $now=[DateTimeOffset]::UtcNow",
+            "  $burn=@{mode='burn';source='guidance';from=$now.AddMinutes(-1).UtcDateTime.ToString('o')",
+            "    until=$now.AddMinutes(5).UtcDateTime.ToString('o');ceilingUnitsPerHour=1}",
+            "  $snapshot=@{format='work-advice/v1';advisoryOnly=$true;generatedAt=$now.UtcDateTime.ToString('o')",
+            "    inputs=@{forecastStaleAfter=$burn.until};providers=@{codex=@{advice=$burn};claude=@{advice=$burn}}}",
+            "  [pscustomobject]@{Content=($snapshot | ConvertTo-Json -Depth 8 -Compress)}",
+            "}",
             "function Plan([hashtable]$Extra=@{}) {",
             "  $parameters=New-PlanParameters $Extra"
           ]

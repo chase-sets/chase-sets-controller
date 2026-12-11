@@ -12,7 +12,6 @@ $script:RoutingConfiguredLkgPath = $LkgPath
 function Get-RoutingStateRoot([string]$Override) {
   if ($Override) { return [IO.Path]::GetFullPath($Override) }
   if ($env:CHASE_SETS_ROUTING_DATA_ROOT) { return [IO.Path]::GetFullPath($env:CHASE_SETS_ROUTING_DATA_ROOT) }
-  return 'D:\Users\ToddS\AgentPools\state'
 }
 
 function Get-RoutingLkgPath([string]$Override) {
@@ -145,6 +144,24 @@ function Get-RoutingData {
   [CmdletBinding()]
   param([string]$StateRoot,[string]$LkgPath,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow,[switch]$ReadOnly)
   $root = Get-RoutingStateRoot $(if ($StateRoot) { $StateRoot } else { $script:RoutingConfiguredStateRoot })
+  if (-not $root) {
+    if (-not $IsWindows) { throw 'ROUTING_DATA_ROOT_REQUIRED' }
+    . (Join-Path $PSScriptRoot 'routing-source-ssh.ps1')
+    $source = Read-RoutingSourceSsh
+    Assert-RoutingShape $source.policy $source.registry
+    $reason = Get-RoutingFreshnessReason $source.registry $NowUtc
+    if ($reason) { throw $reason }
+    $benchmark = [pscustomobject]@{latest=$source.latest;snapshot=$source.snapshot}
+    Assert-RoutingBenchmark $benchmark
+    # The mini PC is the default authority, not a refresh of the retired
+    # Windows root. No local cache can replace an unavailable or negative grant.
+    return [pscustomobject]@{
+      policy=$source.policy;registry=$source.registry;benchmark=$benchmark
+      stateRoot='ssh:minipc/AgentPools/state';lkgPath=$null
+      policyGeneration=$source.policy.generation;registryAuthorityDigest=$source.registry.authorityDigest
+      usedLastKnownGood=$false;sourceReason=$null
+    }
+  }
   $cachePath = Get-RoutingLkgPath $(if ($LkgPath) { $LkgPath } else { $script:RoutingConfiguredLkgPath })
   $sourceReason = $null
   $usedLkg = $false
@@ -333,12 +350,25 @@ function Resolve-RoutingSelection {
 function Get-CapacityForecast {
   param([string]$StateRoot,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow)
   $result=[pscustomobject]@{status='absent';forecast=$null;bytes=$null}
-  $path=Join-Path (Get-RoutingStateRoot $StateRoot) 'capacity-forecast.json'
-  try { if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { return $result } }
-  catch { $result.status='malformed';return $result }
+  $root=Get-RoutingStateRoot $StateRoot
+  if ($root) {
+    $path=Join-Path $root 'capacity-forecast.json'
+    try { if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { return $result } }
+    catch { $result.status='malformed';return $result }
+    try { $result.bytes=[IO.File]::ReadAllBytes($path) }
+    catch { $result.status='malformed';return $result }
+  } elseif ($IsWindows) {
+    # Forecast is advisory and already published at the configured HTTPS
+    # origin. The retired Windows state is not a source for it.
+    . (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
+    try {
+      $origin=Get-AgentPoolsOrigin
+      $response=Invoke-WebRequest -Uri "$origin/api/capacity" -Method Get -TimeoutSec 3 -NoProxy -MaximumRedirection 0 -ErrorAction Stop
+      $result.bytes=$response.RawContentStream.ToArray()
+    } catch { return $result }
+  } else { return $result }
   $result.status='malformed'
   try {
-    $result.bytes=[IO.File]::ReadAllBytes($path)
     $f=[Text.UTF8Encoding]::new($false,$true).GetString($result.bytes) | ConvertFrom-Json -Depth 100 -DateKind String -NoEnumerate -ErrorAction Stop
     foreach($object in @($f,$f.providers,$f.providers.codex,$f.providers.claude,$f.balance)) {
       if ($object -is [array] -or -not (Test-RoutingObject $object)) { return $result } # CAPACITY_GUARD_OBJECT

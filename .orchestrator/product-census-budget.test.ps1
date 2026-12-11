@@ -546,7 +546,7 @@ try {
   # fixture exports one per case), while the caller's own Git keeps writing it.
   # The kill is the inherited trace itself, not elapsed time.
   $candidate=[IO.File]::ReadAllText($ownershipPath)
-  $traceDrop="foreach (`$name in @(`$start.Environment.Keys)) { if (`$name -like 'GIT_TRACE2*') { [void]`$start.Environment.Remove(`$name) } }"
+  $traceDrop="foreach (`$name in @(`$start.Environment.psbase.Keys)) { if (`$name -like 'GIT_TRACE2*') { [void]`$start.Environment.Remove(`$name) } }"
   Assert-CensusFixture ([regex]::Matches($candidate,[regex]::Escape($traceDrop)).Count -eq 1) 'one census Trace2 drop'
   function Get-CensusTraceObservation([string]$Trace) {
     $env:GIT_TRACE2_EVENT=$Trace

@@ -418,12 +418,13 @@ function Test-PacingPolicy([string]$Skill,[string]$Reference,[string]$Reducer) {
   Assert-Enforced $referenceSection.Success 'named pacing reference section present'
   $text=Compact-Text $referenceSection.Value
   foreach($rule in $pacingRules) { Assert-Enforced ($text.Contains($rule,[StringComparison]::Ordinal)) "pacing rule missing: $rule" }
-  foreach($needle in @("'capacity-pacing/v1'",'/api/work','Get-AgentPoolsCandidateAdvice','Get-PacingCensus')) {
+  foreach($needle in @("'capacity-pacing/v1'",'Read-AgentPoolsWorkAdvice','Get-AgentPoolsCandidateAdvice','Get-PacingCensus')) {
     Assert-Enforced ($Reducer.Contains($needle,[StringComparison]::Ordinal)) "capacity-pacing.ps1 lacks runtime counterpart: $needle"
   }
   Assert-Enforced ($Reducer -notmatch '/api/(?:status|summary)|Get-PacingBurn|Get-PacingAccountBudget|FableLaneBudget') 'pacing does not size lanes from local provider budgets'
 }
 $pacingReducer=Read-Strict 'capacity-pacing.ps1'
+Assert-Enforced ((Read-Strict 'agentpools-work-advice.ps1').Contains('/api/work',[StringComparison]::Ordinal)) 'shared work-advice reader lacks runtime counterpart: /api/work'
 $pacingReference=Read-Strict 'controller-skills/milestone-orchestrator/references/lane-recovery.md'
 Assert-Enforced ((Compact-Text (Read-Strict 'docs/archive/milestone-orchestrator/rule-provenance-v2.24.md')).Contains('supersedes 4388/6101785942',[StringComparison]::Ordinal)) 'release note names 4388/6101785942 as superseded for the rule-change row'
 Test-PacingPolicy $milestoneText $pacingReference $pacingReducer

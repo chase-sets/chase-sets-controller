@@ -921,6 +921,30 @@ $capacityReviewArtifact=if ($ReviewArtifact) { $ReviewArtifact } elseif ($LaneRo
 $capacity=Resolve-CapacityRouting -Selection $dispatchRouting -StateRoot $RoutingStateRoot -LkgPath $RoutingLkgPath `
   -HistoryPath (Join-Path $runtimeRoot 'dispatch-log.jsonl') -Branch $admissionBranch -Issue $capacityIssue `
   -LaneRole $LaneRole -ReviewArtifact $capacityReviewArtifact -Exempt $capacityExempt
+$reviewWorkAdviceChecked = $LaneRole -ceq 'review' -and $ReviewTarget -ceq 'product' -and $null -ne $capacity.capacityFlip
+if ($reviewWorkAdviceChecked) {
+  # One live observation decides whether the forecast may move a product
+  # review. Work advice informs and never refuses a review: unless the
+  # preferred route has a measured fit, keep the ordinary registry route.
+  $preferredRoute=$capacity.selection
+  if ($preferredRoute.registryAuthorityDigest -cne $dispatchRouting.registryAuthorityDigest -or
+      $preferredRoute.policyGeneration -cne $dispatchRouting.policyGeneration) {
+    throw 'PACED_ROUTE_CHANGED: routing authority changed while resolving the forecast preference'
+  }
+  . (Join-Path $PSScriptRoot 'agentpools-work-advice.ps1')
+  $workAdvice=Read-AgentPoolsWorkAdvice
+  $preferredFits=$false
+  if (-not $workAdvice.reason) {
+    $cohort=@{Snapshot=$workAdvice.snapshot;Now=[DateTimeOffset]::UtcNow;Project='chase-sets';Kind='product-lane'}
+    $preferred=Get-AgentPoolsCandidateAdvice @cohort -Provider $preferredRoute.harness -Model $preferredRoute.model -Effort $preferredRoute.effort
+    $preferredFits=[bool]$preferred.allowsCandidate
+  }
+  if (-not $preferredFits) {
+    $capacity.selection=$dispatchRouting
+    $capacity.capacityFlip=$null
+    $capacity.capacityFlipSkip='WORK_ADVICE_NOT_ADMITTED'
+  }
+}
 $dispatchRouting=$capacity.selection
 if ($successorResume -and $null -ne $capacity.capacityFlip) { throw 'INTEGRATION_RESUME_SUCCESSOR: crossed tuple or attempt' }
 if ($null -ne $capacity.capacityFlip) {
@@ -929,12 +953,14 @@ if ($null -ne $capacity.capacityFlip) {
 }
 $dispatchRouting.placement=$Placement
 $pacedRouteIdentity = if ($PrepareRoute -or $PSBoundParameters.ContainsKey('ExpectedPacedRoute')) {
-  Get-RoutingPayloadDigest ([ordered]@{
+  $pacedRoute=[ordered]@{
     format='paced-dispatch-route/v1'
     laneRole=$LaneRole; label=$Label; worktree=$worktreeResolved; branch=$admissionBranch; head=$admissionHead
     harness=$Harness; model=$Model; effort=$Effort; row=[int]$Row; placement=$Placement; slot=$dispatchRouting.slot
     policyGeneration=$dispatchRouting.policyGeneration; registryAuthorityDigest=$dispatchRouting.registryAuthorityDigest
-  })
+  }
+  if ($reviewWorkAdviceChecked) { $pacedRoute.reviewWorkAdviceChecked=$true }
+  Get-RoutingPayloadDigest $pacedRoute
 }
 if ($PSBoundParameters.ContainsKey('ExpectedPacedRoute') -and $ExpectedPacedRoute -cne $pacedRouteIdentity) {
   throw 'PACED_ROUTE_CHANGED: prepare and pace the exact route again before launching'

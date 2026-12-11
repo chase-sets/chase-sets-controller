@@ -214,17 +214,12 @@ function Assert-ExactModelVersion([string]$Field, [string]$Value) {
     # The v2 producer validates registry admission at the closed routing boundary below.
     return
   }
-  try {
-    $routing = Get-RoutingData -ReadOnly
-    $identity = Get-RoutingModelIdentity $routing.registry $Value
-    if ($null -eq $identity) { throw "$Field '$Value' is not an exact selectable model version; aliases and family names are forbidden" }
-    if (-not $identity.current) {
-      $current = [string]$routing.registry.families.PSObject.Properties[$identity.family].Value.current
-      throw "$Field '$Value' is retired; use $current for new rows"
-    }
-  } catch {
-    if ($_.Exception.Message -match ' is retired; use | is not an exact selectable model version') { throw }
-    throw "$Field '$Value' is not an exact selectable model version; aliases and family names are forbidden"
+  $routing = Get-RoutingData -ReadOnly
+  $identity = Get-RoutingModelIdentity $routing.registry $Value
+  if ($null -eq $identity) { throw "$Field '$Value' is not an exact selectable model version; aliases and family names are forbidden" }
+  if (-not $identity.current) {
+    $current = [string]$routing.registry.families.PSObject.Properties[$identity.family].Value.current
+    throw "$Field '$Value' is retired; use $current for new rows"
   }
 }
 
@@ -1208,6 +1203,8 @@ function Find-RecordedLanding([IO.FileStream]$Stream,[int]$Number,[string]$Head)
   } finally { $reader.Dispose() }
 }
 
+$briefRegistry = if ($briefPresent) { (Get-RoutingData -ReadOnly).registry }
+
 # Escalate the lock helper's errors before the script can acknowledge an append.
 Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
   if (-not (Test-Path -LiteralPath $targetParent -PathType Container)) {
@@ -1256,7 +1253,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     }
     $values=@($history.rows | ForEach-Object { $_.value })+@((ConvertFrom-BriefJson $line))
     $hashes=@($history.rows | ForEach-Object { $_.rawSha256 })+@((Get-BriefRawSha256 $line))
-    $projection=Get-BriefAttributionProjection $values $hashes (Get-RoutingData -ReadOnly).registry
+    $projection=Get-BriefAttributionProjection $values $hashes $briefRegistry
     if ($projection.errors.ContainsKey('*')) { throw $projection.errors['*'] }
     if ($projection.errors.ContainsKey([string]$Issue)) { throw $projection.errors[[string]$Issue] }
     if (-not $projection.validated.ContainsKey($hashes[-1])) { throw 'BRIEF_ATTRIBUTION_INVALID: unvalidated declaration' }

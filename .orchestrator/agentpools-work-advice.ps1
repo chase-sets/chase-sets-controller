@@ -1,5 +1,24 @@
-# Pure interpretation of one work-advice/v1 snapshot for one candidate.
-# This does not reserve work or replace registry, ownership, or host admission.
+# Transport and exact-candidate interpretation of work-advice/v1.
+# Neither step reserves work or replaces registry, ownership, or host admission.
+function Read-AgentPoolsWorkAdvice([string]$Path) {
+  $result = [ordered]@{source=$(if ($Path) { 'fixture' } else { 'live' });reason=$null;snapshot=$null}
+  try {
+    $body = if ($Path) {
+      [IO.File]::ReadAllText([IO.Path]::GetFullPath($Path))
+    } else {
+      . (Join-Path $PSScriptRoot 'agentpools-endpoint.ps1')
+      $origin = Get-AgentPoolsOrigin
+      (Invoke-WebRequest -Uri "$origin/api/work" -TimeoutSec 3 -NoProxy -MaximumRedirection 0 -ErrorAction Stop).Content
+    }
+  } catch { $result.reason = 'WORK_ADVICE_UNREACHABLE'; return $result }
+  try {
+    $document = [Text.Json.JsonDocument]::Parse($body)
+    try { Assert-AgentPoolsAdviceJsonMembers $document.RootElement } finally { $document.Dispose() }
+    $result.snapshot = ConvertFrom-Json -InputObject $body -AsHashtable -Depth 30 -DateKind String -NoEnumerate -ErrorAction Stop
+  } catch { $result.reason = 'WORK_ADVICE_INVALID' }
+  return $result
+}
+
 function Assert-AgentPoolsAdviceJsonMembers($Element) {
   if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
