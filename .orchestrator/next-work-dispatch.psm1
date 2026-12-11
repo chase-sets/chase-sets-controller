@@ -527,9 +527,11 @@ function Get-NextWorkMarkdownPipeline([type]$MarkdownType = ('Markdig.Markdown' 
   }
 }
 
-function Test-NextWorkIssueDirective([string]$Source, [regex]$Pattern, $Pipeline) {
+$script:nextWorkDirectiveVisibility = 'NEXT_WORK_PR_REPAIR_DIRECTIVE_NOT_VISIBLE: use a plain directive paragraph and no raw HTML blocks except complete comments'
+
+function Test-NextWorkIssueDirective([string]$Source, [regex]$Pattern, [Markdig.Syntax.MarkdownDocument]$Document) {
   $lineEndings = [char[]]"`r`n"
-  foreach ($block in [Markdig.Markdown]::Parse($Source, $Pipeline)) {
+  foreach ($block in $Document) {
     if ($block -isnot [Markdig.Syntax.ParagraphBlock]) { continue }
     for ($inline = $block.Inline.FirstChild; $inline; $inline = $inline.NextSibling) {
       if ($inline -isnot [Markdig.Syntax.Inlines.LiteralInline]) { continue }
@@ -539,7 +541,12 @@ function Test-NextWorkIssueDirective([string]$Source, [regex]$Pattern, $Pipeline
       # original line text so the exact link label and target still have to agree.
       $end = $Source.IndexOfAny($lineEndings, $start)
       if ($end -lt 0) { $end = $Source.Length }
-      if ($Pattern.IsMatch($Source.Substring($start, $end - $start))) { return $true }
+      if ($Pattern.IsMatch($Source.Substring($start, $end - $start))) {
+        if (@([Markdig.Syntax.MarkdownObjectExtensions]::Descendants[Markdig.Syntax.Inlines.HtmlInline]($block.Inline)).Count) {
+          throw $script:nextWorkDirectiveVisibility
+        }
+        return $true
+      }
     }
   }
   return $false
@@ -569,14 +576,21 @@ function Resolve-NextWorkRepairSelection {
         $pull.headRefOid -isnot [string] -or $pull.headRefOid -cnotmatch '\A[a-f0-9]{40}\z' -or
         $pull.title -isnot [string] -or $pull.body -isnot [string]) { throw 'native identity' }
 
-    # Markdig ships with PowerShell. Parse source locations to reject hidden
-    # comments, code and nested Markdown without guessing delimiter state.
+    # Raw HTML can surround Markdown that the parser emits as sibling blocks.
+    # Refuse it anywhere in the body, except complete comment-only blocks.
+    $body = [Markdig.Markdown]::Parse($pull.body, $pipeline)
+    foreach ($html in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants[Markdig.Syntax.HtmlBlock]($body)) {
+      if ($html.Lines.ToString() -cnotmatch '\A[ \t\r\n]*(?:<!--(?>[\s\S]*?-->)[ \t\r\n]*)+\z') {
+        throw $script:nextWorkDirectiveVisibility
+      }
+    }
     $reference = "(?:#$Issue|\[#$Issue(?: [^\]\r\n]+)?\]\(https://github\.com/chase-sets/chase-sets/issues/$Issue\))"
     $pattern = [regex]"\A(?i:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of|refs)[ \t]+$reference[.!]?[ \t]*\z"
-    if (-not (Test-NextWorkIssueDirective $pull.title $pattern $pipeline) -and
-        -not (Test-NextWorkIssueDirective $pull.body $pattern $pipeline)) { throw 'no visible exact issue directive' }
+    if (-not (Test-NextWorkIssueDirective $pull.title $pattern ([Markdig.Markdown]::Parse($pull.title, $pipeline))) -and
+        -not (Test-NextWorkIssueDirective $pull.body $pattern $body)) { throw 'no visible exact issue directive' }
     $null = & $AssertPublishedAncestor $pull.headRefOid
   } catch {
+    if ($_.Exception.Message -ceq $script:nextWorkDirectiveVisibility) { throw }
     throw 'NEXT_WORK_PR_REPAIR_INVALID: require an open same-repository PR for this open product-owned issue and its local head branch with the published head in history'
   }
   $null = Get-NextWorkMappedOwners $Issue $HistoryPath $ReadCensus

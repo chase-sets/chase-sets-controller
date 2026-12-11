@@ -269,6 +269,7 @@ try {
     $nativePull.body=$reference
     Assert-Refuses $invalidRepair { Resolve-NextWorkRepairSelection @prRepair }
   }
+  $htmlRefusal = 'NEXT_WORK_PR_REPAIR_DIRECTIVE_NOT_VISIBLE: use a plain directive paragraph and no raw HTML blocks except complete comments'
   $hiddenReferences = [ordered]@{
     'multiline comment' = "<!--`nPart of #13`n-->"
     'inline comment' = "Context <!-- note`nRefs #13`n--> more context"
@@ -285,7 +286,8 @@ try {
   $acceptedHidden = foreach ($case in $hiddenReferences.GetEnumerator()) {
     $nativePull.body = $case.Value
     $observed = try { (Resolve-NextWorkRepairSelection @prRepair).enforcement } catch { $_.Exception.Message }
-    if ($observed -cne $invalidRepair) { "$($case.Key): $observed" }
+    $expected = if ($case.Key -ceq 'unterminated comment') { $htmlRefusal } else { $invalidRepair }
+    if ($observed -cne $expected) { "$($case.Key): $observed" }
   }
   Assert-NextWork (-not $acceptedHidden) "Hidden issue directives did not refuse: $($acceptedHidden -join '; ')"
   foreach ($case in @('multiline comment','inline comment','backtick fence','tilde fence','short closing fence','indented code','blockquote')) {
@@ -294,6 +296,27 @@ try {
   }
   $nativePull.body = "~~~`n<!--`n~~~`n`nRefs #13"
   Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) 'comment opener inside fence hid visible directive'
+  $htmlCases = [ordered]@{
+    'collapsed detail' = "<details><summary>Hidden</summary>`n`nPart of #13`n`n</details>"
+    'visible line after details' = "<details><summary>Context</summary>`n`nMore.`n`n</details>`n`nPart of #13"
+    'nested raw HTML block' = "> <details>`n>`n> Context.`n>`n> </details>`n`nRefs #13"
+    'inline pre' = "Context <pre>`nPart of #13`n</pre> after"
+    'inline span' = "Context <span hidden>`nPart of #13`n</span> after"
+    'raw HTML after a leading match' = "Refs #13`n`n<details>Context</details>"
+    'comment followed by raw HTML' = "<!-- template --> <span hidden>`n`nPart of #13"
+  }
+  $acceptedHtml = foreach ($case in $htmlCases.GetEnumerator()) {
+    $nativePull.body = $case.Value
+    $observed = try { (Resolve-NextWorkRepairSelection @prRepair).enforcement } catch { $_.Exception.Message }
+    if ($observed -cne $htmlRefusal) { "$($case.Key): $observed" }
+  }
+  Assert-NextWork (-not $acceptedHtml) "Raw HTML did not produce a visibility refusal: $($acceptedHtml -join '; ')"
+  $nativePull.title='Refs #13'
+  $nativePull.body='<details>Context</details>'
+  Assert-Refuses $htmlRefusal { Resolve-NextWorkRepairSelection @prRepair }
+  $nativePull.title='Repair unfinished work'
+  $nativePull.body="<!-- template --> <!-- metadata -->`n`nPart of #13`n`n<!-- footer`nHidden -->"
+  Assert-NextWork ((Resolve-NextWorkRepairSelection @prRepair).repairPr -eq 113) 'complete template comments obscured a plain directive'
   $nativePull.body='Part of #13'
   foreach ($case in @(
       @{Object=$nativePull; Key='state'; Value='CLOSED'},
