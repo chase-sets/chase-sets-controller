@@ -214,6 +214,17 @@ foreach($rangeMutant in @('',"[ValidateRange(1,$shardMax)]","[ValidateRange(0,$(
 $plannerMutant=$plannerAst.Extent.Text.Replace('-le '+($shardMax+1),'-le '+($shardMax+2))
 Assert-Ci ($plannerMutant-cne$plannerAst.Extent.Text) 'planner ceiling mutant anchor missing'
 Refuses-Sharding {Assert-ShardParameterRange $ciAst ([Management.Automation.Language.Parser]::ParseInput($plannerMutant,[ref]$ciTokens,[ref]$ciErrors))}
+function Assert-PredictionRange([string]$Source,[int]$PlannerMax){
+  foreach($setting in @{targetMs=200000;boundMs=300000;maxShards=$PlannerMax}.GetEnumerator()){
+    $assignment=[regex]::Escape('$'+$setting.Key+'=')+$setting.Value+'L?(?=[;\r\n])'
+    Assert-Ci ([regex]::Matches($Source,$assignment).Count-eq1) "prediction setting drift: $($setting.Key)"
+  }
+}
+$predictionSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'controller-ci-prediction.ps1'))
+Assert-PredictionRange $predictionSource ($shardMax+1)
+foreach($anchor in @('$maxShards=','$targetMs=','$boundMs=')){
+  Refuses-Sharding {Assert-PredictionRange ($predictionSource.Replace($anchor,$anchor+'9')) ($shardMax+1)}
+}
 Write-Output "PASS Shard ValidateRange 0..$shardMax matches planner maximum shard count $($shardMax+1) minus one; missing/narrow/wide/nonzero range and planner-ceiling drift mutants refused"
 $workflowText=[IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) '.github/workflows/controller-battery.yml')).Replace("`r`n","`n")
 function Assert-PlanBoundWired($Ast,[string]$Workflow){
