@@ -312,6 +312,36 @@ function Test-AttachedProductCensus {
     }
   }
   Assert-CensusFixture ([IO.File]::ReadAllText($owner.path) -ceq $before) 'overlay observations leave owner bytes unchanged'
+  # Windows folds environment names ordinally. A culture-sensitive match (tr-TR
+  # dotless i) must not let a lowercase config-family member escape the count.
+  $cultureProbe = @(
+    'param($Source)',
+    '[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::new(''tr-TR'')',
+    '$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$null, [ref]$null)',
+    '$fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq ''Test-ProductCensusGitEnvironment'' }, $true)',
+    '. ([scriptblock]::Create($fn.Extent.Text))',
+    'function New-Env([hashtable]$Extra) {',
+    '  $e = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)',
+    '  $e[''GIT_CONFIG_COUNT''] = ''1''; $e[''GIT_CONFIG_KEY_0''] = ''credential.helper''; $e[''GIT_CONFIG_VALUE_0''] = ''inert-fixture''',
+    '  foreach ($k in $Extra.Keys) { $e[$k] = $Extra[$k] }',
+    '  $e',
+    '}',
+    '$probe = [string[]]@(''rev-parse'',''--absolute-git-dir'')',
+    '[ordered]@{',
+    '  valid = Test-ProductCensusGitEnvironment (New-Env @{}) $probe',
+    '  lowerNoSystem = Test-ProductCensusGitEnvironment (New-Env @{git_config_nosystem=''1''}) $probe',
+    '  lowerWorkTree = Test-ProductCensusGitEnvironment (New-Env @{git_work_tree=''x''}) $probe',
+    '  lowerGitDir = Test-ProductCensusGitEnvironment (New-Env @{git_dir=''x''}) $probe',
+    '} | ConvertTo-Json -Compress'
+  ) -join "`n"
+  $cultureProbePath = Join-Path ([IO.Path]::GetTempPath()) ('census-culture-' + [guid]::NewGuid().ToString('N') + '.ps1')
+  [IO.File]::WriteAllText($cultureProbePath, $cultureProbe, [Text.UTF8Encoding]::new($false))
+  try {
+    $cultureResult = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $cultureProbePath (Join-Path $PSScriptRoot 'dispatch-ownership.ps1') | ConvertFrom-Json
+  } finally { [IO.File]::Delete($cultureProbePath) }
+  Assert-CensusFixture ($cultureResult.valid -eq $true -and $cultureResult.lowerNoSystem -eq $false -and
+    $cultureResult.lowerWorkTree -eq $false -and $cultureResult.lowerGitDir -eq $false) `
+    "tr-TR overlay inventory folds environment names ordinally: $($cultureResult | ConvertTo-Json -Compress)"
   Write-Output 'CONTROL attached transport-only Git overlay PASS: both canonical consumers and eight refusals with a Keys variable.'
   $platform = New-CensusFixtureOwner $fixture
   $mixed = Get-HandoffOwnership

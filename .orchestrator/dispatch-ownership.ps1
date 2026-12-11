@@ -143,12 +143,16 @@ function Test-ProductCensusGitEnvironment($Environment, [string[]]$Arguments) {
   # An environment variable named Keys can shadow the adapted dictionary property.
   $names = $Environment.psbase.Keys
   foreach ($name in $names) {
-    if ($name -iin @('GIT_DIR','GIT_COMMON_DIR')) { return $false }
-    if ($name -imatch '\AGIT_CONFIG(?:_|\z)') { [void]$overlay.Add($name) }
+    # Ordinal comparisons: Windows environment names fold case without culture.
+    if ([string]::Equals($name,'GIT_DIR',[StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($name,'GIT_COMMON_DIR',[StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ([string]::Equals($name,'GIT_CONFIG',[StringComparison]::OrdinalIgnoreCase) -or
+        $name.StartsWith('GIT_CONFIG_',[StringComparison]::OrdinalIgnoreCase)) { [void]$overlay.Add($name) }
   }
   if ($overlay.Count -eq 0) { return $true }
-  if (@($names | Where-Object { $_ -iin @('GIT_WORK_TREE','GIT_INDEX_FILE','GIT_NAMESPACE',
-          'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES') }).Count) { return $false }
+  $selectors = [Collections.Generic.HashSet[string]]::new([string[]]@('GIT_WORK_TREE','GIT_INDEX_FILE','GIT_NAMESPACE',
+      'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES'), [StringComparer]::OrdinalIgnoreCase)
+  if (@($names | Where-Object { $selectors.Contains([string]$_) }).Count) { return $false }
 
   # Only the attached-seat proof's fixed, local operations may inherit a
   # transport-only overlay. None invokes HTTP or a credential helper.
