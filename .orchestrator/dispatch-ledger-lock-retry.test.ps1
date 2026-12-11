@@ -110,9 +110,13 @@ try {
   }
   if ($writerOnly) { return }
   $source = [IO.File]::ReadAllText($logger)
-  $needle = '$stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target)) -ReadBeforeAppend:$landed'
-  Assert-Retry ([regex]::Matches($source,[regex]::Escape($needle)).Count -eq 1) 'logger observation seam absent or ambiguous'
-  $source = $source.Replace($needle, "[IO.File]::WriteAllText(`$env:SYNTHETIC_8604_ATTEMPT, 'append-attempt')`n  $needle")
+  $appendOpen = '  $stream = Open-OrchestrationLogAppendStream -Path ([IO.Path]::GetFullPath($target))'
+  $anchors = @($appendOpen + ' -ReadBeforeAppend:$landed')
+  if ($Revision) { $anchors += $appendOpen }
+  $pattern = '(?m)^(?:' + (($anchors | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\r?$'
+  $seams = [regex]::Matches($source, $pattern)
+  Assert-Retry ($seams.Count -eq 1) 'logger observation seam absent or ambiguous'
+  $source = $source.Insert($seams[0].Index, "  [IO.File]::WriteAllText(`$env:SYNTHETIC_8604_ATTEMPT, 'append-attempt')`n")
   Write-TestFile $logger $source
   . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
   $routingScope = Enter-RoutingDataTestScope
