@@ -126,7 +126,7 @@ function Read-DispatchCountHistory([string]$Path, $PrefixHistory = $null) {
     try {
       $length=$stream.Length
       $failure.audit.bytes=$length
-      if ($length -gt 33554432) { $failure.reason='HISTORY_TRUNCATED'; return $failure }
+      if ($length -gt 268435456) { $failure.reason='HISTORY_TRUNCATED'; return $failure }
       $prefixLength=if ($null -ne $PrefixHistory) { [long]$PrefixHistory.snapshotLength } else { 0L }
       $failure.reason='HISTORY_UNTERMINATED_OR_MOVED'
       if ($length -lt $prefixLength) { return $failure }
@@ -154,7 +154,7 @@ function Read-DispatchCountHistory([string]$Path, $PrefixHistory = $null) {
     try { $copy.Write($bytes,$prefixLength,$bytes.Length-$prefixLength) } finally { $copy.Dispose() }
     $prefixLines=if ($null -ne $PrefixHistory) { $PrefixHistory.snapshotLines } else { 0 }
     $tailLines=[IO.File]::ReadAllLines($snapshot).Length
-    if ($prefixLines+$tailLines -gt 50000) { $failure.reason='HISTORY_TRUNCATED'; return $failure }
+    if ($prefixLines+$tailLines -gt 400000) { $failure.reason='HISTORY_TRUNCATED'; return $failure }
     $history=Read-ExactHeadReviewHistory -Path $snapshot
     if (-not $history.complete) { return $history }
     if ($null -ne $PrefixHistory) {

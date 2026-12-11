@@ -885,8 +885,9 @@ $capacity=Resolve-CapacityRouting -Selection $dispatchRouting -StateRoot $Routin
   -LaneRole $LaneRole -ReviewArtifact $capacityReviewArtifact -Exempt $capacityExempt
 $reviewWorkAdviceChecked = $LaneRole -ceq 'review' -and $ReviewTarget -ceq 'product' -and $null -ne $capacity.capacityFlip
 if ($reviewWorkAdviceChecked) {
-  # One live observation for both registry-admitted candidates. The forecast
-  # can prefer a route, but cannot grant a product review paid capacity.
+  # One live observation decides whether the forecast may move a product
+  # review. Work advice informs and never refuses a review: unless the
+  # preferred route has a measured fit, keep the ordinary registry route.
   $preferredRoute=$capacity.selection
   if ($preferredRoute.registryAuthorityDigest -cne $dispatchRouting.registryAuthorityDigest -or
       $preferredRoute.policyGeneration -cne $dispatchRouting.policyGeneration) {
@@ -894,14 +895,13 @@ if ($reviewWorkAdviceChecked) {
   }
   . (Join-Path $PSScriptRoot 'agentpools-work-advice.ps1')
   $workAdvice=Read-AgentPoolsWorkAdvice
-  if ($workAdvice.reason) { throw "REVIEW_WORK_ADVICE_REFUSED: $($workAdvice.reason)" }
-  $cohort=@{Snapshot=$workAdvice.snapshot;Now=[DateTimeOffset]::UtcNow;Project='chase-sets';Kind='product-lane'}
-  $preferred=Get-AgentPoolsCandidateAdvice @cohort -Provider $preferredRoute.harness -Model $preferredRoute.model -Effort $preferredRoute.effort
-  if (-not $preferred.allowsCandidate) {
-    $ordinary=Get-AgentPoolsCandidateAdvice @cohort -Provider $dispatchRouting.harness -Model $dispatchRouting.model -Effort $dispatchRouting.effort
-    if (-not $ordinary.allowsCandidate) {
-      throw "REVIEW_WORK_ADVICE_REFUSED: preferred=$($preferred.reason); ordinary=$($ordinary.reason)"
-    }
+  $preferredFits=$false
+  if (-not $workAdvice.reason) {
+    $cohort=@{Snapshot=$workAdvice.snapshot;Now=[DateTimeOffset]::UtcNow;Project='chase-sets';Kind='product-lane'}
+    $preferred=Get-AgentPoolsCandidateAdvice @cohort -Provider $preferredRoute.harness -Model $preferredRoute.model -Effort $preferredRoute.effort
+    $preferredFits=[bool]$preferred.allowsCandidate
+  }
+  if (-not $preferredFits) {
     $capacity.selection=$dispatchRouting
     $capacity.capacityFlip=$null
     $capacity.capacityFlipSkip='WORK_ADVICE_NOT_ADMITTED'

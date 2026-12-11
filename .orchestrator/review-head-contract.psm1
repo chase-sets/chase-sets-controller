@@ -472,8 +472,8 @@ function Get-ExactHeadReviewContract {
   [pscustomobject][ordered]@{
     receiptSchema = 'exact-head-review-receipt/v2'
     reducerSchema = $script:ReviewReducerSchema
-    maxHistoryBytes = 33554432
-    maxHistoryRows = 50000
+    maxHistoryBytes = 268435456
+    maxHistoryRows = 400000
   }
 }
 
@@ -713,8 +713,8 @@ function Get-ReviewReceiptValidation($Row, [object]$Vocabulary = $null) {
 
 function Read-ExactHeadReviewHistory(
   [string]$Path,
-  [int]$MaxRows = 50000,
-  [long]$MaxBytes = 33554432
+  [int]$MaxRows = 400000,
+  [long]$MaxBytes = 268435456
 ) {
   $audit = [ordered]@{
     pathStatus = "unknown"

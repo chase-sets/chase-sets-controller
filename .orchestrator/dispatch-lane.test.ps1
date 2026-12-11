@@ -905,6 +905,7 @@ try {
         }
       }
       $requests=[Collections.Generic.List[string]]::new()
+      $adviceUnreachable=$false
       function Invoke-WebRequest {
         [CmdletBinding()]
         param($Uri,$TimeoutSec,[switch]$NoProxy,$MaximumRedirection)
@@ -912,6 +913,7 @@ try {
           throw 'unexpected product review work-advice request'
         }
         $requests.Add($Uri)
+        if ($adviceUnreachable) { throw 'synthetic work-advice outage' }
         [pscustomobject]@{Content=($advice | ConvertTo-Json -Depth 12 -Compress)}
       }
       $before=Get-ControllerReviewInventory
@@ -922,22 +924,24 @@ try {
         $null -eq $ordinary.capacityFlip -and $ordinary.capacityFlipSkip -ceq 'WORK_ADVICE_NOT_ADMITTED' -and $requests.Count -eq 1) 'unmeasured preferred route must keep the conservatively admitted ordinary tuple, with one observation'
       Assert-True ((Get-ControllerReviewInventory) -ceq $before) 'product review preparation changed dispatch inventory'
       $productReview.ExpectedPacedRoute=$ordinary.pacedRouteIdentity
+      # Work advice never refuses a review: with no fit on either route, and
+      # with idle, unknown or unreachable advice, the ordinary route is kept.
+      function Assert-OrdinaryReviewRoute([string]$Message) {
+        $kept=& $controllerLauncher @prepare | ConvertFrom-Json -DateKind String
+        Assert-True ($kept.harness -ceq 'codex' -and $null -eq $kept.capacityFlip -and
+          $kept.capacityFlipSkip -ceq 'WORK_ADVICE_NOT_ADMITTED' -and $kept.pacedRouteIdentity -ceq $ordinary.pacedRouteIdentity) $Message
+        Assert-True ((Get-ControllerReviewInventory) -ceq $before) "$Message (preparation changed dispatch inventory)"
+      }
       $advice.providers.codex.costs[0].fitsInConservativeSpare=0
-      Assert-Throws { & $controllerLauncher @productReview } 'WORK_ADVICE_COST_UNKNOWN*WORK_ADVICE_NO_SPARE' 'unmeasured preferred and nominal-only ordinary fit refuse the previously prepared route'
-      Assert-True ((Get-ControllerReviewInventory) -ceq $before) 'refused bound product review wrote reservation, ledger, snapshot or transcript'
-      $direct=$productReview.Clone()
-      $direct.Remove('ExpectedPacedRoute')
-      # Direct launches may refresh the isolated registry cache, unlike bound
-      # launches. Neither refusal may create any dispatch artifacts.
-      $beforeDirect=Get-AdmissionPathInventory $controllerRuntime
-      Assert-Throws { & $controllerLauncher @direct } 'WORK_ADVICE_COST_UNKNOWN*WORK_ADVICE_NO_SPARE' 'an unbound product review cannot bypass the no-fit refusal'
-      Assert-True ((Get-AdmissionPathInventory $controllerRuntime) -ceq $beforeDirect) 'refused direct product review wrote reservation, ledger, snapshot or transcript'
-      $before=Get-ControllerReviewInventory
+      Assert-OrdinaryReviewRoute 'no fit on either route keeps the ordinary route instead of refusing'
       $preferredPace=$advice.providers.claude.advice
       $advice.providers.claude.advice=@{mode='idle';source='guidance';from=$adviceNow.AddMinutes(-1).UtcDateTime.ToString('o')
         until=$adviceNow.AddMinutes(5).UtcDateTime.ToString('o')}
       $advice.providers.codex.advice.conservativeSpareUnitsPerHour=$null
-      Assert-Throws { & $controllerLauncher @prepare } 'WORK_ADVICE_IDLE*WORK_ADVICE_UNKNOWN' 'idle and unestimated capacity do not admit a review'
+      Assert-OrdinaryReviewRoute 'idle and unestimated advice keep the ordinary route'
+      $adviceUnreachable=$true
+      Assert-OrdinaryReviewRoute 'unreachable advice keeps the ordinary route'
+      $adviceUnreachable=$false
       $advice.providers.claude.advice=$preferredPace
       $advice.providers.codex.advice.conservativeSpareUnitsPerHour=1
       $advice.providers.codex.costs[0].fitsInConservativeSpare=4
@@ -960,12 +964,13 @@ try {
         $forecast.balance.steps=1
         [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
       }
+      $advice.providers.codex.costs[0].fitsInConservativeSpare=0
       & $controllerLauncher @productReview | Out-Null
       $row=@(Get-Content -LiteralPath (Join-Path $controllerRuntime 'dispatch-log.jsonl') | ConvertFrom-Json -DateKind String |
         Where-Object transcript -CEQ 'synthetic-product-review-fit.jsonl')
       Assert-True ($LASTEXITCODE -eq 0 -and $row.Count -eq 1 -and $row[0].harness -ceq 'codex' -and
-        $row[0].capacityDecisionDigest -ceq $forecast.decisionDigest -and (Test-DispatchRoutingLedgerEvidence $row[0])) 'measured fallback launches once with valid ordinary-route and forecast evidence'
-      Write-Output 'PASS product review preferred fit, measured fallback, no-fit refusal, and exact route recheck'
+        $row[0].capacityDecisionDigest -ceq $forecast.decisionDigest -and (Test-DispatchRoutingLedgerEvidence $row[0])) 'ordinary route launches once without any fit, with valid ordinary-route and forecast evidence'
+      Write-Output 'PASS product review preferred fit, ordinary route kept without a fit, and exact route recheck'
     }
     Test-ProductReviewForecastFit
     $beforeInventory=Get-ControllerReviewInventory
