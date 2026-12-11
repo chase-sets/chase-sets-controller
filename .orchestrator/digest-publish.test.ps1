@@ -37,13 +37,27 @@ elseif ($args[0] -ceq 'run' -and $args[1] -ceq 'list' -and
     ($args[2..11] -join '|') -ceq '-R|synthetic/chase-sets|--workflow|Platform Deploy|--event|workflow_dispatch|--branch|main|--limit|20') { 'runs' }
 elseif ($args[0] -ceq 'api' -and $args[1] -cmatch '^/repos/synthetic/chase-sets/actions/runs/([0-9]+)/attempts/([0-9]+)/jobs\?per_page=100$') {
   "jobs-$($Matches[1])-$($Matches[2])"
+} elseif ($args[0] -ceq 'api' -and $args[1] -cmatch '^/repos/synthetic/chase-sets/actions/runs/([0-9]+)/attempts/([0-9]+)$') {
+  "attempt-$($Matches[1])-$($Matches[2])"
 } else { exit 65 }
+$timeoutPath=Join-Path $PSScriptRoot "timeout-$fixture.json"
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'simulate-timeout')) {
+  $start=@{FilePath=(Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }));
+    ArgumentList=@('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60');PassThru=$true}
+  if ($IsWindows) { $start.WindowStyle='Hidden' }
+  $child=Start-Process @start
+  $owners=@([Diagnostics.Process]::GetCurrentProcess(),$child)
+  $identities=@($owners | ForEach-Object { @{id=$_.Id;ticks=$_.StartTime.ToUniversalTime().Ticks} })
+  [IO.File]::WriteAllText($timeoutPath,(ConvertTo-Json -InputObject $identities -Compress))
+  Start-Sleep -Seconds 60
+  exit 67
+}
 $path=Join-Path $PSScriptRoot "$fixture.json"
 if (-not (Test-Path -LiteralPath $path)) { exit 66 }
 Get-Content -LiteralPath $path -Raw
 exit 0
 '@ | Set-Content -LiteralPath $readStub
-  $readArgs=@{Repo='synthetic/chase-sets';GhCommand=$readStub}
+  $readArgs=@{Repo='synthetic/chase-sets';GhCommand=(Join-Path $root 'absent-gh.exe')}
   $reducer=Join-Path $root 'dispatch-ownership.ps1'
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ownership.ps1') -Destination $reducer
   @'
@@ -222,6 +236,7 @@ function Get-LiveDispatchOwnership {
   Assert-CensusDigest @{} 'unknown (ownership census incomplete)'
   Rename-Item -LiteralPath (Join-Path $root 'dispatch-ownership.ps1') -NewName 'dispatch-ownership.missing'
   Assert-CensusDigest $census 'unknown (ownership census unavailable)' $false
+  $readArgs.GhCommand=$readStub
 
   function Save-DeliveryFixture([string]$Name, $Value) {
     ConvertTo-Json -InputObject $Value -Depth 12 | Set-Content -LiteralPath (Join-Path $root "$Name.json")
@@ -267,8 +282,8 @@ function Get-LiveDispatchOwnership {
   Assert-Digest ((Get-DeliveryRows)[0] -ceq '| Merge queue | unknown (merge queue malformed response) |') 'invalid GraphQL JSON did not become observed empty'
   Save-DeliveryFixture queue $queue
 
-  function New-DeployRun([long]$Id,[int]$Second,[string]$Head,[string]$Conclusion='success',[string]$Status='completed') {
-    @{databaseId=$Id;attempt=2;headBranch='main';headSha=$Head;status=$Status;conclusion=$Conclusion;createdAt=('2026-12-08T15:51:{0:00}Z' -f $Second)}
+  function New-DeployRun([long]$Id,[int]$Second,[string]$Head,[string]$Conclusion='success',[string]$Status='completed',[int]$Attempt=1) {
+    @{databaseId=$Id;attempt=$Attempt;headBranch='main';headSha=$Head;status=$Status;conclusion=$Conclusion;createdAt=('2026-12-08T15:51:{0:00}Z' -f $Second)}
   }
   function Save-DeployJobs([hashtable]$Run,[string]$Staging,[string]$Production) {
     $jobs = @(
@@ -278,20 +293,25 @@ function Get-LiveDispatchOwnership {
     foreach ($job in $jobs) {
       $job.run_id=$Run.databaseId; $job.run_attempt=$Run.attempt; $job.head_sha=$Run.headSha; $job.status='completed'
       $job.steps=@()
-      if ($job.conclusion -cne 'skipped') { $job.steps=@(@{name='Synthetic deploy'}) }
+      if ($job.conclusion -cne 'skipped') {
+        $job.steps=@(
+          @{name='Set up job';status='completed';conclusion='success'},
+          @{name="Deploy $($job.name.Split(' ')[1].ToLowerInvariant()) Kubernetes release";status='completed';conclusion=$job.conclusion}
+        )
+      }
     }
     $inventory=@{total_count=$jobs.Count;jobs=$jobs}
     Save-DeliveryFixture "jobs-$($Run.databaseId)-$($Run.attempt)" $inventory
     return $inventory
   }
-  $green=New-DeployRun 9100 0 ('a'*40)
+  $green=New-DeployRun 9100 0 ('a'*40) -Attempt 2
   $null=Save-DeployJobs $green success success
   Save-DeliveryFixture runs @($green)
   $queueRow,$deployRow=Get-DeliveryRows
   $actions='https://github.com/synthetic/chase-sets/actions/runs'
   Assert-Digest ($queueRow -ceq '| Merge queue | empty (observed) |' -and
-    $deployRow -ceq "| Real deploy | [run 9100 attempt 2]($actions/9100/attempts/2) (workflow head $($green.headSha)): [Deploy Staging]($actions/9100/job/91001): success; [Deploy Production]($actions/9100/job/91002): success |") 'both executed jobs must be linked to the exact successful run, attempt and head'
-  $red=New-DeployRun 9101 1 ('b'*40) failure
+    $deployRow -ceq "| Real deploy | [run 9100 attempt 2]($actions/9100/attempts/2) (workflow head $($green.headSha); deployed commit unknown): [Deploy Staging]($actions/9100/job/91001): success; [Deploy Production]($actions/9100/job/91002): success |") 'executed jobs link to the exact run, attempt and workflow head without claiming the deployed commit'
+  $red=New-DeployRun 9101 1 ('b'*40) failure -Attempt 2
   $redJobs=Save-DeployJobs $red success failure
   Save-DeliveryFixture runs @($red,$green)
   $deployRow=(Get-DeliveryRows)[1]
@@ -303,7 +323,19 @@ function Get-LiveDispatchOwnership {
   Save-DeliveryFixture runs @($pending,$red,$green)
   $deployRow=(Get-DeliveryRows)[1]
   Assert-Digest ($deployRow.Contains($red.headSha) -and $deployRow.Contains(': failure; newer:') -and
-    $deployRow.Contains("[run 9102 attempt 2]($actions/9102/attempts/2) in flight") -and -not $deployRow.Contains($pending.headSha)) 'in-flight successor does not replace a completed red'
+    $deployRow.Contains("[run 9102 attempt 1]($actions/9102/attempts/1) in flight") -and -not $deployRow.Contains($pending.headSha)) 'in-flight successor does not replace a completed red'
+  $retry=$red.Clone()
+  $retry.attempt=3; $retry.status='in_progress'; $retry.conclusion=''
+  Save-DeliveryFixture runs @($retry,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.StartsWith('| Real deploy | unknown (prior deploy attempt request failed') -and
+    -not $deployRow.Contains($green.headSha)) 'an unavailable earlier attempt cannot reveal older green as current'
+  Save-DeliveryFixture attempt-9101-2 @{id=9101;run_attempt=2;head_branch='main';head_sha=$red.headSha;status='completed';conclusion='failure'}
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains("[run 9101 attempt 2]($actions/9101/attempts/2)") -and
+    $deployRow.Contains("[run 9101 attempt 3]($actions/9101/attempts/3) in flight") -and
+    $deployRow.Contains("[Deploy Production]($actions/9101/job/91012): failure") -and
+    -not $deployRow.Contains($green.headSha)) 'an in-flight retry must not hide a completed red from the same run'
   $skips=@(3..5 | ForEach-Object {
     $skip=New-DeployRun (9100+$_) $_ ('d'*40)
     $null=Save-DeployJobs $skip skipped skipped
@@ -313,6 +345,26 @@ function Get-LiveDispatchOwnership {
   $deployRow=(Get-DeliveryRows)[1]
   Assert-Digest ($deployRow.Contains($green.headSha) -and ($deployRow.Split('no deploy needed').Count-1) -eq 3 -and
     -not $deployRow.Contains($skips[0].headSha)) 'three newer skip-only runs do not hide an older actual deploy or imply digest equality'
+  $superseded=New-DeployRun 9108 8 ('c'*40)
+  $supersededJobs=Save-DeployJobs $superseded success success
+  foreach ($job in $supersededJobs.jobs) { $job.steps[1].conclusion='skipped' }
+  Save-DeliveryFixture jobs-9108-1 $supersededJobs
+  Save-DeliveryFixture runs @($superseded,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains($green.headSha) -and $deployRow.Contains('no deploy needed (both mutations skipped)') -and
+    -not $deployRow.Contains($superseded.headSha)) 'successful setup does not turn skipped deploy mutations into a real deploy'
+  $supersededJobs.jobs[1].conclusion='failure'
+  Save-DeliveryFixture jobs-9108-1 $supersededJobs
+  $superseded.conclusion='failure'
+  Save-DeliveryFixture runs @($superseded,$green)
+  $deployRow=(Get-DeliveryRows)[1]
+  Assert-Digest ($deployRow.Contains($green.headSha) -and
+    $deployRow.Contains("[Deploy Production]($actions/9108/job/91082): failure (mutation step skipped)") -and
+    -not $deployRow.Contains($superseded.headSha)) 'a failed deploy job with a skipped mutation stays visibly failed without replacing the latest actual deploy'
+  $supersededJobs.jobs[1].conclusion='success'
+  $supersededJobs.jobs[1].steps=@($supersededJobs.jobs[1].steps[0])
+  Save-DeliveryFixture jobs-9108-1 $supersededJobs
+  Assert-Digest ((Get-DeliveryRows)[1].StartsWith('| Real deploy | unknown (deploy mutation step missing')) 'setup without a known mutation step is not green'
   $failedBeforeDeploy=New-DeployRun 9106 6 ('e'*40) failure
   $null=Save-DeployJobs $failedBeforeDeploy skipped skipped
   Save-DeliveryFixture runs @($failedBeforeDeploy,$green)
@@ -344,6 +396,33 @@ function Get-LiveDispatchOwnership {
   Save-DeliveryFixture runs @($green)
   Assert-Digest ((Get-DeliveryRows)[1].StartsWith('| Real deploy | unknown (invalid deploy step evidence')) 'a nonempty but malformed step list is not execution evidence'
   $null=Save-DeployJobs $green success success
+
+  $timeoutMarker=Join-Path $root 'simulate-timeout'
+  New-Item -ItemType File -Path $timeoutMarker | Out-Null
+  try {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $timed=& $publisher @readArgs -Tracking 4388 -DryRun -DispatchLog $log -CostLedger $cost -WaitingOnToddConfig $waiting -GhReadTimeoutSeconds 3
+    Assert-Digest ($timer.Elapsed.TotalSeconds -lt 20 -and $timed.Contains('| Merge queue | unknown (merge queue request timed out) |') -and
+      $timed.Contains('| Real deploy | unknown (Platform Deploy run list request timed out) |') -and
+      $timed.Contains('| Recorded cost, partial | USD 12.50 (stream-reported) |') -and
+      $timed.Contains('**Waiting on Todd:** #909229')) 'bounded GitHub observation timeouts must not suppress other digest rows'
+    foreach ($source in 'queue','runs') {
+      $owners=Get-Content -Raw -LiteralPath (Join-Path $root "timeout-$source.json") | ConvertFrom-Json
+      Assert-Digest ($owners.Count -eq 2) "$source timeout control did not start both owned processes"
+      foreach ($owner in $owners) {
+        $current=Get-Process -Id $owner.id -ErrorAction SilentlyContinue
+        Assert-Digest ($null -eq $current -or $current.StartTime.ToUniversalTime().Ticks -ne $owner.ticks) "$source timeout left an exact fixture process alive"
+      }
+    }
+  } finally {
+    Remove-Item -LiteralPath $timeoutMarker -Force
+    foreach ($file in (Get-ChildItem -LiteralPath $root -Filter 'timeout-*.json')) {
+      foreach ($owner in (Get-Content -Raw -LiteralPath $file.FullName | ConvertFrom-Json)) {
+        $current=Get-Process -Id $owner.id -ErrorAction SilentlyContinue
+        if ($null -ne $current -and $current.StartTime.ToUniversalTime().Ticks -eq $owner.ticks) { $current.Kill($true) }
+      }
+    }
+  }
 
   # Synthetic capture only: never call the real GitHub CLI in this control.
   $postStub=Join-Path $root 'fake-publish.ps1'

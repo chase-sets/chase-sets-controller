@@ -3,7 +3,8 @@
 param(
   [Parameter(Mandatory)][int]$Tracking,
   [ValidatePattern('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')][string]$Repo='chase-sets/chase-sets',
-  [switch]$DryRun,[string]$DispatchLog,[string]$CostLedger,[string]$GhCommand='gh',[string]$WaitingOnToddConfig
+  [switch]$DryRun,[string]$DispatchLog,[string]$CostLedger,[string]$GhCommand='gh',[string]$WaitingOnToddConfig,
+  [Parameter(DontShow)][ValidateRange(1,60)][int]$GhReadTimeoutSeconds=15
 )
 $ErrorActionPreference='Stop'
 # Keep DispatchLog as a compatible input; historical rows do not govern the render.
@@ -13,12 +14,50 @@ $waitingPath=if($WaitingOnToddConfig){$WaitingOnToddConfig}else{Join-Path $PSScr
 $waitingIssue=if(Test-Path -LiteralPath $waitingPath -PathType Leaf){(Import-PowerShellDataFile -LiteralPath $waitingPath).PinnedIssue}
 if($waitingIssue -isnot [int] -or $waitingIssue -lt 1){throw "no pinned Waiting-on-Todd issue in $waitingPath"}
 function Invoke-DigestGhJson([string[]]$Arguments) {
+  $process = $null
+  $deadline = [Threading.CancellationTokenSource]::new($GhReadTimeoutSeconds * 1000)
   try {
-    $raw = & $GhCommand @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) { return @{ reason = 'request failed' } }
-  } catch { return @{ reason = 'request failed' } }
+    $command = Get-Command $GhCommand -CommandType Application,ExternalScript -ErrorAction Stop | Select-Object -First 1
+    $start = [Diagnostics.ProcessStartInfo]::new($command.Source)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    if ($command.CommandType -eq 'ExternalScript') {
+      $start.FileName = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+      foreach ($arg in @('-NoProfile','-NonInteractive','-File',$command.Source)) { $start.ArgumentList.Add($arg) }
+    }
+    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    $process = [Diagnostics.Process]::Start($start)
+    $stdout = $process.StandardOutput.ReadToEndAsync($deadline.Token)
+    $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null,8192,$deadline.Token)
+    [void]$process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
+    $raw = $stdout.WaitAsync($deadline.Token).GetAwaiter().GetResult()
+    [void]$discard.WaitAsync($deadline.Token).GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) { return @{ reason = 'request failed' } }
+  } catch {
+    if ($deadline.IsCancellationRequested) { return @{ reason = 'request timed out' } }
+    return @{ reason = 'request failed' }
+  } finally {
+    if ($null -ne $process) {
+      try {
+        if (-not $process.HasExited) {
+          $process.Kill($true)
+          if (-not $process.WaitForExit(2000)) { Write-Warning 'digest GitHub read process did not exit after timeout' }
+        }
+      } catch {
+        if (-not $process.HasExited) { Write-Warning 'digest GitHub read process cleanup not confirmed' }
+      } finally {
+        $process.StandardOutput.Dispose()
+        $process.StandardError.Dispose()
+        $process.Dispose()
+      }
+    }
+    $deadline.Dispose()
+  }
   try {
-    $value = ConvertFrom-Json -InputObject ($raw -join "`n") -AsHashtable -NoEnumerate -DateKind String
+    $value = ConvertFrom-Json -InputObject $raw -AsHashtable -NoEnumerate -DateKind String
     if ($null -eq $value) { return @{ reason = 'missing response' } }
     return @{ value = $value }
   } catch { return @{ reason = 'malformed response' } }
@@ -88,6 +127,79 @@ query($owner:String!,$name:String!) {
   return $rendered -join '<br>'
 }
 
+function Get-DigestDeployJobs([long]$RunId,[long]$Attempt,[string]$Head,[string[]]$Terminal) {
+  $response = Invoke-DigestGhJson @(
+    'api',"/repos/$Repo/actions/runs/$RunId/attempts/$Attempt/jobs?per_page=100",
+    '-H','Accept: application/vnd.github+json'
+  )
+  if ($response.reason) { return @{ reason = "deploy job list $($response.reason)" } }
+  $inventory = $response.value
+  if ($inventory -isnot [Collections.IDictionary] -or -not (Test-DigestInteger $inventory.total_count 0) -or
+      $inventory.jobs -isnot [array] -or $inventory.total_count -ne $inventory.jobs.Count -or
+      $inventory.total_count -gt 100) {
+    return @{ reason = 'incomplete deploy job list' }
+  }
+  $mutationSteps = [ordered]@{
+    'Deploy Staging' = 'Deploy staging Kubernetes release'
+    'Deploy Production' = 'Deploy production Kubernetes release'
+  }
+  $envJobs = @{}
+  $jobIds = [Collections.Generic.HashSet[long]]::new()
+  $observedDeploy = $false
+  $blockedMutation = $false
+  foreach ($job in $inventory.jobs) {
+    if ($job -isnot [Collections.IDictionary] -or $job.name -isnot [string] -or [string]::IsNullOrWhiteSpace($job.name)) {
+      return @{ reason = 'invalid deploy job list' }
+    }
+    if ($job.name -cnotin $mutationSteps.Keys) { continue }
+    if ($envJobs.ContainsKey($job.name) -or -not (Test-DigestInteger $job.id) -or -not $jobIds.Add($job.id) -or
+        -not (Test-DigestInteger $job.run_id) -or $job.run_id -ne $RunId -or
+        -not (Test-DigestInteger $job.run_attempt) -or $job.run_attempt -ne $Attempt -or
+        $job.head_sha -isnot [string] -or $job.head_sha -cne $Head -or
+        $job.status -isnot [string] -or $job.status -cne 'completed' -or
+        $job.conclusion -isnot [string] -or $job.conclusion -cnotin $Terminal -or
+        $job.steps -isnot [array] -or ($job.conclusion -ceq 'skipped' -and $job.steps.Count -ne 0)) {
+      return @{ reason = 'invalid or ambiguous deploy job evidence' }
+    }
+    $outcome = $job.conclusion
+    if ($job.conclusion -cne 'skipped') {
+      $mutation = $null
+      foreach ($step in $job.steps) {
+        if ($step -isnot [Collections.IDictionary] -or $step.name -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($step.name)) { return @{ reason = 'invalid deploy step evidence' } }
+        if ($step.name -cne $mutationSteps[$job.name]) { continue }
+        if ($null -ne $mutation -or $step.status -isnot [string] -or $step.status -cne 'completed' -or
+            $step.conclusion -isnot [string] -or $step.conclusion -cnotin $Terminal) {
+          return @{ reason = 'invalid or ambiguous deploy mutation step' }
+        }
+        $mutation = $step
+      }
+      if ($null -eq $mutation) {
+        if ($job.conclusion -ceq 'success') { return @{ reason = 'deploy mutation step missing' } }
+        $outcome += ' (mutation not observed)'
+        $blockedMutation = $true
+      } elseif ($mutation.conclusion -ceq 'skipped') {
+        if ($job.conclusion -ceq 'success') { $outcome = 'no deploy needed (mutation step skipped)' }
+        else {
+          $outcome += ' (mutation step skipped)'
+          $blockedMutation = $true
+        }
+      } else {
+        $observedDeploy = $true
+        if ($mutation.conclusion -cne 'success' -and $mutation.conclusion -cne $job.conclusion) {
+          $outcome = "$($mutation.conclusion) (mutation step; job $($job.conclusion))"
+        }
+      }
+    }
+    $envJobs[$job.name] = "[$($job.name)](https://github.com/$Repo/actions/runs/$RunId/job/$($job.id)): $outcome"
+  }
+  if (-not $observedDeploy -and $envJobs.Count -ne 2) { return @{ reason = 'deploy jobs missing' } }
+  $rendered = foreach ($name in $mutationSteps.Keys) {
+    if ($envJobs.ContainsKey($name)) { $envJobs[$name] } else { "$name unknown (job missing)" }
+  }
+  return @{ observed = $observedDeploy; blockedMutation = $blockedMutation; rendered = $rendered -join '; ' }
+}
+
 function Get-DigestDeployText {
   # Landing preflight's staging authority is not a two-environment report.
   # Read the same native run and job evidence without invoking landing.
@@ -125,82 +237,52 @@ function Get-DigestDeployText {
     $previousRun = $run.databaseId
   }
 
+  $priorAttemptReads = 0
   foreach ($run in $runs) {
     $runId = $run.databaseId
-    $attempt = $run.attempt
     $runUrl = "https://github.com/$Repo/actions/runs/$runId"
-    $runLink = "[run $runId attempt $attempt]($runUrl/attempts/$attempt)"
-    if ($run.status -cin $inFlight) {
-      $newer.Add("$runLink in flight")
-      continue
-    }
-    if ($run.conclusion -isnot [string] -or $run.conclusion -cnotin $terminal) {
-      return "unknown (invalid workflow conclusion for $runLink)"
-    }
-
-    $response = Invoke-DigestGhJson @(
-      'api',"/repos/$Repo/actions/runs/$runId/attempts/$attempt/jobs?per_page=100",
-      '-H','Accept: application/vnd.github+json'
-    )
-    if ($response.reason) { return "unknown (deploy job list $($response.reason) for $runLink)" }
-    $inventory = $response.value
-    if ($inventory -isnot [Collections.IDictionary] -or -not (Test-DigestInteger $inventory.total_count 0) -or
-        $inventory.jobs -isnot [array] -or $inventory.total_count -ne $inventory.jobs.Count -or
-        $inventory.total_count -gt 100) {
-      return "unknown (incomplete deploy job list for $runLink)"
-    }
-    $envJobs = @{}
-    $jobIds = [Collections.Generic.HashSet[long]]::new()
-    $executionCount = 0
-    foreach ($job in $inventory.jobs) {
-      if ($job -isnot [Collections.IDictionary] -or $job.name -isnot [string] -or [string]::IsNullOrWhiteSpace($job.name)) {
-        return "unknown (invalid deploy job list for $runLink)"
-      }
-      if ($job.name -cnotin @('Deploy Staging','Deploy Production')) { continue }
-      if ($envJobs.ContainsKey($job.name) -or -not (Test-DigestInteger $job.id) -or -not $jobIds.Add($job.id) -or
-          -not (Test-DigestInteger $job.run_id) -or $job.run_id -ne $runId -or
-          -not (Test-DigestInteger $job.run_attempt) -or $job.run_attempt -ne $attempt -or
-          $job.head_sha -isnot [string] -or $job.head_sha -cne $run.headSha -or
-          $job.status -isnot [string] -or $job.status -cne 'completed' -or
-          $job.conclusion -isnot [string] -or $job.conclusion -cnotin $terminal -or
-          $job.steps -isnot [array] -or
-          ($job.conclusion -ceq 'success' -and $job.steps.Count -eq 0) -or
-          ($job.conclusion -ceq 'skipped' -and $job.steps.Count -ne 0)) {
-        return "unknown (invalid or ambiguous deploy job evidence for $runLink)"
-      }
-      $envJobs[$job.name] = $job
-      if ($job.steps.Count -gt 0) {
-        foreach ($step in $job.steps) {
-          if ($step -isnot [Collections.IDictionary] -or $step.name -isnot [string] -or
-              [string]::IsNullOrWhiteSpace($step.name)) {
-            return "unknown (invalid deploy step evidence for $runLink)"
-          }
+    for ($attempt = $run.attempt; $attempt -ge 1; $attempt--) {
+      $runLink = "[run $runId attempt $attempt]($runUrl/attempts/$attempt)"
+      $conclusion = $run.conclusion
+      if ($attempt -lt $run.attempt) {
+        if ($priorAttemptReads -eq 4) { return "unknown (prior deploy attempt lookback exceeded at $runLink)" }
+        $priorAttemptReads++
+        $response = Invoke-DigestGhJson @('api',"/repos/$Repo/actions/runs/$runId/attempts/$attempt")
+        if ($response.reason) { return "unknown (prior deploy attempt $($response.reason) for $runLink)" }
+        $previous = $response.value
+        if ($previous -isnot [Collections.IDictionary] -or
+            -not (Test-DigestInteger $previous.id) -or $previous.id -ne $runId -or
+            -not (Test-DigestInteger $previous.run_attempt) -or $previous.run_attempt -ne $attempt -or
+            $previous.head_branch -isnot [string] -or $previous.head_branch -cne 'main' -or
+            $previous.head_sha -isnot [string] -or $previous.head_sha -cne $run.headSha -or
+            $previous.status -isnot [string] -or $previous.status -cne 'completed') {
+          return "unknown (invalid prior deploy attempt identity for $runLink)"
         }
-        $executionCount++
+        $conclusion = $previous.conclusion
+      } elseif ($run.status -cin $inFlight) {
+        $newer.Add("$runLink in flight")
+        continue
       }
-    }
-    if ($executionCount -eq 0) {
-      if ($envJobs.Count -ne 2) { return "unknown (deploy jobs missing for $runLink)" }
-      if ($run.conclusion -ceq 'success' -and $envJobs['Deploy Staging'].conclusion -ceq 'skipped' -and
-          $envJobs['Deploy Production'].conclusion -ceq 'skipped') {
-        $newer.Add("$runLink no deploy needed (both deploy jobs skipped)")
-      } else {
-        $newer.Add("$runLink no deploy jobs executed (workflow $($run.conclusion))")
+      if ($conclusion -isnot [string] -or $conclusion -cnotin $terminal) {
+        return "unknown (invalid workflow conclusion for $runLink)"
       }
-      continue
+      $jobs = Get-DigestDeployJobs $runId $attempt $run.headSha $terminal
+      if ($jobs.reason) { return "unknown ($($jobs.reason) for $runLink)" }
+      if (-not $jobs.observed) {
+        if ($jobs.blockedMutation) {
+          $newer.Add("$runLink no deploy mutation observed ($($jobs.rendered))")
+        } elseif ($conclusion -ceq 'success') {
+          $newer.Add("$runLink no deploy needed (both mutations skipped)")
+        } else {
+          $newer.Add("$runLink no deploy jobs executed (workflow $conclusion)")
+        }
+        continue
+      }
+      # Jobs expose the workflow head, not the release ref resolved by the workflow.
+      $text = "$runLink (workflow head $($run.headSha); deployed commit unknown): $($jobs.rendered)"
+      if ($newer.Count) { $text += "; newer: $($newer -join ', ')" }
+      return $text
     }
-
-    $jobs = foreach ($name in 'Deploy Staging','Deploy Production') {
-      $job = $envJobs[$name]
-      if ($null -eq $job) { "$name unknown (job missing)"; continue }
-      $outcome = if ($job.steps.Count -eq 0 -and $job.conclusion -cne 'skipped') {
-        "$($job.conclusion) before execution"
-      } else { $job.conclusion }
-      "[$name]($runUrl/job/$($job.id)): $outcome"
-    }
-    $text = "$runLink (workflow head $($run.headSha)): $($jobs -join '; ')"
-    if ($newer.Count) { $text += "; newer: $($newer -join ', ')" }
-    return $text
   }
   return "unknown (no completed executed deploy in the last $($runs.Count) main runs); $($newer -join ', ')"
 }
