@@ -738,7 +738,7 @@ function Read-ExactHeadReviewHistory(
     $stream = [IO.FileStream]::new($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 65536, [IO.FileOptions]::SequentialScan)
     try {
       $audit.bytes = [int64]$stream.Length
-      if ($stream.Length -gt $MaxBytes) {
+      if ($audit.bytes -gt $MaxBytes) {
         $audit.pathStatus = "oversize"
         $audit.truncated = $true
         return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_TRUNCATED" }
