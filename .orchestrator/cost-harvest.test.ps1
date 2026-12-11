@@ -52,7 +52,9 @@ function Get-Latest {
 }
 
 # --- 1. extracts cost, duration, turns, model from a result record ----------
-New-Transcript -Name "lane-03-6072-opus5-high-ready-gate-repair.jsonl" -Usd 4.07 -DurationMs 498000 -Turns 52 | Out-Null
+$sample = New-Transcript -Name "lane-03-6072-opus5-high-ready-gate-repair.jsonl" -Usd 4.07 -DurationMs 498000 -Turns 52
+[IO.File]::SetLastWriteTimeUtc($sample, [datetime]::UtcNow.Date.AddDays(-2))
+$harvestStart = [datetime]::UtcNow
 & $harvestScript -TranscriptDir $testRoot -Ledger $ledger -Backfill | Out-Null
 
 $row = (Get-Latest)["lane-03-6072-opus5-high-ready-gate-repair.jsonl"]
@@ -62,6 +64,9 @@ Assert-True ($row.durationSec -eq 498) "duration_ms converted to seconds (got $(
 Assert-True ($row.numTurns -eq 52) "num_turns extracted (got $($row.numTurns))"
 Assert-True ($row.model -eq "claude-opus-5") "model read from init record (got $($row.model))"
 Assert-True ($row.costSource -eq "stream-json") "costSource tagged"
+$stampRow = Get-Content -LiteralPath $ledger | ConvertFrom-Json -DateKind String
+Assert-True ($stampRow.recordedAt -cmatch 'Z$' -and [datetimeoffset]$stampRow.recordedAt -ge $harvestStart -and [datetimeoffset]$stampRow.recordedAt -le [datetime]::UtcNow) "recordedAt is UTC harvest time even for backfilled transcripts"
+Assert-True ([datetimeoffset]$stampRow.ts -eq [IO.File]::GetLastWriteTimeUtc($sample)) "ts remains the original transcript time"
 Write-Output "PASS cost-harvest extracts cost/duration/turns/model"
 
 # --- 2. filename parsing: lane ordinal is not the issue number -------------

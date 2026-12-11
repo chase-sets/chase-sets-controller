@@ -69,8 +69,10 @@ exit 0
   @'
 
 function Get-LiveDispatchOwnership {
-  param($RuntimeRoot,$ContainerRoot,$TempRoot)
+  param($RuntimeRoot,$ContainerRoot,$TempRoot,$DeadlineMs,[switch]$IncludeAttachedProduct)
   if($RuntimeRoot -cne $PSScriptRoot -or $ContainerRoot -cne (Split-Path -Parent $PSScriptRoot) -or $TempRoot -cne [IO.Path]::GetTempPath()){throw 'unexpected census roots'}
+  if($DeadlineMs -ne (Get-DispatchFleetCensusDeadlineMs)){throw 'digest must use the shared fleet census deadline'}
+  if($IncludeAttachedProduct -ne ($repo -ieq 'chase-sets/chase-sets')){throw 'attached proof is required only for the product digest'}
   [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'census-calls'),"called`n")
   $fixture=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'census.json')|ConvertFrom-Json
   if($fixture.fail){throw 'synthetic census probe failure'}
@@ -118,7 +120,7 @@ function Get-LiveDispatchOwnership {
     [IO.File]::AppendAllText($ownershipLog,($receipt|ConvertTo-Json -Compress)+"`n")
   }
   $counts=[ordered]@{candidates=4;examined=4;active=4;inactive=0;legacyLiveOwners=0;lingeringAttempts=0;rejected=0;probeFailures=0;truncated=0}
-  $census=[ordered]@{activeLanes=@(1..4|ForEach-Object{@{lane="live-$_"}});health=@{status='ok';counts=$counts;diagnostics=@()}}
+  $census=[ordered]@{activeLanes=@(1..4|ForEach-Object{@{lane="live-$_";launchId="00000000-0000-0000-0000-00000000000$_"}});health=@{status='ok';counts=$counts;diagnostics=@()}}
   function Assert-CensusDigest($Fixture,[string]$Expected,[bool]$Called=$true){
     ConvertTo-Json -InputObject $Fixture -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'census.json')
     $trace=Join-Path $root 'census-calls'
@@ -131,10 +133,17 @@ function Get-LiveDispatchOwnership {
     Assert-Digest (($after-$before) -eq [int]$Called) 'expected exactly one canonical ownership query when the reducer is present'
   }
   Assert-CensusDigest $census '4 active'
-  $savedLanes=$census.activeLanes
-  $census.activeLanes=@(@{lane='live-1'},@{lane='LIVE-1'},@{lane='live-3'},@{lane='live-4'})
-  Assert-CensusDigest $census 'unknown (ownership census incomplete)'
-  $census.activeLanes=$savedLanes
+  $readArgs.Repo='chase-sets/chase-sets'
+  Assert-CensusDigest $census '4 active'
+  $readArgs.Repo='synthetic/chase-sets'
+  $census.activeLanes[1].lane='live-1'
+  Assert-CensusDigest $census '4 active'
+  $savedId=$census.activeLanes[1].launchId
+  $census.activeLanes[1].launchId=$census.activeLanes[0].launchId
+  Assert-CensusDigest $census 'unknown (ownership census incomplete: duplicate launch identity)'
+  $census.activeLanes[1].launchId=$null
+  Assert-CensusDigest $census 'unknown (ownership census incomplete: invalid launch identity)'
+  $census.activeLanes[1].launchId=$savedId
   foreach($code in 'duplicate-live-ownership','future-unclassified-diagnostic') {
     $census.health.diagnostics=@(@{code=$code;lane='synthetic private lane';path='C:/synthetic/private'})
     $reason=if($code -ceq 'duplicate-live-ownership'){$code}else{'unclassified-diagnostic'}
@@ -178,6 +187,34 @@ function Get-LiveDispatchOwnership {
   )
   [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
   Assert-CostDigest 'USD 3.75 (token-derived estimate, token-derived upper bound)'
+  function New-ObservedCostRow($Name,$When,$Usd,$Bytes,$Source='stream-json',$Model='fixture-model') {
+    @{transcript=$Name;ts=$costYesterday;recordedAt=$When;usd=$Usd;bytes=$Bytes;costSource=$Source;model=$Model}
+  }
+  $observedCostRows=@(
+    (New-ObservedCostRow 'delta' $costYesterday 8 100),
+    (New-ObservedCostRow 'delta' $costToday 9 200),
+    (New-ObservedCostRow 'delta' $costToday 10 300),
+    (New-ObservedCostRow 'unpriced' $costYesterday $null 100),
+    (New-ObservedCostRow 'unpriced' $costToday 40 200),
+    (New-ObservedCostRow 'first-backfill' $costToday 70 300),
+    (New-ObservedCostRow 'repeat' $costYesterday 99 100),
+    (New-ObservedCostRow 'repeat' $costToday 99 100),
+    (New-ObservedCostRow 'repriced' $costYesterday 20 100),
+    (New-ObservedCostRow 'repriced' $costToday 30 100),
+    (New-ObservedCostRow 'correction' $costYesterday 20 100),
+    (New-ObservedCostRow 'correction' $costToday 19 200),
+    (New-ObservedCostRow 'source-switch' $costYesterday 9 100),
+    (New-ObservedCostRow 'source-switch' $costToday 40 200 'token-derived-short-exact'),
+    @{transcript='legacy-today';ts=$costToday;usd=3;costSource='stream-json'}
+  )
+  [IO.File]::WriteAllLines($costFixture,([string[]]@($observedCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))
+  Assert-CostDigest 'USD 5.00 (stream-reported; net newly recorded changes and legacy transcript-date amounts; some changes not provable)'
+  [IO.File]::WriteAllLines($costFixture,([string[]]@($observedCostRows[5]|ConvertTo-Json -Compress)))
+  Assert-CostDigest 'unknown (no comparable prior UTC-day cost baseline)'
+  $badObserved=New-ObservedCostRow 'invalid-clock' 'not-a-timestamp' 9 100
+  $badObserved.ts=$costToday
+  [IO.File]::WriteAllLines($costFixture,([string[]]@($badObserved|ConvertTo-Json -Compress)))
+  Assert-CostDigest 'unknown (malformed recorded cost timestamp)'
   $oldLine=@{transcript='old';ts=$costYesterday;usd=97;costSource='stream-json'}|ConvertTo-Json -Compress
   [IO.File]::WriteAllLines($costFixture,([string[]](@($oldLine)*5001)))
   [IO.File]::AppendAllLines($costFixture,([string[]]@($validCostRows|ForEach-Object{$_|ConvertTo-Json -Compress})))

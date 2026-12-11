@@ -540,6 +540,8 @@ if ($harvested.Count -gt 0) {
   $ledgerRoot = Split-Path -Parent ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Ledger))
   Invoke-WithOrchestrationLogLock -Root $ledgerRoot -Body {
     foreach ($row in $harvested) {
+      # Keep ts as transcript time for age/pricing consumers. Stamp actual recording under the writer lock.
+      $row | Add-Member -NotePropertyName recordedAt -NotePropertyValue ([datetime]::UtcNow.ToString("o", [Globalization.CultureInfo]::InvariantCulture))
       Add-Content -LiteralPath $Ledger -Encoding utf8 -Value ($row | ConvertTo-Json -Compress -Depth 4)
     }
   }

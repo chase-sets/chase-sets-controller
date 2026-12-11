@@ -318,7 +318,8 @@ function Get-DigestDeployText {
 function Get-DigestLaneText {
   try {
     . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
-    $census = Get-LiveDispatchOwnership -RuntimeRoot $PSScriptRoot -ContainerRoot (Split-Path -Parent $PSScriptRoot) -TempRoot ([IO.Path]::GetTempPath())
+    $census = Get-LiveDispatchOwnership -RuntimeRoot $PSScriptRoot -ContainerRoot (Split-Path -Parent $PSScriptRoot) -TempRoot ([IO.Path]::GetTempPath()) `
+      -DeadlineMs (Get-DispatchFleetCensusDeadlineMs) -IncludeAttachedProduct:($Repo -ieq 'chase-sets/chase-sets')
   } catch {
     return 'unknown (ownership census unavailable)'
   }
@@ -347,13 +348,43 @@ function Get-DigestLaneText {
   }
   if ($counts.candidates -ne $counts.examined -or $counts.examined -ne ($counts.active + $counts.inactive) -or
       $counts.active -ne $census.activeLanes.Count) { return $unknown }
-  $lanes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  # The reducer rejects duplicate worktrees; separate attached worktrees may share a basename.
+  $launches = [Collections.Generic.HashSet[guid]]::new()
   foreach ($owner in $census.activeLanes) {
-    if ($owner.lane -isnot [string] -or [string]::IsNullOrWhiteSpace($owner.lane) -or
-        -not $lanes.Add($owner.lane)) { return $unknown }
+    if ($owner.lane -isnot [string] -or [string]::IsNullOrWhiteSpace($owner.lane)) { return $unknown }
+    $launchId = [guid]::Empty
+    if ($owner.launchId -isnot [string] -or -not [guid]::TryParseExact($owner.launchId, 'D', [ref]$launchId) -or
+        $launchId -eq [guid]::Empty) { return 'unknown (ownership census incomplete: invalid launch identity)' }
+    if (-not $launches.Add($launchId)) { return 'unknown (ownership census incomplete: duplicate launch identity)' }
   }
   return "$($counts.active) active"
 }
+
+function ConvertFrom-DigestCostTimestamp($Value) {
+  $instant = [datetimeoffset]::MinValue
+  if ($Value -is [string] -and $Value -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$' -and
+      [datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$instant)) {
+    return $instant.UtcDateTime
+  }
+}
+
+function Get-DigestCostAmount($Value) {
+  if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [bigint]) {
+    $amount = [double]$Value
+    if ([double]::IsFinite($amount) -and $amount -ge 0) { return $amount }
+  }
+}
+
+function Test-DigestComparableCost($Prior, $Latest) {
+  if ($null -eq $Prior -or $Prior.costSource -cne $Latest.costSource -or
+      $Latest.model -isnot [string] -or [string]::IsNullOrWhiteSpace($Latest.model) -or $Prior.model -cne $Latest.model) { return $false }
+  foreach ($field in 'billedPriceEffectiveUtc', 'billedPriceInPerM', 'billedPriceOutPerM', 'pricingContextTier') {
+    if ($Prior.$field -cne $Latest.$field) { return $false }
+  }
+  return (($Prior.bytes -is [int] -or $Prior.bytes -is [long]) -and $Prior.bytes -gt 0 -and
+    ($Latest.bytes -is [int] -or $Latest.bytes -is [long]) -and $Latest.bytes -ge $Prior.bytes)
+}
+
 function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
   $maxTailBytes = 16MB
   $maxDayBytes = 8MB
@@ -381,11 +412,13 @@ function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
     $offset = [Array]::IndexOf($bytes, [byte]10) + 1
     if ($offset -eq $bytes.Length) { return 'unknown (no complete cost rows in bounded ledger tail)' }
   } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { $offset = 3 }
-  # Cost timestamps are transcript times, not append times. Older dates do not
-  # terminate the read: a backfill can supersede a current-day row.
+  # Legacy timestamps are transcript times. Older dates do not terminate the
+  # read: a backfill can supersede a current-day row.
   $utf8 = [Text.UTF8Encoding]::new($false, $true)
   $culture = [Globalization.CultureInfo]::InvariantCulture
   $latestByTranscript = @{}
+  $priorByTranscript = @{}
+  $recordedTranscripts = @{}
   $dayRows = 0
   $dayBytes = 0
   while ($offset -lt $bytes.Length) {
@@ -397,21 +430,32 @@ function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
       if ([string]::IsNullOrWhiteSpace($line)) { continue }
       $row = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -DateKind String -ErrorAction Stop
     } catch { return 'unknown (malformed cost history)' }
-    $instant = [datetimeoffset]::MinValue
-    $today = $row -is [System.Collections.IDictionary] -and $row.ts -is [string] -and
-      $row.ts -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$' -and
-      [datetimeoffset]::TryParse($row.ts, $culture, [Globalization.DateTimeStyles]::None, [ref]$instant) -and
-      $instant.UtcDateTime.Date -eq $UtcDay
+    if ($row -isnot [System.Collections.IDictionary]) { continue }
+    $recorded = $row.Contains('recordedAt')
+    $instant = ConvertFrom-DigestCostTimestamp $(if ($recorded) { $row.recordedAt } else { $row.ts })
+    if ($recorded -and $null -eq $instant) { return 'unknown (malformed recorded cost timestamp)' }
+    $today = $null -ne $instant -and $instant.Date -eq $UtcDay
     if ($today) {
       $dayRows++
       $dayBytes += $rowBytes
       if ($dayRows -gt $maxDayRows) { return 'unknown (UTC-day cost exceeds 5,000 rows)' }
       if ($dayBytes -gt $maxDayBytes) { return 'unknown (UTC-day cost exceeds 8 MiB)' }
     }
-    if ($row -isnot [System.Collections.IDictionary] -or $row.transcript -isnot [string] -or
-        [string]::IsNullOrWhiteSpace($row.transcript)) { continue }
-    if ($today) { $latestByTranscript[$row.transcript] = $row }
-    else { $latestByTranscript.Remove($row.transcript) }
+    if ($row.transcript -isnot [string] -or [string]::IsNullOrWhiteSpace($row.transcript)) { continue }
+    $key = $row.transcript
+    if ($recorded) {
+      # A backwards recording clock cannot establish a day boundary for this transcript.
+      if ($recordedTranscripts.ContainsKey($key) -and $instant -lt $recordedTranscripts[$key]) {
+        return 'unknown (nonmonotonic recorded cost timestamp)'
+      }
+      $recordedTranscripts[$key] = $instant
+      if ($instant -lt $UtcDay) { $priorByTranscript[$key] = $row }
+    } else {
+      # A legacy writer cannot prove its recording day or replace a dated baseline.
+      $priorByTranscript.Remove($key)
+    }
+    if ($today) { $latestByTranscript[$key] = $row }
+    else { $latestByTranscript.Remove($key) }
   }
 
   $sourceLabels = [ordered]@{
@@ -421,24 +465,46 @@ function Get-DigestRecordedCost([string]$Path, [datetime]$UtcDay) {
   }
   $usedSources = @{}
   $subtotal = 0.0
-  foreach ($row in $latestByTranscript.Values) {
+  $usedRecorded = $false
+  $usedLegacy = $false
+  $unprovable = $false
+  $unchanged = $false
+  foreach ($key in $latestByTranscript.Keys) {
+    $row = $latestByTranscript[$key]
     $source = $row.costSource
-    if ($source -isnot [string] -or $source -cnotin $sourceLabels.Keys) { continue }
-    $usd = $row.usd
-    if ($usd -isnot [int] -and $usd -isnot [long] -and $usd -isnot [double] -and
-        $usd -isnot [decimal] -and $usd -isnot [bigint]) { continue }
-    $amount = [double]$usd
-    if (-not [double]::IsFinite($amount) -or $amount -lt 0) { continue }
+    $amount = Get-DigestCostAmount $row.usd
+    if ($row.Contains('recordedAt')) {
+      $prior = $priorByTranscript[$key]
+      $baseline = Get-DigestCostAmount $prior.usd
+      if ($source -isnot [string] -or $source -cnotin $sourceLabels.Keys -or $null -eq $amount -or
+          $null -eq $baseline -or -not (Test-DigestComparableCost $prior $row) -or
+          $amount -lt $baseline -or ($amount -gt $baseline -and $row.bytes -le $prior.bytes)) {
+        $unprovable = $true
+        continue
+      }
+      if ($amount -eq $baseline) { $unchanged = $true; continue }
+      $amount -= $baseline
+      $usedRecorded = $true
+    } else {
+      if ($recordedTranscripts.ContainsKey($key)) { $unprovable = $true; continue }
+      if ($source -isnot [string] -or $source -cnotin $sourceLabels.Keys -or $null -eq $amount) { continue }
+      $usedLegacy = $true
+    }
     $subtotal += $amount
     $usedSources[$source] = $true
   }
   if ($usedSources.Count -eq 0) {
+    if ($unprovable) { return 'unknown (no comparable prior UTC-day cost baseline)' }
+    if ($unchanged) { return 'unknown (no new recorded cost for UTC day)' }
     if ($clipped) { return 'unknown (no valid UTC-day cost rows in bounded ledger tail)' }
     return 'unknown (no valid cost rows for UTC day)'
   }
   if (-not [double]::IsFinite($subtotal)) { return 'unknown (cost subtotal out of range)' }
   $labels = @($sourceLabels.Keys | Where-Object { $usedSources.ContainsKey($_) } | ForEach-Object { $sourceLabels[$_] })
-  $scope = if ($clipped) { '; bounded ledger tail' } else { '' }
+  $scope = if ($usedRecorded -and $usedLegacy) { '; net newly recorded changes and legacy transcript-date amounts' }
+    elseif ($usedRecorded) { '; net newly recorded changes' } else { '' }
+  if ($unprovable) { $scope += '; some changes not provable' }
+  if ($clipped) { $scope += '; bounded ledger tail' }
   return "USD $($subtotal.ToString('N2', $culture)) ($($labels -join ', ')$scope)"
 }
 $observedAt=[datetime]::UtcNow
