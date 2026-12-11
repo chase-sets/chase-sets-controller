@@ -1,6 +1,6 @@
 {
   "schemaVersion": "controller-ci-durations/v1",
-  "shardCount": 48,
+  "shardCount": 64,
   "records": [
     {
       "identity": "test:cleanup-orphan-worktree-dirs.test.ps1",

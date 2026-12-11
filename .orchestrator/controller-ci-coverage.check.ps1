@@ -1432,17 +1432,17 @@ $splitInventory=@($manifest.items|ForEach-Object{[pscustomobject]@{
 $expectedIdentities=@($manifest.items|ForEach-Object{
   $requiredIdentity=$_.identity;foreach($part in $_.parts){"$requiredIdentity#$($part.name)"}
 }|Sort-Object)
-foreach($count in 16..48){
+foreach($count in 16..64){
   Assert-Ci ((Get-CiShardCount @{shardCount=$count})-eq$count) 'supported coverage shard count refused'
   $splitTasks=New-CiAssignments $splitInventory '' $manifest -ShardCount $count
   Assert-Ci ((@($splitTasks.identity|Sort-Object)-join',')-ceq($expectedIdentities-join',')) 'shard count changed execution identity coverage'
   Assert-Ci (@($splitTasks|Where-Object{$_.shard-lt0-or$_.shard-ge$count}).Count-eq0) 'part assigned outside supported shard range'
 }
-foreach($badCount in @(15,49)){
+foreach($badCount in @(15,65)){
   Refuses-Coverage {Get-CiShardCount @{shardCount=$badCount}}
   Refuses-Coverage {New-CiAssignments $splitInventory '' $manifest -ShardCount $badCount}
 }
-Write-Output 'PASS full manifest execution coverage preserved at every shard count 16..48; 15/49 refused'
+Write-Output 'PASS full manifest execution coverage preserved at every shard count 16..64; 15/65 refused'
 
 & {
   . (Join-Path $PSScriptRoot 'interrupted-integration-test-support.ps1')
