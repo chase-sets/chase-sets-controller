@@ -23,6 +23,66 @@ $newTestPins=@{
 $conservationRetirements=@{
   # #239: dispatch-lane refuses row 6 before routing; capacity-continuation now asserts that refusal for these row-6 plans.
   'dispatch-routing-data.test.ps1'=@(
+    # Explicit selections no longer flip. Retire only the exact superseded fixture nodes;
+    # sourceConservation binds the slot-based replacements and the explicit route controls.
+    'CommandAst:Plan @{Harness=$from;Model=$model;Effort=''high'';Placement=$(if($from -ceq ''codex''){''provisional''}else{''override-Todd''});Row=$row}'
+    'CommandAst:Assert-True ($null -ne (Plan $explicit).capacityFlip) ''complete Sol-only history admits its policy slot'''
+    @('BinaryExpressionAst:$null -ne (Plan $explicit).capacityFlip') * 4
+    @('CommandAst:Plan $explicit') * 14
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') ''duplicate identity members cannot erase an author'''
+    @('BinaryExpressionAst:(Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN''') * 8
+    @('CommandAst:Assert-True ($null -ne (Plan $explicit).capacityFlip) ''valid attributed history does not exclude the row policy slot''') * 2
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') ''unattributed model-bearing completion remains unknown'''
+    'CommandAst:Assert-True ($null -ne (Plan $explicit).capacityFlip) "no-patch reviewer remains eligible $schema indirect=$indirect"'
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') "invalid patch author refuses $schema"'
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') "missing patch author refuses $schema"'
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') "nonboolean patch flag refuses $schema"'
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') ''unknown/partial/ambiguous history skips'''
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') ''malformed complete ledger refuses'''
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''REVIEWER_HISTORY_UNKNOWN'') ''missing complete ledger refuses'''
+    'CommandAst:Assert-True ((Plan $explicit).capacityFlipSkip -ceq ''SLOT_NOT_ADMITTED'') ''target fall-through is not a flip'''
+    'BinaryExpressionAst:(Plan $explicit).capacityFlipSkip -ceq ''SLOT_NOT_ADMITTED'''
+    'CommandAst:Assert-True ($p.harness -ceq ''claude'' -and $p.routing.effort -ceq ''medium'') ''ordinary explicit and automatic flip'''
+    'CommandAst:Assert-True ($p.harness -ceq ''codex'' -and $null -eq $p.capacityFlip -and $null -ne $p.capacityShadowFlip) ''both paths shadow inert'''
+    'BinaryExpressionAst:$p.harness -ceq ''codex'' -and $null -eq $p.capacityFlip -and $null -ne $p.capacityShadowFlip'
+    'CommandAst:Assert-True ($p.harness -ceq ''claude'') ''standing Todd placement is not per-artifact override'''
+    'CommandAst:Plan $args'
+    'HashtableAst:@{Harness=''claude'';Model=''claude-opus-5-5'';Effort=''medium'';Placement=''override-Todd''}'
+    'CommandAst:Plan $args11'
+    @('CommandAst:Plan ($astra+@{Row=$row})') * 2
+    @('BinaryExpressionAst:$astra+@{Row=$row}') * 2
+    'BinaryExpressionAst:$astra+@{Row=$row;LaneRole=$role;Issue=900042}'
+    'HashtableAst:@{LaneRole=''review'';Row=11;Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional'';Issue=$issue}'
+    'HashtableAst:@{LaneRole=''planning'';Row=8;Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional'';Issue=$issue}'
+    'CommandAst:Assert-True ((Plan @{LaneRole=''planning'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue}).routing.effort -ceq ''xhigh'') ''planning uses row 7 Opus xhigh'''
+    'BinaryExpressionAst:(Plan @{LaneRole=''planning'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue}).routing.effort -ceq ''xhigh'''
+    'CommandAst:Plan @{LaneRole=''planning'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue}'
+    'HashtableAst:@{LaneRole=''planning'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue}'
+    'CommandAst:Assert-True ((Plan @{LaneRole=''review'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue;ReviewArtifact=''code''}).routing.effort -ceq ''xhigh'') ''review uses row 7 Opus xhigh'''
+    'BinaryExpressionAst:(Plan @{LaneRole=''review'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue;ReviewArtifact=''code''}).routing.effort -ceq ''xhigh'''
+    'CommandAst:Plan @{LaneRole=''review'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue;ReviewArtifact=''code''}'
+    'HashtableAst:@{LaneRole=''review'';Row=7;Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd'';Issue=$issue;ReviewArtifact=''code''}'
+    'HashtableAst:@{Model=''gpt-6-astra'';Effort=''high'';Placement=''override-Todd''}'
+    'CommandAst:Assert-True ($null -ne (Plan ($astra+@{Row=8})).capacityFlip) ''valid attributed history does not exclude the row policy slot'''
+    'BinaryExpressionAst:$null -ne (Plan ($astra+@{Row=8})).capacityFlip'
+    'CommandAst:Plan ($astra+@{Row=8})'
+    'BinaryExpressionAst:$astra+@{Row=8}'
+    'HashtableAst:@{Row=8}'
+    'CommandAst:Assert-True ($null -ne (Plan ($astra+@{Row=$row})).capacityFlip) "row $row from Astra flips to its own Claude slot"'
+    'BinaryExpressionAst:$null -ne (Plan ($astra+@{Row=$row})).capacityFlip'
+    'CommandAst:Assert-True ($null -ne (Plan @{Harness=''claude'';Model=''claude-opus-5-5'';Effort=''medium'';Placement=''override-Todd'';Row=3}).capacityFlip) ''toward Codex row 3 flips to its own Codex slot'''
+    @('BinaryExpressionAst:$null -ne (Plan @{Harness=''claude'';Model=''claude-opus-5-5'';Effort=''medium'';Placement=''override-Todd'';Row=3}).capacityFlip') * 2
+    @('CommandAst:Plan @{Harness=''claude'';Model=''claude-opus-5-5'';Effort=''medium'';Placement=''override-Todd'';Row=3}') * 2
+    @('HashtableAst:@{Harness=''claude'';Model=''claude-opus-5-5'';Effort=''medium'';Placement=''override-Todd'';Row=3}') * 2
+    'CommandAst:Assert-True ($null -ne (Plan @{Harness=''claude'';Model=''claude-opus-5-5'';Effort=''medium'';Placement=''override-Todd'';Row=3}).capacityFlip) ''valid attributed history does not exclude the row policy slot'''
+    'CommandAst:Plan @{Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional''}'
+    'HashtableAst:@{Model=''gpt-6.1-sol'';Effort=''high'';Placement=''provisional''}'
+    ('CommandAst:Assert-True ($p.harness -ceq ''claude'' -and $p.routing.model -ceq ''claude-opus-5-5'' -and' + "`n" +
+      '        $p.routing.effort -ceq ''medium'' -and $p.capacityForecastStatus -ceq ''in-force'' -and $p.capacityFlip.row -eq 4) ''capacity active applies own row effort to ordinary explicit route''')
+    'BinaryExpressionAst:$p.harness -ceq ''claude'''
+    ('CommandAst:& $LauncherPath -Harness codex -Model gpt-6.1-sol -Effort high -Placement provisional -Row 4 -LaneRole implementation `' + "`n" +
+      '      -PromptFile $prompt -Worktree $repo -Label $label -ExecutablePath (Join-Path $PSHOME ''pwsh.exe'') `' + "`n" +
+      '      -TestRuntimeRoot $runtime -TestTempRoot $providerTemp -TestArgumentList @(''-NoProfile'',''-NonInteractive'',''-EncodedCommand'',$syntheticCommand)')
     'CommandAst:Assert-True ($null -ne (Plan ($astra+@{Row=6})).capacityFlip) ''valid attributed history does not exclude the row policy slot''',
     'BinaryExpressionAst:$null -ne (Plan ($astra+@{Row=6})).capacityFlip',
     'CommandAst:Plan ($astra+@{Row=6})',
@@ -261,7 +321,7 @@ $dispatchBaseline=(ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob'
 # no-write preparation, v3 capacity evidence and consumed forecast bytes.
 $dispatchReviewRetirement=@{
   baselineSha256='011bfa85488aaefa4c4c8b3f852fbf60490cdc15c063b71dfb194cb9bedd2a31'
-  replacementSha256='f77b9678c6aefb4d0116039efd592c6cb45a88adbb5b3447260ffc7493ac41d8'
+  replacementSha256='c4389575cfc539945fa89e73e27cf456d0833f1ef8ee09d1aab184f8fce2e4a1'
   helpers=@('function:Set-StrictForecast','function:Get-StrictInventory','function:New-StrictPrelog','function:Complete-StrictRecovery')
 }
 function Get-DispatchReviewBlock([string]$Source,[string]$Start,[string]$End) {
@@ -281,7 +341,7 @@ function Get-DispatchReviewRetirement([string]$Source,[string]$Baseline,$Binding
   }
   $retired=Get-DispatchAssertionCensus $old
   $bound=Get-DispatchAssertionCensus $replacement
-  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 37) 'review retirement/replacement assertion census changed'
+  Assert-Ci ($retired.all.Count -eq 47 -and $bound.all.Count -eq 40) 'review retirement/replacement assertion census changed'
   $oldKeys=Get-DispatchCoverageKeys $old
   $newKeys=Get-DispatchCoverageKeys $Source
   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -332,10 +392,10 @@ $dispatchAssertionMoves=[ordered]@{
   'CommandAst:Assert-True ((Get-Content -Raw -LiteralPath $claudeHelpOutput) -match "--disallowedTools") "installed Claude help confirms the supported disallowed-tools option"'=@('dispatch-lane-installed-claude.test.ps1','CLAUDE_HELP_FIXTURE: hosted option check missing --disallowedTools')
 }
 # The unscoped review block retains its 15 replacements, adds seven paced-route controls
-# and 15 product-review work-advice controls (#295).
+# and 15 product-review work-advice controls (#295), plus three explicit review controls.
 # #134 binds ranked, unavailable and published-PR repair selection, the strict
 # census budget and product-side issue/relaunch refusals in dispatch foundation.
-$dispatchAssertionParts=@{'unscoped'=154;'dispatch-foundation'=31;'refusal-foundation'=60;'refusal-harness'=149}
+$dispatchAssertionParts=@{'unscoped'=157;'dispatch-foundation'=31;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline
@@ -1425,17 +1485,19 @@ $routing=Get-SuiteRoutingNames (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat
 Assert-Ci ($routing.cases.Count-eq18-and$routing.mutants.Count-eq8-and$routing.capacityMutants.Count-eq36) 'baseline routing census drift'
 $path=Join-Path $PSScriptRoot 'dispatch-routing-data.test.ps1'
 $text=[IO.File]::ReadAllText($path).Replace("`r`n","`n")
+$candidateRouting=Get-SuiteRoutingNames $text
+Assert-Ci ($candidateRouting.capacityMutants.Count -eq 37 -and $candidateRouting.capacityMutants -ccontains 'explicit-guard-omitted') 'explicit routing mutant coverage drift'
 Refuses-Coverage {Assert-Conservation $manifest @{'dispatch-routing-data.test.ps1'=$text.Replace('Invoke-Case $name','') }}
 Refuses-Coverage {Assert-Conservation $manifest @{'dispatch-routing-data.test.ps1'=$text.Replace('Invoke-Case $name','Invoke-Case $name;Invoke-Case $name') }}
 Refuses-Coverage {Assert-Conservation $manifest @{'dispatch-routing-data.test.ps1'=$text.Replace('"case-$name"','"routing-mutant-$name"') }}
 Refuses-Coverage {Assert-Conservation $manifest @{'dispatch-routing-data.test.ps1'=$text.Replace('$exit-eq1-and','$exit-ne1-and') }}
 $savedRetirements=$conservationRetirements
 $conservationRetirements=@{}; Refuses-Coverage {Assert-Conservation $manifest}
-$conservationRetirements=@{'dispatch-routing-data.test.ps1'=@($savedRetirements['dispatch-routing-data.test.ps1'])+@('CommandAst:Plan ($astra+@{Row=8})')}; Refuses-Coverage {Assert-Conservation $manifest}
+$conservationRetirements=@{'dispatch-routing-data.test.ps1'=@($savedRetirements['dispatch-routing-data.test.ps1'])+@('CommandAst:Invoke-Case $name')}; Refuses-Coverage {Assert-Conservation $manifest}
 $conservationRetirements=$savedRetirements
-if($EvidenceDirectory){Write-CiJson @{baselineHead=$BaselineHead;baselineBlobs=$pins;routing=$routing;parts=@($manifest.items|Select-Object identity,ownership)
+if($EvidenceDirectory){Write-CiJson @{baselineHead=$BaselineHead;baselineBlobs=$pins;routing=$candidateRouting;parts=@($manifest.items|Select-Object identity,ownership)
   repeatedWitnesses='Mutant children run their original -Case without -Part. Landed per-part synthetic-witness checks cover each disjoint retained fixture set; setup and unchanged summary lines may repeat.'} (Join-Path $EvidenceDirectory 'source-coverage.json')}
-Write-Output 'PASS source conservation: pinned full blobs, 18 routing cases, 8 routing mutants, 36 capacity mutants, six board parts with required ten-item split, unchanged board/cleanup proof; dropped/duplicate/misowned/changed-predicate and missing/unused-retirement controls refused'
+Write-Output 'PASS source conservation: pinned full blobs, 18 routing cases, 8 routing mutants, 37 capacity mutants, six board parts with required ten-item split, unchanged board/cleanup proof; dropped/duplicate/misowned/changed-predicate and missing/unused-retirement controls refused'
 
 $splitInventory=@($manifest.items|ForEach-Object{[pscustomobject]@{
   identity=$_.identity;path=('.orchestrator/'+$_.identity.Substring(5));command='synthetic';arguments=@();restriction=$null}})

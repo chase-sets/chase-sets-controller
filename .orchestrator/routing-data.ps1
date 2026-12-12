@@ -872,11 +872,12 @@ function Resolve-CapacityRouting {
   if ($null -eq $inputForecast.forecast) { return $result }
   $f=$inputForecast.forecast;$result.capacityDecisionDigest=$f.decisionDigest
   $toward=$f.balance.toward;$steps=$f.balance.steps
-  # Toward Claude every off-toward row flips once steps >= 1 (Todd
+  # Toward Claude every off-toward policy slot can flip once steps >= 1 (Todd
   # 4388/6098327249); toward Codex the ordered prefix still bounds the first
   # `steps` rows. An already-on-toward selection is never flipped.
   if (-not $toward -or $steps -eq 0 -or $Selection.harness -ceq $toward) { return $result } # CAPACITY_GUARD_DIRECTION
   if ($toward -ceq 'codex' -and $Selection.row -notin @(@(3,13,10,4) | Select-Object -First $steps)) { return $result } # CAPACITY_GUARD_PREFIX
+  if ($Selection.slot -ceq 'explicit') { $result.capacityFlipSkip='EXPLICIT_SELECTION';return $result } # CAPACITY_GUARD_EXPLICIT
   try {
     $target=Resolve-RoutingSelection -Row $Selection.row -Harness $toward -StateRoot $StateRoot -LkgPath $LkgPath -NowUtc $NowUtc -ReadOnly
     $data=Get-RoutingData -StateRoot $StateRoot -LkgPath $LkgPath -NowUtc $NowUtc -ReadOnly

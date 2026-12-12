@@ -371,7 +371,8 @@ function Test-CapacityPolicy([string]$Milestone,[string]$Routing) {
   }
   Assert-Enforced ((Compact-Text $Routing).Contains('Codex [3,13,10,4]')) 'capacity Codex ordered prefix retained'
   Assert-Enforced (-not (Compact-Text $Routing).Contains('Claude [13,10,4,5]')) 'capacity Claude prefix superseded (#9282)'
-  Assert-Enforced ((Compact-Text $Routing).Contains('every lane a Claude model can admissibly take goes to Claude')) 'capacity toward-Claude rule'
+  Assert-Enforced ((Compact-Text $Routing).Contains('every unpinned lane a Claude model can admissibly take goes to Claude')) 'capacity toward-Claude rule'
+  Assert-Enforced ((Compact-Text $Routing).Contains('Forecast flips apply only to slot-based selections.')) 'explicit requests retain their route'
   Assert-Enforced ((Compact-Text $Routing).Contains('`modelLimits`, scope `Fable`, window `limit:2`')) 'Fable quota window comes from live provider data'
   Assert-Enforced ((Compact-Text $Routing).Contains('No blanket Sol/Opus exclusion')) 'capacity route-derived continuation replaces blanket exclusion'
   Assert-Enforced ((Compact-Text $Routing).Contains('Any lane routed off its slot records the reason in its dispatch row, the same for every model.')) 'off-slot reasons apply equally to every model'
@@ -383,6 +384,7 @@ Test-CapacityPolicy $milestoneText $routingSkill
 Assert-Mutant 'strict-prelog-ceremony-restored' {Test-CapacityPolicy ($milestoneText + ' prepared, prelogged, then launched') $routingSkill}
 Assert-Mutant 'five-concept-receipt-omitted' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('five-concept','strict-tuple'))}
 Assert-Mutant 'capacity-fresh-session-omitted' {Test-CapacityPolicy ([regex]::Replace($milestoneText,'fresh lane/session','same lane and session')) $routingSkill}
+Assert-Mutant 'capacity-explicit-flip-restored' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('Forecast flips apply only to slot-based selections.','Explicit selections can flip.'))}
 Assert-Mutant 'capacity-role-exemption-restored' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('lanes are eligible. Row 0, relaunches','lanes are eligible. Review/planning, row 0, relaunches'))}
 Assert-Mutant 'capacity-claude-prefix-restored' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('Codex [3,13,10,4]','Claude [13,10,4,5] and Codex [3,13,10,4]'))}
 Assert-Mutant 'capacity-fable-window-omitted' {Test-CapacityPolicy $milestoneText ($routingSkill.Replace('`modelLimits`, scope `Fable`, window `limit:2`','the Fable window'))}

@@ -247,6 +247,10 @@
           "weight": 1
         },
         {
+          "name": "capacity-mutant-explicit-guard-omitted",
+          "weight": 1
+        },
+        {
           "name": "capacity-mutant-non-prefix-flip",
           "weight": 1
         },
@@ -410,6 +414,7 @@
           "capacity-mutant-fable-row-restriction-restored",
           "capacity-mutant-third-model-authorship-restored",
           "capacity-mutant-override-omission",
+          "capacity-mutant-explicit-guard-omitted",
           "capacity-mutant-non-prefix-flip",
           "capacity-mutant-claude-prefix-restored",
           "capacity-mutant-ruled-placement-omitted",
@@ -843,10 +848,191 @@
         },
         {
           "offset": 118,
-          "remove": 0,
-          "original": [],
+          "remove": 1,
+          "original": [
+            "        $p=Plan @{Harness=$from;Model=$model;Effort='high';Placement=$(if($from -ceq 'codex'){'provisional'}else{'override-Todd'});Row=$row}"
+          ],
           "replacement": [
-            "        if($row -eq 6){Assert-BrowserRowRefused @{Harness=$from;Model=$model;Effort='high';Placement=$(if($from -ceq 'codex'){'provisional'}else{'override-Todd'});Row=$row} \"matrix $toward k=$k row=6 on=$onToward refuses before planning\";$count++;continue}"
+            "        if($row -eq 6){Assert-BrowserRowRefused @{Harness=$from;Model=$model;Effort='high';Placement=$(if($from -ceq 'codex'){'provisional'}else{'override-Todd'});Row=$row} \"matrix $toward k=$k row=6 on=$onToward refuses before planning\";$count++;continue}",
+            "        # Rows 1 and 2 have no Claude source slot; only an explicit request can start there on Claude.",
+            "        $p=if($from -ceq 'claude' -and $row -in @(1,2)){",
+            "          Plan @{Harness='claude';Model=$model;Effort='high';Placement='override-Todd';Row=$row}",
+            "        }else{Plan @{Harness=$from;Row=$row}}"
+          ]
+        },
+        {
+          "offset": 139,
+          "remove": 1,
+          "original": [
+            "      Write-History @($base);Assert-HistoryModels @('gpt-6.1-sol');Assert-True ($null -ne (Plan $explicit).capacityFlip) 'complete Sol-only history admits its policy slot'"
+          ],
+          "replacement": [
+            "      Write-History @($base);Assert-HistoryModels @('gpt-6.1-sol');Assert-True ($null -ne (Plan).capacityFlip) 'complete Sol-only history admits its policy slot'"
+          ]
+        },
+        {
+          "offset": 142,
+          "remove": 1,
+          "original": [
+            "      Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'duplicate identity members cannot erase an author'"
+          ],
+          "replacement": [
+            "      Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'duplicate identity members cannot erase an author'"
+          ]
+        },
+        {
+          "offset": 145,
+          "remove": 1,
+          "original": [
+            "      Assert-True ($null -ne (Plan $explicit).capacityFlip) 'valid attributed history does not exclude the row policy slot'"
+          ],
+          "replacement": [
+            "      Assert-True ($null -ne (Plan).capacityFlip) 'valid attributed history does not exclude the row policy slot'"
+          ]
+        },
+        {
+          "offset": 149,
+          "remove": 1,
+          "original": [
+            "        $args=if($toward -ceq 'claude'){$explicit}else{@{Harness='claude';Model='claude-opus-5-5';Effort='medium';Placement='override-Todd'}}"
+          ],
+          "replacement": [
+            "        $args=if($toward -ceq 'claude'){@{}}else{@{Harness='claude'}}"
+          ]
+        },
+        {
+          "offset": 171,
+          "remove": 1,
+          "original": [
+            "            Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'unattributed model-bearing completion remains unknown'"
+          ],
+          "replacement": [
+            "            Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'unattributed model-bearing completion remains unknown'"
+          ]
+        },
+        {
+          "offset": 175,
+          "remove": 1,
+          "original": [
+            "          Assert-True ($null -ne (Plan $explicit).capacityFlip) \"no-patch reviewer remains eligible $schema indirect=$indirect\""
+          ],
+          "replacement": [
+            "          Assert-True ($null -ne (Plan).capacityFlip) \"no-patch reviewer remains eligible $schema indirect=$indirect\""
+          ]
+        },
+        {
+          "offset": 178,
+          "remove": 1,
+          "original": [
+            "          Assert-True ($null -ne (Plan $explicit).capacityFlip) 'valid attributed history does not exclude the row policy slot'"
+          ],
+          "replacement": [
+            "          Assert-True ($null -ne (Plan).capacityFlip) 'valid attributed history does not exclude the row policy slot'"
+          ]
+        },
+        {
+          "offset": 181,
+          "remove": 1,
+          "original": [
+            "            Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') \"invalid patch author refuses $schema\""
+          ],
+          "replacement": [
+            "            Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') \"invalid patch author refuses $schema\""
+          ]
+        },
+        {
+          "offset": 184,
+          "remove": 1,
+          "original": [
+            "          Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') \"missing patch author refuses $schema\""
+          ],
+          "replacement": [
+            "          Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') \"missing patch author refuses $schema\""
+          ]
+        },
+        {
+          "offset": 186,
+          "remove": 1,
+          "original": [
+            "          Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') \"nonboolean patch flag refuses $schema\""
+          ],
+          "replacement": [
+            "          Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') \"nonboolean patch flag refuses $schema\""
+          ]
+        },
+        {
+          "offset": 194,
+          "remove": 1,
+          "original": [
+            "        Write-History @($base,$bad);Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'unknown/partial/ambiguous history skips'"
+          ],
+          "replacement": [
+            "        Write-History @($base,$bad);Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'unknown/partial/ambiguous history skips'"
+          ]
+        },
+        {
+          "offset": 197,
+          "remove": 1,
+          "original": [
+            "      Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'malformed complete ledger refuses'"
+          ],
+          "replacement": [
+            "      Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'malformed complete ledger refuses'"
+          ]
+        },
+        {
+          "offset": 199,
+          "remove": 1,
+          "original": [
+            "      Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'missing complete ledger refuses'"
+          ],
+          "replacement": [
+            "      Assert-True ((Plan).capacityFlipSkip -ceq 'REVIEWER_HISTORY_UNKNOWN') 'missing complete ledger refuses'"
+          ]
+        },
+        {
+          "offset": 202,
+          "remove": 1,
+          "original": [
+            "      Assert-True ((Plan $explicit).capacityFlipSkip -ceq 'SLOT_NOT_ADMITTED') 'target fall-through is not a flip'"
+          ],
+          "replacement": [
+            "      Assert-True ((Plan).capacityFlipSkip -ceq 'SLOT_NOT_ADMITTED') 'target fall-through is not a flip'"
+          ]
+        },
+        {
+          "offset": 209,
+          "remove": 1,
+          "original": [
+            "        $p=Plan $args;Assert-True ($p.harness -ceq 'claude' -and $p.routing.effort -ceq 'medium') 'ordinary explicit and automatic flip'"
+          ],
+          "replacement": [
+            "        $p=Plan $args",
+            "        if($automatic){",
+            "          Assert-True ($p.harness -ceq 'claude' -and $p.routing.effort -ceq 'medium') 'ordinary automatic route flips'",
+            "        }else{",
+            "          Assert-True ($p.harness -ceq 'codex' -and $p.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') 'explicit selection is evaluated but not flipped'",
+            "        }"
+          ]
+        },
+        {
+          "offset": 221,
+          "remove": 1,
+          "original": [
+            "        Assert-True ($p.harness -ceq 'codex' -and $null -eq $p.capacityFlip -and $null -ne $p.capacityShadowFlip) 'both paths shadow inert'"
+          ],
+          "replacement": [
+            "        Assert-True ($p.harness -ceq 'codex' -and $null -eq $p.capacityFlip -and ($null -ne $p.capacityShadowFlip) -eq $automatic) 'only automatic routes propose a shadow flip'"
+          ]
+        },
+        {
+          "offset": 225,
+          "remove": 1,
+          "original": [
+            "      Assert-True ($p.harness -ceq 'claude') 'standing Todd placement is not per-artifact override'"
+          ],
+          "replacement": [
+            "      Assert-True ($p.capacityForecastStatus -ceq 'in-force' -and $p.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') 'standing Todd placement is not per-artifact override'"
           ]
         },
         {
@@ -867,6 +1053,17 @@
             "      Refuses ($explicit + @{WatchdogRelaunchCount=1}) 'NEXT_WORK_RELAUNCH_UNBOUND'",
             "      $unbound=$explicit + @{ResumeOfLaunchId=[guid]::NewGuid().ToString()}",
             "      Assert-True ((Plan $unbound).capacityForecastStatus -ceq 'in-force') 'a bare prior launch ID did not earn an exemption'"
+          ]
+        },
+        {
+          "offset": 236,
+          "remove": 2,
+          "original": [
+            "        $args=$explicit.Clone();foreach($key in $extra.Keys){$args[$key]=$extra[$key]}",
+            "        $p=Plan $args"
+          ],
+          "replacement": [
+            "        $p=Plan $extra"
           ]
         },
         {
@@ -912,17 +1109,177 @@
           ]
         },
         {
-          "offset": 518,
+          "offset": 257,
+          "remove": 1,
+          "original": [
+            "      $p=Plan $explicit"
+          ],
+          "replacement": [
+            "      $p=Plan"
+          ]
+        },
+        {
+          "offset": 269,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      $wrongSkip=$record.PSObject.Copy();$wrongSkip.capacityFlip=$null;$wrongSkip.capacityFlipSkip='EXPLICIT_SELECTION'",
+            "      Assert-True (-not (Test-DispatchRoutingLedgerEvidence $wrongSkip)) 'only explicit routes can claim an explicit skip'"
+          ]
+        },
+        {
+          "offset": 303,
+          "remove": 1,
+          "original": [
+            "      $args11=$explicit.Clone();$args11.Row=11;$p11=Plan $args11"
+          ],
+          "replacement": [
+            "      $p11=Plan @{Row=11}"
+          ]
+        },
+        {
+          "offset": 336,
+          "remove": 1,
+          "original": [
+            "      $astra=@{Model='gpt-6-astra';Effort='high';Placement='override-Todd'}"
+          ],
+          "replacement": []
+        },
+        {
+          "offset": 338,
+          "remove": 1,
+          "original": [
+            "        $p=Plan ($astra+@{Row=$row})"
+          ],
+          "replacement": [
+            "        $p=Plan @{Row=$row}"
+          ]
+        },
+        {
+          "offset": 351,
+          "remove": 1,
+          "original": [
+            "            $request=$astra+@{Row=$row;LaneRole=$role;Issue=900042};if($role -ceq 'review'){$request.ReviewArtifact='code'}"
+          ],
+          "replacement": [
+            "            $request=@{Row=$row;LaneRole=$role;Issue=900042};if($role -ceq 'review'){$request.ReviewArtifact='code'}"
+          ]
+        },
+        {
+          "offset": 385,
           "remove": 2,
           "original": [
+            "      $review=@{LaneRole='review';Row=11;Model='gpt-6.1-sol';Effort='high';Placement='provisional';Issue=$issue}",
+            "      $planning=@{LaneRole='planning';Row=8;Model='gpt-6.1-sol';Effort='high';Placement='provisional';Issue=$issue}"
+          ],
+          "replacement": [
+            "      $review=@{LaneRole='review';Row=11;Issue=$issue}",
+            "      $planning=@{LaneRole='planning';Row=8;Issue=$issue}"
+          ]
+        },
+        {
+          "offset": 506,
+          "remove": 2,
+          "original": [
+            "      Assert-True ((Plan @{LaneRole='planning';Row=7;Model='gpt-6-astra';Effort='high';Placement='override-Todd';Issue=$issue}).routing.effort -ceq 'xhigh') 'planning uses row 7 Opus xhigh'",
+            "      Assert-True ((Plan @{LaneRole='review';Row=7;Model='gpt-6-astra';Effort='high';Placement='override-Todd';Issue=$issue;ReviewArtifact='code'}).routing.effort -ceq 'xhigh') 'review uses row 7 Opus xhigh'"
+          ],
+          "replacement": [
+            "      Assert-True ((Plan @{LaneRole='planning';Row=7;Issue=$issue}).routing.effort -ceq 'xhigh') 'planning uses row 7 Opus xhigh'",
+            "      Assert-True ((Plan @{LaneRole='review';Row=7;Issue=$issue;ReviewArtifact='code'}).routing.effort -ceq 'xhigh') 'review uses row 7 Opus xhigh'"
+          ]
+        },
+        {
+          "offset": 518,
+          "remove": 4,
+          "original": [
             "      Assert-True ($null -ne (Plan ($astra+@{Row=6})).capacityFlip) 'valid attributed history does not exclude the row policy slot'",
-            "      Assert-True ($null -ne (Plan @{Model='gpt-6.1-sol';Effort='high';Placement='provisional';Row=6}).capacityFlip) 'row 6 from Sol flips to its own Claude slot'"
+            "      Assert-True ($null -ne (Plan @{Model='gpt-6.1-sol';Effort='high';Placement='provisional';Row=6}).capacityFlip) 'row 6 from Sol flips to its own Claude slot'",
+            "      Assert-True ($null -ne (Plan ($astra+@{Row=8})).capacityFlip) 'valid attributed history does not exclude the row policy slot'",
+            "      foreach($row in @(9,11,12)) { Assert-True ($null -ne (Plan ($astra+@{Row=$row})).capacityFlip) \"row $row from Astra flips to its own Claude slot\" }"
           ],
           "replacement": [
             "      Assert-BrowserRowRefused ($astra+@{Row=6}) 'row 6 from Astra refuses before planning'",
             "      Assert-BrowserRowRefused @{Model='gpt-6.1-sol';Effort='high';Placement='provisional';Row=6} 'row 6 from Sol refuses before planning'",
-            "      Assert-True ($null -ne (Plan ($astra+@{Row=5})).capacityFlip) 'valid attributed history does not exclude the row policy slot'",
-            "      Assert-True ($null -ne (Plan @{Model='gpt-6.1-sol';Effort='high';Placement='provisional';Row=5}).capacityFlip) 'row 5 from Sol flips to its own Claude slot'"
+            "      Assert-True ($null -ne (Plan @{Row=5}).capacityFlip) 'row 5 from Sol flips to its own Claude slot'",
+            "      # Exercise Astra as a policy selection, not an explicit pin.",
+            "      foreach($row in @(5,8,9,11,12)) {",
+            "        $slots=$fixture.policy.rows[\"$row\"].slots",
+            "        $slot=if($slots.Contains('codex.primary')){'codex.primary'}else{'codex.fallback'}",
+            "        $slots[$slot].family='astra'",
+            "      }",
+            "      Write-State",
+            "      foreach($row in @(5,8,9,11,12)) {",
+            "        Assert-True ((Plan @{Row=$row}).capacityFlip.from.family -ceq 'astra') \"row $row from Astra flips to its own Claude slot\"",
+            "      }"
+          ]
+        },
+        {
+          "offset": 523,
+          "remove": 1,
+          "original": [
+            "      Assert-True ($null -ne (Plan @{Harness='claude';Model='claude-opus-5-5';Effort='medium';Placement='override-Todd';Row=3}).capacityFlip) 'toward Codex row 3 flips to its own Codex slot'"
+          ],
+          "replacement": [
+            "      Assert-True ($null -ne (Plan @{Harness='claude';Row=3}).capacityFlip) 'toward Codex row 3 flips to its own Codex slot'"
+          ]
+        },
+        {
+          "offset": 525,
+          "remove": 1,
+          "original": [
+            "      Assert-True ($null -ne (Plan @{Harness='claude';Model='claude-opus-5-5';Effort='medium';Placement='override-Todd';Row=3}).capacityFlip) 'valid attributed history does not exclude the row policy slot'"
+          ],
+          "replacement": [
+            "      Assert-True ($null -ne (Plan @{Harness='claude';Row=3}).capacityFlip) 'valid attributed history does not exclude the row policy slot'"
+          ]
+        },
+        {
+          "offset": 547,
+          "remove": 1,
+          "original": [
+            "    $p=Plan @{Model='gpt-6.1-sol';Effort='high';Placement='provisional'}"
+          ],
+          "replacement": [
+            "    $fixture.registry.families.astra.current='gpt-6.3-astra'",
+            "    $fixture.registry.models['gpt-6.3-astra']=$fixture.registry.models['gpt-6-astra']",
+            "    $fixture.registry.models.Remove('gpt-6-astra')",
+            "    Write-State",
+            "    $pinned=Plan @{Model='gpt-6.3-astra';Effort='high';Placement='override-Todd'}",
+            "    Assert-True ($pinned.harness -ceq 'codex' -and $pinned.routing.model -ceq 'gpt-6.3-astra' -and",
+            "      $pinned.routing.effort -ceq 'high' -and $pinned.routing.slot -ceq 'explicit' -and",
+            "      $null -eq $pinned.capacityFlip -and $pinned.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') `",
+            "      \"explicit Codex row 4 must stay pinned; got $($pinned.harness)/$($pinned.routing.model)/$($pinned.routing.effort) status=$($pinned.capacityForecastStatus) from=$($pinned.capacityFlip.from.slot)\"",
+            "    $claude=@{Harness='claude';Model='claude-opus-5-5';Effort='high';Placement='override-Todd'}",
+            "    $f=Copy-Forecast;$f.balance.toward='codex';Set-Forecast $f",
+            "    $reverse=Plan $claude",
+            "    Assert-True ($reverse.harness -ceq 'claude' -and $reverse.routing.model -ceq $claude.Model -and",
+            "      $reverse.routing.effort -ceq 'high' -and $reverse.routing.slot -ceq 'explicit' -and $null -eq $reverse.capacityFlip -and",
+            "      $reverse.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') 'explicit Claude stays pinned toward Codex'",
+            "    $f.balance.steps=3;Set-Forecast $f",
+            "    Assert-True ($null -eq (Plan $claude).capacityFlipSkip) 'outside the Codex prefix there is no flip to skip'",
+            "    Set-Forecast $validForecast",
+            "    $p=Plan @{Slot='codex.primary'}"
+          ]
+        },
+        {
+          "offset": 555,
+          "remove": 1,
+          "original": [
+            "        $p.routing.effort -ceq 'medium' -and $p.capacityForecastStatus -ceq 'in-force' -and $p.capacityFlip.row -eq 4) 'capacity active applies own row effort to ordinary explicit route'"
+          ],
+          "replacement": [
+            "        $p.routing.effort -ceq 'medium' -and $p.capacityForecastStatus -ceq 'in-force' -and $p.capacityFlip.row -eq 4) 'capacity active applies own row effort to unpinned slot'"
+          ]
+        },
+        {
+          "offset": 559,
+          "remove": 1,
+          "original": [
+            "    & $LauncherPath -Harness codex -Model gpt-6.1-sol -Effort high -Placement provisional -Row 4 -LaneRole implementation `"
+          ],
+          "replacement": [
+            "    & $LauncherPath -Harness codex -Row 4 -LaneRole implementation `"
           ]
         },
         {
@@ -941,6 +1298,14 @@
           "original": [],
           "replacement": [
             "      if(-not(Test-SuitePart $Part \"routing-mutant-$($m.name)\")){continue}"
+          ]
+        },
+        {
+          "offset": 706,
+          "remove": 0,
+          "original": [],
+          "replacement": [
+            "      @{name='explicit-guard-omitted';file='routing-data.ps1';case='capacity-active';old='if ($Selection.slot -ceq ''explicit'') { $result.capacityFlipSkip=''EXPLICIT_SELECTION'';return $result } # CAPACITY_GUARD_EXPLICIT';new=''},"
           ]
         },
         {
