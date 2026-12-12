@@ -10,6 +10,109 @@ function Get-IntegrationRoutingAuthority {
   catch { throw "INTEGRATION_ROUTING_DATA_REFUSED: $($_.Exception.Message)" }
 }
 
+function Get-DispatchStartLabelPrefix([string]$Stem, [string]$RequestIdentity) {
+  if ($Stem -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or $RequestIdentity -cnotmatch '\A[a-f0-9]{64}\z') {
+    throw 'DISPATCH_START_REQUEST_INVALID'
+  }
+  # Keep the whole request identity and leave room for an eight-digit nonce.
+  # Pre-spawn retries must still get distinct transcripts and routing rows.
+  "$($Stem.Substring(0,[Math]::Min($Stem.Length,27)))$RequestIdentity."
+}
+
+function Read-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Label, [string]$RequestIdentity, [string]$Worktree, [string]$Branch, [string]$Head) {
+  if ($Label -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\z' -or $RequestIdentity -cnotmatch '\A[a-f0-9]{64}\z') { return }
+  try {
+    $path = Join-Path $RuntimeRoot "watchdog-lane-$Label.json"
+    $info = [IO.FileInfo]::new($path)
+    if ([int]$info.Attributes -eq -1 -or ($info.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint))) { return }
+    $stream = [IO.File]::Open($path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+      $length = $stream.Length
+      if ($length -lt 1 -or $length -gt 65536) { return }
+      $bytes = [byte[]]::new($length)
+      $stream.ReadExactly($bytes)
+    } finally { $stream.Dispose() }
+    $spec = ConvertFrom-DispatchClosedJson ([Text.UTF8Encoding]::new($false,$true).GetString($bytes))
+    if ($spec -isnot [pscustomobject]) { return }
+    foreach ($field in @('schemaVersion','state','laneRole','label','branch','head','worktree','ownershipRecordPath','partialReportPath')) {
+      if ($spec.$field -isnot [string]) { return }
+    }
+    $launchId = $spec.launchId
+    if ($spec.schemaVersion -cnotin @('watchdog-lane/v2','watchdog-lane/v3','watchdog-lane/v4') -or
+        $spec.state -cnotin @('launching','running','exited') -or $spec.laneRole -cne 'implementation' -or
+        $spec.label -cne $Label -or $spec.branch -cne $Branch -or $spec.head -cne $Head -or
+        $launchId -isnot [string] -or $launchId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' -or
+        $launchId -ceq [guid]::Empty.ToString() -or
+        -not (Test-DispatchSameCanonicalPath $spec.worktree $Worktree) -or
+        -not (Test-DispatchJsonInteger $spec.launcherPid 1) -or -not (Test-DispatchUtcRoundTripIdentity $spec.launcherStartIdentity)) { return }
+    if ($spec.schemaVersion -ceq 'watchdog-lane/v3') {
+      Assert-IntegrationRequest $spec.integrationRequest
+      if ($spec.integrationRequest.requestIdentity -cne $RequestIdentity -or $spec.integrationRequest.label -cne $Label -or
+          $spec.integrationRequest.branch -cne $Branch -or $spec.integrationRequest.head -cne $Head -or
+          -not (Test-DispatchSameCanonicalPath $spec.integrationRequest.worktree $Worktree) -or
+          -not (Test-DispatchSameCanonicalPath $spec.integrationRequest.runtimeRoot $RuntimeRoot)) { return }
+    }
+    if ($spec.schemaVersion -ceq 'watchdog-lane/v4') {
+      $bound = ConvertFrom-DispatchClosedJson $spec.interruptedIntegration
+      if (-not (Test-DispatchInterruptedBindingShape $bound) -or (Get-RebaseRecordIdentity $bound) -cne $RequestIdentity -or
+          (Get-DispatchInterruptedBindingHead $bound) -cne $Head -or $bound.obligation.branch -cne $Branch -or
+          -not (Test-DispatchSameCanonicalPath $bound.obligation.worktree $Worktree)) { return }
+    }
+    $ownerPath = Join-Path $RuntimeRoot "dispatch-launch-$launchId.json"
+    $transcript = Join-Path $RuntimeRoot "$Label.jsonl"
+    if (-not (Test-DispatchSameCanonicalPath $spec.ownershipRecordPath $ownerPath) -or
+        -not (Test-DispatchSameCanonicalPath $spec.partialReportPath $transcript)) { return }
+    if ($spec.state -ceq 'launching') {
+      if ($null -ne $spec.childPid -or $null -ne $spec.childStartIdentity -or $null -ne $spec.exitCode) { return }
+    } elseif (-not (Test-DispatchJsonInteger $spec.childPid 1) -or -not (Test-DispatchUtcRoundTripIdentity $spec.childStartIdentity) -or
+        ($spec.state -ceq 'running' -and $null -ne $spec.exitCode) -or
+        ($spec.state -ceq 'exited' -and -not (Test-DispatchJsonInteger $spec.exitCode))) { return }
+    . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+    $terminal = Read-AgentPoolsTerminalEndEvidence $RuntimeRoot $launchId
+    $owner = $null
+    $ownerFile = [IO.FileInfo]::new($ownerPath)
+    if ([int]$ownerFile.Attributes -ne -1) {
+      if ($ownerFile.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) { return }
+      $owner = Get-ValidatedDispatchOwnershipRecord $ownerPath $RuntimeRoot ([IO.Path]::GetTempPath())
+      $ownerFile.Refresh()
+      if (-not $owner -and [int]$ownerFile.Attributes -ne -1) { return }
+      if ($owner -and ($owner.schemaVersion -notin @(4,5) -or $owner.state -cne 'started' -or
+          $owner.launchId -cne $launchId -or $owner.laneRole -cne 'implementation' -or $owner.label -cne $Label -or
+          $owner.branch -cne $Branch -or $owner.head -cne $Head -or $owner.launcherPid -ne $spec.launcherPid -or
+          $owner.launcherStartIdentity -cne $spec.launcherStartIdentity -or
+          -not (Test-DispatchSameCanonicalPath $owner.worktree $Worktree) -or
+          -not (Test-DispatchSameCanonicalPath $owner.transcriptPath $transcript) -or
+          ($owner.schemaVersion -eq 5) -ne ($spec.schemaVersion -ceq 'watchdog-lane/v4') -or
+          ($owner.schemaVersion -eq 5 -and $owner.interruptedIntegration -cne $spec.interruptedIntegration) -or
+          ($spec.state -cne 'launching' -and ($owner.childPid -ne $spec.childPid -or $owner.childStartIdentity -cne $spec.childStartIdentity)))) { return }
+    }
+    if ($terminal -and (
+        ($owner -and ($owner.childPid -ne $terminal.childPid -or $owner.childStartIdentity -cne $terminal.childStartIdentity)) -or
+        ($spec.state -cne 'launching' -and ($spec.childPid -ne $terminal.childPid -or $spec.childStartIdentity -cne $terminal.childStartIdentity)) -or
+        ($spec.state -ceq 'exited' -and $spec.exitCode -ne $terminal.exitCode))) { return }
+    if (-not ($owner -or $terminal)) { return }
+    [pscustomobject]@{label=$Label; launchId=$launchId; exitCode=$(if ($terminal) {$terminal.exitCode} elseif ($spec.state -ceq 'exited') {$spec.exitCode})}
+  } catch { return }
+}
+
+function Find-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Prefix, [string]$RequestIdentity, [string]$Worktree, [string]$Branch, [string]$Head) {
+  $found = $null
+  $seen = 0
+  try {
+    foreach ($path in [IO.Directory]::EnumerateFiles($RuntimeRoot, "watchdog-lane-$Prefix*.json")) {
+      $label = [IO.Path]::GetFileNameWithoutExtension($path).Substring('watchdog-lane-'.Length)
+      if ($label -cnotmatch ('\A' + [regex]::Escape($Prefix) + '[a-f0-9]{8}\z')) { continue }
+      if (++$seen -gt 32) { return [pscustomobject]@{ambiguous=$true} }
+      $evidence = Read-DispatchStartedWithoutAck $RuntimeRoot $label $RequestIdentity $Worktree $Branch $Head
+      if ($evidence) {
+        if ($found) { return [pscustomobject]@{ambiguous=$true} }
+        $found = $evidence
+      }
+    }
+  } catch { return [pscustomobject]@{ambiguous=$true} }
+  $found
+}
+
 function Assert-IntegrationRequest($Request) {
   $keys = @('schemaVersion','requestIdentity','repository','pr','landedPr','landedHead','head','newBase','branch','worktree','label','sourceIdentity','sourceHead','runtimeRoot','historyPath')
   foreach($key in @('schemaVersion','requestIdentity','repository','landedHead','head','newBase','branch','worktree','label','sourceIdentity','sourceHead','runtimeRoot','historyPath')) { if ($Request.$key -isnot [string]) { throw "INTEGRATION_REQUEST_INVALID: $key type" } }

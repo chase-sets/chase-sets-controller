@@ -456,6 +456,31 @@ exit 0
   Assert-True ($failedOne.targets[0].action-ceq'LAUNCH_FAILED'-and$failedTwo.targets[0].action-ceq'LAUNCH_FAILED'-and@(Get-Content $failedCalls).Count-eq2-and[IO.File]::ReadAllText($failedHistory)-ceq$failedHistoryBefore) 'failed integration launcher was logged as success or made retry unrecoverable'
   Remove-Item Env:SYNTHETIC_INTEGRATION_FAIL
 
+  $noAckStub=Join-Path $root 'dispatch-unacknowledged.ps1'
+  Write-SyntheticUnacknowledgedDispatchStub $noAckStub
+  try {
+    foreach($mode in @('zero','nonzero','retained-owner','pre-spawn','foreign-request','foreign-launch','foreign-owner')){
+      $noAckRuntime=Join-Path $root "no-ack-$mode"
+      New-Item -ItemType Directory -Path $noAckRuntime|Out-Null
+      $noAckHistory=Join-Path $noAckRuntime 'history.jsonl'
+      Write-SyntheticIntegrationEligibility $noAckHistory @($nodes[0])
+      $historyBefore=[IO.File]::ReadAllText($noAckHistory)
+      $env:SYNTHETIC_UNACKNOWLEDGED_MODE=$mode
+      $invokeArgs=@{LandedPr=1;LandedHead=$landedHead;HistoryPath=$noAckHistory;RuntimeRoot=$noAckRuntime;ContainerRoot=$root
+        Repository=$SyntheticIntegrationRepository;FixturePath=$failedPath;IntegrationAuthorityFixturePath=$authority;DispatchScript=$noAckStub;SynchronousDispatch=($mode -cne 'nonzero')}
+      $first=& $script @invokeArgs|ConvertFrom-Json -DateKind String
+      $second=& $script @invokeArgs|ConvertFrom-Json -DateKind String
+      $started=$mode -cin @('zero','nonzero','retained-owner')
+      $action=if($started){'STARTED_UNACKNOWLEDGED'}else{'LAUNCH_FAILED'}
+      $code=if($mode -ceq 'zero'){0}else{19}
+      $count=@(Get-Content (Join-Path $noAckRuntime 'unacknowledged-calls.txt')).Count
+      Assert-True ($first.targets[0].action -ceq $action -and $second.targets[0].action -ceq $action -and
+        $first.targets[0].exitCode -eq $code -and $null -ne $first.targets[0].exitCode -and
+        $count -eq $(if($started){1}else{2}) -and [IO.File]::ReadAllText($noAckHistory) -ceq $historyBefore) "unacknowledged integration $mode action=$($first.targets[0].action), second=$($second.targets[0].action), launch count=$count"
+    }
+  } finally { Remove-Item Env:SYNTHETIC_UNACKNOWLEDGED_MODE }
+  Write-Output 'PASS integration classifies exact unacknowledged starts without logging success or starting again'
+
   $consumerRepo=Join-Path $root 'synthetic-owed-repo';New-Item -ItemType Directory $consumerRepo|Out-Null;& git -C $consumerRepo init -q --initial-branch=main;& git -C $consumerRepo config user.name 'Synthetic Owed Test';& git -C $consumerRepo config user.email 'synthetic-owed@example.invalid'
   Set-Content (Join-Path $consumerRepo 'base.txt') 'base';& git -C $consumerRepo add base.txt;& git -C $consumerRepo commit -q -m base;& git -C $consumerRepo checkout -q -b synthetic/owed
   Set-Content (Join-Path $consumerRepo 'feature.txt') 'feature';& git -C $consumerRepo add feature.txt;& git -C $consumerRepo commit -q -m feature;$owedTarget=(& git -C $consumerRepo rev-parse HEAD).Trim()

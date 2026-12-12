@@ -452,7 +452,7 @@ function Invoke-ReaderInventory {
     # Immutable fixture priority-launch metadata, not a live owner snapshot.
     'lane-priority.test.ps1'=@(42)
     'invoke-fleet-exclusive-gate.test.ps1'=@(309,310)
-    'landed-integration-dispatch.test.ps1'=@(563)
+    'landed-integration-dispatch.test.ps1'=@(588)
     'interrupted-integration-test-support.ps1'=@(1014)
     'landed-integration-evidence-test-support.ps1'=@(245)
     'landed-integration-r3.test.ps1'=@(52)

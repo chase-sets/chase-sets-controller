@@ -628,10 +628,10 @@ try{
       Write-Output 'PASS 8186 terminal-sibling unresolved error survives sibling terminal success through expiry'
     }
     if('launch-status-observed'-in$run8186){
-      $n='AC8186-launch-status';$s=Seq-Stub $n $A.label @((Obs LAUNCH_PENDING),((Touch $n)+(Obs LAUNCH_FAILED)))
+      $n='AC8186-launch-status';$s=Seq-Stub $n $A.label @((Obs LAUNCH_PENDING),(Obs LAUNCH_FAILED),((Touch $n)+(Obs STARTED_UNACKNOWLEDGED)))
       $r=Batch @((Lane $A)) $n @('-ReducerScript',$s) $entry 30
       $statuses=@(Events $r OBSERVATION $A.label|ForEach-Object status)
-      Check ($r.exit-eq0-and$r.events[-1].reason-ceq'MEMBERSHIP_CHANGED'-and$r.events[-1].unresolvedReducerFailures-eq0-and($statuses-join',')-ceq'LAUNCH_PENDING,LAUNCH_FAILED'-and@(Events $r REDUCER_FAILURE).Count-eq0-and@(Events $r TRANSPORT_FAILURE).Count-eq0-and@($r.events|Where-Object relaunch -eq $true).Count-eq0) '8186 LAUNCH_PENDING/LAUNCH_FAILED are valid observations that keep the lane watched'
+      Check ($r.exit-eq0-and$r.events[-1].reason-ceq'MEMBERSHIP_CHANGED'-and$r.events[-1].unresolvedReducerFailures-eq0-and($statuses-join',')-ceq'LAUNCH_PENDING,LAUNCH_FAILED,STARTED_UNACKNOWLEDGED'-and@(Events $r REDUCER_FAILURE).Count-eq0-and@(Events $r TRANSPORT_FAILURE).Count-eq0-and@($r.events|Where-Object relaunch -eq $true).Count-eq0) '8186 launch statuses are valid observations that keep the lane watched'
       Cadence $r 1
       Write-Output 'PASS 8186 launch-status-observed'
     }

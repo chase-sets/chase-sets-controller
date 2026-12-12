@@ -1883,6 +1883,31 @@ while(-not(Test-Path -LiteralPath $Identity)){Start-Sleep -Milliseconds 50}
   $result=Invoke-Watchdog $ruledOld $ruledOld.spec.label
   Assert-True ($result.status-ceq'RETIRED_MODEL_REQUIRES_REDISPATCH'-and-not$result.relaunch) 'historical Todd placement lost predecessor refusal'
   if(-not $Part -or $Part -ceq 'watchdog-foundation') {
+    . (Join-Path $PSScriptRoot 'integration-dispatch-test-support.ps1')
+    $noAckStub=Join-Path $root 'dispatch-unacknowledged.ps1'
+    Write-SyntheticUnacknowledgedDispatchStub $noAckStub
+    try {
+      foreach($mode in @('zero','nonzero','retained-owner','pre-spawn','foreign-request','foreign-launch','foreign-owner')){
+        $item=New-Spec "no-ack-$mode"
+        $historyBefore=if(Test-Path $history){[IO.File]::ReadAllText($history)}else{''}
+        $callFile=Join-Path $runtime 'unacknowledged-calls.txt'
+        [IO.File]::Delete($callFile)
+        $env:SYNTHETIC_UNACKNOWLEDGED_MODE=$mode
+        $invokeArgs=@{Label=$item.spec.label;RuntimeRoot=$runtime;HistoryPath=$history;TranscriptPath=$item.partial
+          ObservationFixture=(New-Observation $item.spec.label);DispatchScript=$noAckStub;SynchronousDispatch=($mode -cne 'nonzero')}
+        $first=& $watchdog @invokeArgs|ConvertFrom-Json -DateKind String
+        $second=& $watchdog @invokeArgs|ConvertFrom-Json -DateKind String
+        $started=$mode -cin @('zero','nonzero','retained-owner')
+        $status=if($started){'STARTED_UNACKNOWLEDGED'}else{'LAUNCH_FAILED'}
+        $code=if($mode -ceq 'zero'){0}else{19}
+        $count=@(Get-Content -LiteralPath $callFile).Count
+        $historyAfter=if(Test-Path $history){[IO.File]::ReadAllText($history)}else{''}
+        Assert-True ($first.status -ceq $status -and $second.status -ceq $status -and
+          -not $first.relaunch -and -not $second.relaunch -and $first.exitCode -eq $code -and $null -ne $first.exitCode -and
+          $count -eq $(if($started){1}else{2}) -and $historyBefore -ceq $historyAfter) "unacknowledged watchdog $mode status=$($first.status), second=$($second.status), launch count=$count"
+      }
+    } finally { Remove-Item Env:SYNTHETIC_UNACKNOWLEDGED_MODE }
+    Write-Output 'PASS watchdog classifies exact unacknowledged starts without logging success or starting again'
     Test-SonnetCutover
     Test-ExplicitRoutingRelaunch
     $split = New-Spec 'synthetic-running-spec-split'

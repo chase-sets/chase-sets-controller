@@ -17,15 +17,18 @@ failure. Positive `unresolvedReducerFailures` is nonzero exit, not health or
 exit `MEMBERSHIP_CHANGED` at next boundary; wait before replacement. A canonical
 relaunch follows its replacement transcript; re-arm with new progress path.
 
-The reducer observes every role. `LIVE_SLOW`, `LAUNCH_PENDING`, `LAUNCH_FAILED`
-and `OWNERSHIP_UNKNOWN` keep observation active. A stopped, proven-dead planning,
-review or decision lane is `OBSERVATION_ONLY`, not vacancy/relaunch authority.
+The reducer observes every role. `LIVE_SLOW`, `LAUNCH_PENDING`, `LAUNCH_FAILED`,
+`STARTED_UNACKNOWLEDGED`, and `OWNERSHIP_UNKNOWN` keep observation active.
+A stopped, proven-dead planning, review or decision lane is `OBSERVATION_ONLY`,
+not vacancy/relaunch authority.
 Implementation mechanical death uses retained canonical launch provenance and
 same partial work. Missing/ambiguous/wrong-head dispatch bindings refuse rather
 than invent row/fallback. No account on source provider permits only the current
 qualified other-provider fallback. `NO_QUALIFIED_FALLBACK` and `HARNESS_CEILING`
-go to host diagnosis. A launch counts only after exact start/ownership ack;
-failed launch stays retryable without relaunch/attempt increments.
+go to host diagnosis. A recovery counts only after exact start/ownership ack.
+An exact start without that ack blocks redispatch of the same request but
+does not record a successful relaunch or close an obligation. A failed launch
+stays retryable without relaunch/attempt increments.
 
 Ownership schema-v4 (ordinary) and v5 (interrupted integration) retain launchId,
 label, canonical runtime/transcript and launcher/child creation identity. Only

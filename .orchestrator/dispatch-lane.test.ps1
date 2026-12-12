@@ -694,6 +694,7 @@ if ($State -ceq 'running' -or ($State -ceq 'exited' -and $env:SPEC_LOCK_MODE -ce
 } else { [IO.File]::Move($temporary,$watchdogSpecPath,$true) }
 '@
   $subject = New-AdmissionLauncherSubject 'running-spec-publication' ($source.Replace($move,"$inject`n"))
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1') -Destination $subject.ScriptRoot
   $heldChild = Join-Path $testRoot 'running-spec-child.ps1'
   @'
 [IO.File]::AppendAllText($env:SPEC_CHILD_ENTRY,"$PID`n")
@@ -775,6 +776,11 @@ exit $LASTEXITCODE
       Assert-True ($wrapper.WaitForExit(30000) -and $wrapper.ExitCode -eq 37) "$mode propagates the exact foreground child exit"
       $tail = Get-Content -LiteralPath $spec -Raw | ConvertFrom-Json -DateKind String
       $output = [IO.File]::ReadAllText($stdout) + [IO.File]::ReadAllText($stderr)
+      . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+      $terminal = Read-AgentPoolsTerminalEndEvidence $runtime $owner.launchId
+      Assert-True ($(if ($mode -ceq 'persistent') {
+        $terminal.childPid -eq $owner.childPid -and $terminal.childStartIdentity -ceq $owner.childStartIdentity -and $terminal.exitCode -eq 37
+      } else { $null -eq $terminal })) "$mode publishes exact terminal sidecar only for an unacknowledged started request, without an Agent Pools declaration"
       if ($mode -ceq 'persistent') {
         $terminalDenied = @(Get-Content -LiteralPath $denials | Where-Object { $_ -cmatch '^exited started 800700(05|20)$' })
         Assert-True ($tail.state -ceq 'launching' -and $terminalDenied.Count -eq 4 -and -not [IO.File]::Exists($ack) -and

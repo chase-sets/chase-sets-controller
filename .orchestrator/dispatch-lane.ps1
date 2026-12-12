@@ -1646,15 +1646,20 @@ try {
   $process.WaitForExit()
   $childExitCode = $process.ExitCode
   $observedChildExitCode = $childExitCode
+  $terminalSpecPublished = $false
   try {
     Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
+    $terminalSpecPublished = $true
   } catch {
     Write-Warning "WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited launch=$launchId" -WarningAction Continue
-    if (-not $runningSpecPublished -and $agentPoolsWork) {
-      try { Write-AgentPoolsTerminalEndEvidence $agentPoolsWork $startedRecord $childExitCode }
-      catch { Write-Warning "AgentPools terminal recovery evidence unavailable (launch $launchId)." -WarningAction Continue }
-    }
   } finally {
+    if (-not $runningSpecPublished -and (($ownershipRecord.state -ceq 'started' -and $StartRequestIdentity) -or
+        (-not $terminalSpecPublished -and $agentPoolsWork))) {
+      try {
+        . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+        Write-AgentPoolsTerminalEndEvidence $agentPoolsWork $startedRecord $childExitCode $runtimeRoot
+      } catch { Write-Warning "Dispatch terminal recovery evidence unavailable (launch $launchId)." -WarningAction Continue }
+    }
     if ($agentPoolsWork) {
       try { Complete-AgentPoolsLaneWork $agentPoolsWork }
       catch { Write-Warning "AgentPools terminal declaration failed (launch $launchId)." -WarningAction Continue }

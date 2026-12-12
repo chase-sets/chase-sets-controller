@@ -154,7 +154,7 @@ function Get-7962WatchdogDiagnostic($Run,[int]$SpecCount,[bool]$DispatchEntered)
       if(-not$line.StartsWith('{')){continue}
       try{$result=ConvertFrom-Json -InputObject $line -AsHashtable -Depth 12 -ErrorAction Stop}catch{continue}
       if($result.schemaVersion-cne'watchdog-observation-result/v1'){continue}
-      $status=if($result.status-cin@('NO_QUALIFIED_FALLBACK','OWNERSHIP_UNKNOWN','OBSERVATION_ONLY','LIVE_SLOW','TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','RETIRED_MODEL_REQUIRES_REDISPATCH','RESUME_REFUSED','ROUTING_PROVENANCE_REFUSED','DUPLICATE_SKIPPED','LAUNCH_FAILED','LAUNCH_PENDING','RELAUNCHED')){$result.status}else{'other'}
+      $status=if($result.status-cin@('NO_QUALIFIED_FALLBACK','OWNERSHIP_UNKNOWN','OBSERVATION_ONLY','LIVE_SLOW','TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','RETIRED_MODEL_REQUIRES_REDISPATCH','RESUME_REFUSED','ROUTING_PROVENANCE_REFUSED','DUPLICATE_SKIPPED','LAUNCH_FAILED','LAUNCH_PENDING','STARTED_UNACKNOWLEDGED','RELAUNCHED')){$result.status}else{'other'}
       $owner=if($result.ownerState-cin@('dead','live','reused','ambiguous')){$result.ownerState}else{'unavailable'}
       $descendant=if($result.descendantState-cin@('none','possible','ambiguous')){$result.descendantState}else{'unavailable'}
       break
@@ -639,4 +639,46 @@ exit 0
   }
   Write-Output "ARTIFACT 7962 retained native Git/bare remotes/process stdout/stderr/numeric exits: $caseRoot"
   if($nativeFailures.Count){throw "7962 native controls failed: $($nativeFailures-join' | ')"}
+}
+function Write-SyntheticUnacknowledgedDispatchStub([string]$Path) {
+  [IO.File]::WriteAllText($Path, @'
+param($Harness,$Model,$Effort,$Row,$Placement,$LaneRole,$PromptFile,$Worktree,$Label,$SemanticAttemptId,$WatchdogRelaunchCount,$ResumeOfLaunchId,$StartRequestIdentity,$StartAcknowledgementPath,$IntegrationTargetPath,$IntegrationAuthorityFixturePath)
+$runtime=Split-Path -Parent $StartAcknowledgementPath
+[IO.File]::AppendAllText((Join-Path $runtime 'unacknowledged-calls.txt'),"$Label`n")
+$mode=$env:SYNTHETIC_UNACKNOWLEDGED_MODE
+if($mode -ceq 'pre-spawn'){exit 19}
+$launchId=[guid]::NewGuid().ToString()
+$owner=Join-Path $runtime "dispatch-launch-$launchId.json"
+$target=if($IntegrationTargetPath){Get-Content -LiteralPath $IntegrationTargetPath -Raw|ConvertFrom-Json -DateKind String}
+$branch=if($target){$target.branch}else{'synthetic/branch'}
+$head=if($target){$target.head}else{'a'*40}
+$start=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+$spec=[ordered]@{
+  schemaVersion='watchdog-lane/v2';label=$Label;attemptId=$(if($SemanticAttemptId){$SemanticAttemptId}else{$Label})
+  relaunchCount=[long]$WatchdogRelaunchCount;resumeOfLaunchId=$ResumeOfLaunchId;harness=$Harness;model=$Model;effort=$Effort;row=[long]$Row;placement=$Placement;laneRole=$LaneRole
+  originalPromptPath=$PromptFile;partialReportPath=(Join-Path $runtime "$Label.jsonl");errorPath=(Join-Path $runtime "$Label.err.log")
+  worktree=$Worktree;branch=$branch;head=$head;launchId=$launchId;ownershipRecordPath=$owner;launcherPid=[long]$PID;launcherStartIdentity=$start
+  childPid=$null;childStartIdentity=$null;state='launching';exitCode=$null;updatedAt=[datetime]::UtcNow.ToString('o')
+}
+if($target){$spec.schemaVersion='watchdog-lane/v3';$spec.integrationRequest=$target}
+if($mode -ceq 'foreign-request'){
+  if($target){$spec.integrationRequest.requestIdentity='e'*64}else{$spec.label='foreign-label'}
+}
+if($mode -cin @('retained-owner','foreign-owner')){
+  $record=[ordered]@{
+    schemaVersion=4;launchId=$launchId;laneRole=$LaneRole;promptPath=(Join-Path $runtime "dispatch-heavy-verifier-$launchId.prompt.txt")
+    reviewIsolationRoot=$null;launcherPid=[long]$PID;launcherStartIdentity=$start;recordedAt=[datetime]::UtcNow.ToString('o')
+    state='started';childPid=1900000002;childStartIdentity='2026-12-04T20:00:01.0000000Z';worktree=$Worktree;lane=(Split-Path -Leaf $Worktree)
+    identityMode='branch';branch=$branch;head=$(if($mode -ceq 'foreign-owner'){'f'*40}else{$head});label=$Label;transcriptPath=$spec.partialReportPath
+  }
+  [IO.File]::WriteAllText($owner,($record|ConvertTo-Json -Compress))
+}
+$code=if($mode -ceq 'zero'){0}else{19}
+$terminalId=if($mode -ceq 'foreign-launch'){[guid]::NewGuid().ToString()}else{$launchId}
+[IO.File]::WriteAllText((Join-Path $runtime "watchdog-lane-$Label.json"),($spec|ConvertTo-Json -Depth 12 -Compress))
+if($mode -cne 'retained-owner'){
+  [IO.File]::WriteAllText((Join-Path $runtime "agentpools-lane-end-$launchId.receipt.terminal"),"agentpools-lane-terminal/v1 $terminalId 1900000002 2026-12-04T20:00:01.0000000Z $code`n")
+}
+exit $code
+'@)
 }

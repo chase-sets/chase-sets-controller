@@ -335,7 +335,7 @@ $dispatchAssertionMoves=[ordered]@{
 # and 15 product-review work-advice controls (#295).
 # #134 binds ranked, unavailable and published-PR repair selection, the strict
 # census budget and product-side issue/relaunch refusals in dispatch foundation.
-$dispatchAssertionParts=@{'unscoped'=153;'dispatch-foundation'=31;'refusal-foundation'=60;'refusal-harness'=149}
+$dispatchAssertionParts=@{'unscoped'=154;'dispatch-foundation'=31;'refusal-foundation'=60;'refusal-harness'=149}
 function Assert-DispatchAssertionCensus([string]$Source,[string]$Baseline) {
   $before=Get-DispatchAssertionCensus $Baseline;$after=Get-DispatchAssertionCensus $Source
   $retired=Get-DispatchReviewRetirement $Source $Baseline
@@ -1268,7 +1268,7 @@ $carrierBaselineBlobs=@{
 }
 $carrierOwnerCounts=@{
   rebase=@{'rebase-foundation'=23;'rebase-historical'=1;'rebase-ordinary-live'=1;'rebase-ordinary-retry'=1;'rebase-successor'=1;'rebase-publication'=1;'rebase-amend'=1}
-  watchdog=@{'watchdog-foundation'=169;'watchdog-capacity'=5;'watchdog-historical'=1;'watchdog-ordinary'=1;'watchdog-successor'=1;'watchdog-no-escalation'=25
+  watchdog=@{'watchdog-foundation'=170;'watchdog-capacity'=5;'watchdog-historical'=1;'watchdog-ordinary'=1;'watchdog-successor'=1;'watchdog-no-escalation'=25
     'watchdog-host-hold-cases'=52;'watchdog-host-hold-mutants'=12
     'watchdog-policy-ac'=12;'watchdog-policy-protected'=1;'watchdog-policy-consumed'=2;'watchdog-policy-unlinked'=6
     'watchdog-policy-authentication'=32;'watchdog-policy-scalars'=13;'watchdog-policy-joins'=7;'watchdog-policy-legacy'=1
@@ -1345,7 +1345,8 @@ foreach($leaf in $carrierBaselineBlobs.Keys){
       foreach($proof in @(
         'e16ac00ef311072c6b7ed72a4543b44e14c29fe6055823deb98d6d2891079dc8',
         '88ed76caa56ecd631f1d3b005ba3a3ec771b7c695c1f5f7d7e11d9ff11878bb7',
-        '82df54b2e333e07fe9cfcfeaf1225065fe7ac60700625fc33a69b0f9b5b329bb'
+        '82df54b2e333e07fe9cfcfeaf1225065fe7ac60700625fc33a69b0f9b5b329bb',
+        '7d06e4e59349e632bee0677b32456d8752d3e45fde8eb7b37e1167973c21ed5e'
       )){$expectedOwners["proof:$proof"]='watchdog-foundation'}
     }
     $owners=Get-HistoricalSuitePartOwners $suite $candidate

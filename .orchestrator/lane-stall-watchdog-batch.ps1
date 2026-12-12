@@ -84,7 +84,7 @@ function Observe($Lane,[string]$DetectedAt){
     try{$result=ConvertFrom-Json -InputObject $output -DateKind String -ErrorAction Stop}catch{throw 'RESULT_INVALID'}
     $statuses=@('LIVE_SLOW','TERMINAL_SUCCESS','TERMINAL_AUTHORITY_STOP','OWNERSHIP_UNKNOWN','OBSERVATION_ONLY','ROUTING_PROVENANCE_REFUSED',
       'RETIRED_MODEL_REQUIRES_REDISPATCH','RESUME_REFUSED','HARNESS_CEILING','NO_QUALIFIED_FALLBACK','DUPLICATE_SKIPPED',
-      'LAUNCH_PENDING','LAUNCH_FAILED','RELAUNCHED')
+      'LAUNCH_PENDING','LAUNCH_FAILED','STARTED_UNACKNOWLEDGED','RELAUNCHED')
     if($null-eq$result-or$result-is[array]-or$result-isnot[pscustomobject]){throw 'RESULT_INVALID'}
     # A claimed relaunch the batch cannot follow exactly is a shared failure, not a
     # lane diagnosis: a replacement may exist that nobody is watching.

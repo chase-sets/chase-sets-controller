@@ -90,11 +90,13 @@ function Get-AgentPoolsWorkKind([string]$Project) {
   throw 'AgentPools declaration project is invalid'
 }
 
-function Write-AgentPoolsTerminalEndEvidence($Work, $Owner, [int]$ExitCode) {
-  if (-not $Work.receipt) { return }
+function Write-AgentPoolsTerminalEndEvidence($Work, $Owner, [int]$ExitCode, [string]$RuntimeRoot) {
+  $receiptPath = if ($Work.receipt) { $Work.receipt.path }
+    elseif ($RuntimeRoot) { Join-Path $RuntimeRoot "agentpools-lane-end-$($Owner.launchId).receipt" }
+  if (-not $receiptPath) { return }
   # The wrapper has waited for this started child. Persist separately from
   # the spec that could not be replaced, before attempting end delivery.
-  $path = "$($Work.receipt.path).terminal"
+  $path = "$receiptPath.terminal"
   $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
   $bytes = [Text.Encoding]::ASCII.GetBytes("agentpools-lane-terminal/v1 $($Owner.launchId) $($Owner.childPid) $($Owner.childStartIdentity) $ExitCode`n")
   try {
