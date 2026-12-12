@@ -1279,6 +1279,64 @@ function New-TamperedTransport([string]$Transport, [hashtable]$Overrides) {
   return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($table | ConvertTo-Json -Compress -Depth 4)))
 }
 function Test-LauncherNonReentry {
+  $embedded = Join-Path $root 'embedded.cjs'
+  $activeNode = Join-Path $root 'active node'
+  $linkedNode = Join-Path $root 'linked node'
+  New-Item -ItemType Junction -Path $activeNode -Target (Split-Path $node) | Out-Null
+  New-Item -ItemType Directory -Path $linkedNode | Out-Null
+  New-Item -ItemType SymbolicLink -Path (Join-Path $linkedNode 'node.exe') -Target $node | Out-Null
+  [IO.File]::WriteAllText($embedded, @'
+const cp = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+process.execPath = path.join(__dirname, "pnpm.exe");
+process.argv = [process.execPath, "--filter", "@fixture/pkg", "exec", "vitest", "run"];
+// Supply a fixture machine installation without changing the host registry.
+const sync = cp.spawnSync;
+cp.spawnSync = (file, args, options) => {
+  if (args.at(-1)?.includes("GetEnvironmentVariable('NVM_SYMLINK', 'Machine')")) {
+    return { status: 0, stdout: process.env.FIXTURE_MACHINE_NODE };
+  }
+  return sync(file, args, options);
+};
+const spawn = cp.spawn;
+cp.spawn = (file, args, options) => {
+  fs.writeFileSync(process.env.SLOT_MARKER + ".launcher", file);
+  return spawn(file, args, options);
+};
+require(process.env.FIXTURE_PRELOAD);
+fs.writeFileSync(process.env.SLOT_MARKER, process.env.CHASE_SETS_HEAVY_SLOT_ID || "missing");
+'@)
+  $dispatchConfig = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{
+    schemaVersion = 1; guardPath = $guard; powershellPath = $pwsh; containerRoot = $container
+    worktree = $worktree; lane = $laneName; branch = 'codex/heavy-slot-fixture'; head = $fixtureHead
+  } | ConvertTo-Json -Compress)))
+  foreach ($case in @(
+    @{ name = 'attached'; machine = $activeNode; expected = (Join-Path $activeNode 'node.exe') },
+    @{ name = 'missing'; machine = (Join-Path $root 'missing') },
+    @{ name = 'linked'; machine = $linkedNode },
+    @{ name = 'untrusted-shell'; machine = $activeNode; shell = $node },
+    @{ name = 'non-node-shell'; machine = $activeNode; shell = $pwsh },
+    @{ name = 'dispatched'; shell = $node; config = $dispatchConfig; expected = $node }
+  )) {
+    $marker = Join-Path $root "embedded-$($case.name)"
+    $entry = Start-Fixture -Script $embedded -ExtraEnvironment @{
+      SLOT_MARKER = $marker; FIXTURE_PRELOAD = $preload; FIXTURE_MACHINE_NODE = $case.machine
+      NVM_SYMLINK = (Split-Path $node); npm_config_script_shell = $case.shell
+      CHASE_SETS_HEAVY_ADMISSION_CONFIG = $case.config
+    }
+    if ($case.expected) {
+      Complete-Fixture $entry 0 "embedded pnpm $($case.name)" | Out-Null
+      Assert-True ([IO.File]::ReadAllText("$marker.launcher") -ceq $case.expected -and
+        [IO.File]::ReadAllText($marker) -cmatch '^[a-f0-9]{32}$') 'exact launcher and admitted body'
+      Wait-Condition { -not (Test-Path -LiteralPath $lock) } 'embedded pnpm release' 1200
+    } else {
+      $result = Complete-Fixture $entry 73 "embedded pnpm $($case.name)"
+      Assert-True ($result.stderr -match 'pnpm.exe.*Node-hosted pnpm.*command body was not executed' -and
+        !(Test-Path $marker) -and !(Test-Path "$marker.launcher") -and !(Test-Path $lock)) 'refuse before holder or body'
+    }
+    Write-Output "PASS embedded pnpm $($case.name) exit=$($entry.Process.ExitCode)"
+  }
   # These claims arrive after startup, without an active preload. Direct
   # acquisition derives live identity; holder scrubbing prevents re-entry.
   $staleConfig = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{

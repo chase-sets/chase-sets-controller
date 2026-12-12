@@ -143,9 +143,29 @@ function resolvePowerShell(configuration) {
   return "pwsh.exe";
 }
 
-function resolveNodeLauncherExecutable() {
+function resolveMachineNode() {
+  // Worktree PATH entries and process-level NVM overrides are not installation
+  // authority. Read nvm-windows' machine setting with the inbox PowerShell.
+  const root = process.env.SystemRoot;
+  if (!/^[a-z]:[\\/]/i.test(root ?? "")) return null;
+  const shell = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  if (!isPlainFile(shell)) return null;
+  const result = childProcess.spawnSync(shell, [
+    "-NoProfile", "-NonInteractive", "-Command",
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write([Environment]::GetEnvironmentVariable('NVM_SYMLINK', 'Machine'))",
+  ], { encoding: "utf8", windowsHide: true, timeout: 5000 });
+  if (result.status !== 0 || !/^[a-z]:[\\/]/i.test(result.stdout)) return null;
+  const candidate = path.join(result.stdout, "node.exe");
+  return isPlainFile(candidate) ? candidate : null;
+}
+
+function resolveNodeLauncherExecutable(configuration) {
   if (/^node(?:\.exe)?$/i.test(path.basename(process.execPath)) && isPlainFile(process.execPath)) return process.execPath;
   const lifecycleShell = process.env.npm_config_script_shell;
+  if (!configuration) {
+    if (process.platform !== "win32" || !/^pnpm\.exe$/i.test(path.basename(process.execPath)) || lifecycleShell !== undefined) return null;
+    return resolveMachineNode();
+  }
   if (
     typeof lifecycleShell === "string" &&
     path.isAbsolute(lifecycleShell) &&
@@ -658,9 +678,15 @@ function acquire(kind, options = {}) {
     fs.rmSync(admissionRoot, { recursive: true, force: true });
     refuse("admission holder launcher was unavailable or unsafe; command body was not executed");
   }
-  const launcherExecutablePath = resolveNodeLauncherExecutable();
+  const launcherExecutablePath = resolveNodeLauncherExecutable(configuration);
   if (!launcherExecutablePath) {
     fs.rmSync(admissionRoot, { recursive: true, force: true });
+    if (!configuration && /^pnpm\.exe$/i.test(path.basename(process.execPath))) {
+      const reason = process.env.npm_config_script_shell !== undefined
+        ? "npm_config_script_shell is not a dispatched launcher"
+        : "machine NVM_SYMLINK did not resolve a plain node.exe";
+      refuse("attached pnpm.exe: " + reason + "; use Node-hosted pnpm with the admission preload; command body was not executed");
+    }
     refuse("admission holder launcher Node executable was unavailable or unsafe; use invoke-heavy-verifier.ps1 -Gate or -WorkspaceTest; command body was not executed");
   }
   const launcherEnvironment = { ...process.env };
