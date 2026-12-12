@@ -523,6 +523,44 @@ try {
   $classlessInputs = $inputs.Clone(); $classlessInputs.ReadTarget = $targetReader
   $classless = Resolve-NextWorkDispatchSelection @classlessInputs -Issue 98 -OutOfOrderReason p0-emergency -OutOfOrderEvidence '98'
   Assert-NextWork ($null -eq $classless.laneClass -and $classless.outOfOrderReason -ceq 'p0-emergency') 'native P0 label did not admit an open classless issue'
+  $program = $classlessInputs.Clone()
+  $program.OutOfOrderReason = 'program-continuation'
+  $program.OutOfOrderEvidence = 'program:corten-native'
+  $target.labels.nodes[0].name = $program.OutOfOrderEvidence
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
+  $target | Add-Member -NotePropertyName milestone -NotePropertyValue $null
+  $selection = Resolve-NextWorkDispatchSelection @program -Issue 98
+  Assert-NextWork ($selection.enforcement -ceq 'enforced' -and $null -eq $selection.laneClass -and
+    $selection.outOfOrderReason -ceq 'program-continuation' -and $selection.outOfOrderEvidence -ceq 'program:corten-native') 'program selection lost its exact label or bypassed ranked input'
+  foreach ($bad in @('corten-native','program:','Program:native','program:Native','program:a_b',"program:a`n",('program:' + 'a'*49))) {
+    $program.OutOfOrderEvidence = $bad
+    $target.labels.nodes[0].name = $bad
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
+  }
+  $program.OutOfOrderEvidence = 'program:corten-native'
+  foreach ($other in @('kind:product','program:Corten-native','program:other',"program:corten`u{ad}-native")) {
+    $target.labels.nodes[0].name = $other
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
+  }
+  $target.labels.nodes[0].name = $program.OutOfOrderEvidence
+  $target.milestone = [pscustomobject]@{number=7}
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
+  $target.milestone = $null
+  foreach ($rankedIssue in @(11,13,14)) {
+    $target.number = $rankedIssue
+    Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue $rankedIssue }
+  }
+  $target.number = 98
+  $target.state = 'CLOSED'
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
+  $target.state = 'OPEN'
+  $target.labels.pageInfo.hasNextPage = $true
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
+  $target.labels.pageInfo.hasNextPage = $false
+  $program.ReadTarget = { param($number)
+    [pscustomobject]@{data=(& $targetReader $number).data; errors=@([pscustomobject]@{type='FORBIDDEN'})}
+  }
+  Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @program -Issue 98 }
   foreach ($hold in @('dispatch:platform','dispatch:platform-return')) {
     $target.labels.nodes[0].name = $hold
     Assert-Refuses 'NEXT_WORK_OVERRIDE_INVALID' { Resolve-NextWorkDispatchSelection @toddInputs -Issue 98 }

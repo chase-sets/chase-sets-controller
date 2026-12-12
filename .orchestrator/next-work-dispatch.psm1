@@ -87,7 +87,8 @@ function Read-NextWorkDispatchArtifact {
 }
 
 function Get-NextWorkDispatchOrder {
-  param($Artifact, [int]$Issue, [Parameter(Mandatory)][AllowEmptyCollection()][int[]]$CoveredIssues)
+  param($Artifact, [int]$Issue, [Parameter(Mandatory)][AllowEmptyCollection()][int[]]$CoveredIssues,
+    [switch]$RequireUnranked)
 
   # CoveredIssues must come from the complete, mapped live-lane census, not board status.
   $covered = [Collections.Generic.HashSet[int]]::new([int[]]@($CoveredIssues))
@@ -96,6 +97,7 @@ function Get-NextWorkDispatchOrder {
     $notDispatchable = [ordered]@{}
     foreach ($entry in $Artifact.Classes.$lane) {
       if ($entry.issue -eq $Issue) {
+        if ($RequireUnranked) { throw 'NEXT_WORK_OVERRIDE_INVALID' }
         if ($entry.action -cnotin @('implement','readiness-check','pr-open')) { throw 'NEXT_WORK_ACTION_MISMATCH' }
         $priority = if (Test-NextWorkMembers $entry @('priority')) { $entry.priority }
         return [pscustomobject]@{
@@ -459,6 +461,7 @@ query NextWorkTarget($number:Int!) {
     nameWithOwner
     issue(number:$number) {
       number state
+      milestone { number }
       labels(first:100) { totalCount pageInfo { hasNextPage } nodes { name } }
     }
   }
@@ -489,9 +492,10 @@ function Get-NextWorkTargetLabelsFromResponse([int]$Issue, $Response) {
   return ,$names
 }
 
-function Get-NextWorkTargetLabels([int]$Issue, [scriptblock]$ReadTarget) {
+function Get-NextWorkTarget([int]$Issue, [scriptblock]$ReadTarget) {
   try { $response = & $ReadTarget $Issue } catch { throw 'NEXT_WORK_OVERRIDE_INVALID' }
-  Get-NextWorkTargetLabelsFromResponse $Issue $response
+  $labels = Get-NextWorkTargetLabelsFromResponse $Issue $response
+  [pscustomobject]@{ Issue=$response.data.repository.issue; Labels=$labels }
 }
 
 function Read-NextWorkRepairPr([int]$Pr, [int]$Issue) {
@@ -693,8 +697,17 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
     [scriptblock]$ReadToddComment, [scriptblock]$ReadBlocking, [scriptblock]$ReadTarget,
     [string]$HistoryPath, [DateTimeOffset]$Now) {
   if (-not $Order.RequiresReason -and $Reason -cne 'not-dispatchable') { throw 'NEXT_WORK_OVERRIDE_INVALID' }
-  $labels = if (-not $Order.LaneClass -or $Reason -ceq 'breaker-repair') { ,(Get-NextWorkTargetLabels $Issue $ReadTarget) }
+  $target = if (-not $Order.LaneClass -or $Reason -ceq 'breaker-repair') { Get-NextWorkTarget $Issue $ReadTarget }
   switch -CaseSensitive ($Reason) {
+    'program-continuation' {
+      # A missing milestone field is not evidence of a null milestone.
+      if ($null -ne $Order.LaneClass -or $Evidence -cnotmatch '\Aprogram:[a-z0-9-]{1,48}\z' -or
+          -not (Test-NextWorkMembers $target.Issue @('milestone')) -or $null -ne $target.Issue.milestone -or
+          [Array]::IndexOf([string[]]$target.Labels, $Evidence) -lt 0) {
+        throw 'NEXT_WORK_OVERRIDE_INVALID'
+      }
+      break
+    }
     'footprint-conflict' {
       # The host observes the conflict; every cited issue must still belong
       # to a live implementation lane in the same authoritative census.
@@ -738,7 +751,7 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
     }
     'p0-emergency' {
       $p0 = if ($Order.LaneClass) { (Test-DispatchJsonInteger $Order.Priority 0) -and $Order.Priority -eq 0 }
-      else { $labels.Contains('priority:p0') }
+      else { $target.Labels.Contains('priority:p0') }
       if ($Evidence -cne [string]$Issue -or -not $p0) {
         throw 'NEXT_WORK_OVERRIDE_INVALID'
       }
@@ -763,7 +776,7 @@ function Assert-NextWorkOverride($Order, [object[]]$ActiveLanes, [int]$Issue, [s
       break
     }
     'unblocks-product' {
-      if ($Order.LaneClass -cne 'ops' -and ($Order.LaneClass -or -not $labels.Contains('kind:ops'))) {
+      if ($Order.LaneClass -cne 'ops' -and ($Order.LaneClass -or -not $target.Labels.Contains('kind:ops'))) {
         throw 'NEXT_WORK_OVERRIDE_INVALID'
       }
       Assert-NextWorkProductUnblock $Issue $Evidence $ReadBlocking
@@ -801,7 +814,7 @@ function Resolve-NextWorkDispatchSelection {
 
   $overrideRequested = $PSBoundParameters.ContainsKey('OutOfOrderReason') -or $PSBoundParameters.ContainsKey('OutOfOrderEvidence')
   if ($overrideRequested -and
-      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named','unblocks-product','breaker-repair','not-dispatchable') -or
+      ($OutOfOrderReason -cnotin @('footprint-conflict','p0-emergency','todd-named','unblocks-product','breaker-repair','not-dispatchable','program-continuation') -or
        [string]::IsNullOrWhiteSpace($OutOfOrderEvidence) -or $OutOfOrderEvidence.Length -gt 4096)) {
     throw 'NEXT_WORK_OVERRIDE_INVALID'
   }
@@ -815,7 +828,7 @@ function Resolve-NextWorkDispatchSelection {
   }
 
   $mapped = Get-NextWorkMappedOwners $Issue $HistoryPath $ReadCensus
-  $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues
+  $order = Get-NextWorkDispatchOrder $artifact $Issue $mapped.CoveredIssues -RequireUnranked:($OutOfOrderReason -ceq 'program-continuation')
   if ($overrideRequested) {
     Assert-NextWorkOverride $order $mapped.ActiveLanes $Issue $OutOfOrderReason $OutOfOrderEvidence $ReadToddComment $ReadBlocking $ReadTarget $HistoryPath $Now
   } elseif ($order.RequiresReason) { throw 'NEXT_WORK_OUT_OF_ORDER' }
