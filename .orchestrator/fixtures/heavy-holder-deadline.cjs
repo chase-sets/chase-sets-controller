@@ -96,6 +96,19 @@ check("slow holder census: 20000ms > old 15000ms, < actual 24000ms budget", () =
   assert.equal(result.body, true);
   assert.equal(result.elapsed, 21000);
 });
+check("product census completes by 60s; holder accepts its final result at 79s", () => {
+  const afterProductCensus = (budgetMs) => run({
+    resultAt: 79000,
+    heartbeat: (time, nonce) => time >= 1000
+      ? { schemaVersion: 1, nonce, sequence: 1, budgetMs }
+      : undefined,
+  });
+  const observed = afterProductCensus(input.productBudgetMs);
+  assert.equal(observed.status, 0, `holder exited at ${observed.elapsed}ms`);
+  assert.equal(observed.body, true);
+  assert.equal(observed.elapsed, 79000);
+  if (!input.mutant) refused(afterProductCensus(60000), 76000);
+});
 check("holder never publishes anything: bounded startup refusal at 15000ms", () => refused(run({}), 15000));
 check("single pending heartbeat without a result: no reread extension, refusal at 40000ms", () => {
   refused(run({ heartbeat: beat }), 40000);

@@ -1806,15 +1806,15 @@ function Get-HeavyCallerObservation($Evaluation, [long]$RemainingMs) {
     }
     if ($Evaluation.ContainsKey('selectedPath') -and -not $beforeBytes.ContainsKey($Evaluation.selectedPath)) { throw 'selected dispatch bytes changed' }
     Assert-DispatchObservationTime
-    # Record count bounds the census. Only the shared checked clocks bound time;
-    # a nested per-record estimate must not truncate otherwise-valid authority.
-    $censusDeadlineMs = [int][Math]::Min($RemainingMs, $Evaluation.deadline-$Evaluation.watch.ElapsedMilliseconds)
     # The linked-seat proof checks the canonical product origin and worktree.
     # Do not enable the separate Platform exclusion for heavy admission.
     $includeAttachedProduct = Test-Path -LiteralPath (Join-Path $container 'main/.git')
+    $observationDeadlineMs = [int][Math]::Min($RemainingMs, $Evaluation.deadline-$Evaluation.watch.ElapsedMilliseconds)
+    if ($observationDeadlineMs -le 0) { throw 'dispatch census evaluation exhausted' }
+    $censusDeadlineMs = $observationDeadlineMs
     if ($includeAttachedProduct) { $censusDeadlineMs = [Math]::Min($censusDeadlineMs, (Get-DispatchFleetCensusDeadlineMs)) }
-    if ($censusDeadlineMs -le 0) { throw 'dispatch census evaluation exhausted' }
-    Write-AdmissionPending $censusDeadlineMs
+    # Ancestry, routing and byte-stability checks can continue after the census.
+    Write-AdmissionPending $observationDeadlineMs
     $live = Get-LiveDispatchOwnership -RuntimeRoot $runtime -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $container -DeadlineMs $censusDeadlineMs `
       -IncludeAttachedProduct:$includeAttachedProduct -GitIdentitySnapshotResolver {
       param($Worktrees, $ContainerRoot)

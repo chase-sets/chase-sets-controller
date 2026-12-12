@@ -12,7 +12,7 @@ function Read-Source([string]$Name) {
   return $lines -join [Environment]::NewLine
 }
 $fixture = @{ Now = 0L; Cost = 0; Mode = 'healthy'; Calls = 0; GitCalls = 0; Last = $null
-  Pending = [Collections.Generic.List[int]]::new(); Hook = $null; MaxRecords = 64 }
+  Pending = [Collections.Generic.List[int]]::new(); CensusDeadline = 0; Hook = $null; MaxRecords = 64 }
 function New-CensusClock {
   $clock = [pscustomobject]@{ Source = $fixture; Origin = $fixture.Now }
   $clock | Add-Member ScriptProperty ElapsedMilliseconds { $this.Source.Now - $this.Origin }
@@ -30,10 +30,9 @@ if ($Mutant -ceq 'omit-truncation') {
   $source = $source.Replace('(Get-DispatchBlockingDiagnostics $live)', '$false')
 }
 if ($Mutant -ceq 'restore-scaled-budget') {
-  $needle = '$censusDeadlineMs = [int][Math]::Min($RemainingMs, $Evaluation.deadline-$Evaluation.watch.ElapsedMilliseconds)'
+  $needle = '$censusDeadlineMs = $observationDeadlineMs'
   Assert-True ($source.Contains($needle)) 'restore-scaled-budget target exists'
-  $source = $source.Replace($needle,
-    '$censusDeadlineMs = [int][Math]::Min([Math]::Min(30000, [Math]::Max(5000, 2000 * $beforePaths.Count)), [Math]::Min($RemainingMs, $Evaluation.deadline-$Evaluation.watch.ElapsedMilliseconds))')
+  $source = $source.Replace($needle, '$censusDeadlineMs = [int][Math]::Min([Math]::Min(30000, [Math]::Max(5000, 2000 * $beforePaths.Count)), $observationDeadlineMs)')
 }
 if ($Mutant -ceq 'omit-lock-expiry-recheck') {
   $needle = '  Assert-HeavyAdmissionAfterLock $queueLockCreated'
@@ -127,8 +126,9 @@ function Get-LiveDispatchOwnership {
   param($RuntimeRoot, $TempRoot, $ContainerRoot, [int]$DeadlineMs, [scriptblock]$GitIdentitySnapshotResolver,
     [switch]$IncludeAttachedProduct)
   $fixture.Calls++
-  Assert-True ($fixture.Pending.Count -gt 0 -and $fixture.Pending[-1] -eq $DeadlineMs -and
-    $DeadlineMs -le 210000) 'every census receives its exact pending heartbeat budget'
+  Assert-True ($fixture.Pending.Count -eq $fixture.Calls -and $fixture.Pending[-1] -le 210000 -and
+    $DeadlineMs -le $fixture.Pending[-1]) 'each census is bounded by its own observation heartbeat'
+  $fixture.CensusDeadline = $DeadlineMs
   $callerSnapshotResolver = $GitIdentitySnapshotResolver
   $parameters = @{
     RuntimeRoot = $RuntimeRoot; TempRoot = $TempRoot; ContainerRoot = $ContainerRoot; DeadlineMs = $DeadlineMs
@@ -172,7 +172,7 @@ function Reset-Fixture([string]$Mode = 'healthy', [int]$Cost = 0, [long]$Admissi
   }
   $fixture.Now = 0L; $fixture.Cost = $Cost; $fixture.Mode = $Mode
   $fixture.Calls = 0; $fixture.GitCalls = 0; $fixture.Last = $null; $fixture.MaxRecords = 64
-  $fixture.Pending.Clear(); $fixture.Hook = $null
+  $fixture.Pending.Clear(); $fixture.CensusDeadline = 0; $fixture.Hook = $null
   $script:heavyAdmissionBudget = @{ watch = (New-CensusClock); deadline = 210000; observations = 0; fences = 1 }
   $fixture.Now = $AdmissionElapsed
 }
@@ -228,11 +228,12 @@ function Test-HeavyAttachedProductCensus {
   Assert-True ($eligible.Path -ceq $selected.path -and $eligible.Raw -ceq $bytes -and $eligible.Row -eq 7) 'verified peer never displaces exact selected owner'
   Assert-True ($fixture.Last.health.counts.examined -eq 2 -and $fixture.Last.activeLanes.Count -eq 2 -and
     @($fixture.Last.activeLanes | Where-Object launchId -CEQ $peer.record.launchId).Count -eq 1) 'same census record set includes the live linked peer'
-  Assert-True ($fixture.Pending[-1] -eq (Get-DispatchFleetCensusDeadlineMs)) 'product observation uses the shared bounded deadline'
+  Assert-True ($fixture.Pending[-1] -eq 90000) 'product heartbeat reports the remaining evaluation budget'
+  Assert-True ($fixture.CensusDeadline -eq (Get-DispatchFleetCensusDeadlineMs)) 'only the product census uses the shared fleet cap'
   $evaluation = @{ watch = (New-CensusClock); deadline = 90000 }
   $dispatchCheckedBudgets = @($evaluation, $script:heavyAdmissionBudget)
   $bounded = Get-HeavyCallerObservation $evaluation 24000
-  Assert-True (-not $bounded.Reason -and $fixture.Pending[-1] -eq 24000) 'product census never extends the remaining admission budget'
+  Assert-True (-not $bounded.Reason -and $fixture.Pending[-1] -eq 24000 -and $fixture.CensusDeadline -eq 24000) 'product heartbeat and census both respect the shorter remaining admission budget'
   Write-Output "PASS heavy attached census: exact owner and linked peer, measured first observation $($watch.ElapsedMilliseconds) ms"
 
   [void](Invoke-CensusFixtureGit $topology.main @('remote','set-url','origin','https://example.invalid/foreign.git'))
@@ -480,6 +481,7 @@ try {
     $remaining = [Math]::Min(90000, 210000 - $elapsed)
     Assert-True (-not $binding.Reason -and $fixture.Pending.Count -eq 1 -and
       $fixture.Pending[0] -eq $remaining -and $fixture.Pending[0] -le 210000) "pending-budget-is-ceiling elapsed=$elapsed pending=$($fixture.Pending -join ',')"
+    Assert-True ($fixture.CensusDeadline -eq $remaining) "unprojected census uses full remaining budget elapsed=$elapsed"
     Write-Output "PASS pending-budget-is-ceiling elapsed=$elapsed budgetMs=$($fixture.Pending[0])"
   }
 

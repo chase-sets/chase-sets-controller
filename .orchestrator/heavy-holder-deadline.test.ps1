@@ -33,12 +33,6 @@ function Get-HeavyCallerBinding {
   Get-HeavyCallerObservation $evaluation $budget
 }
 
-# The VM executes the complete production acquire path with synthetic OS/time
-# boundaries. No holder process, heavy body, real admission or lock is created.
-$inputJson = @{ source = (Read-Source 'heavy-slot.cjs'); budgetMs = $budget; mutant = $Mutant } | ConvertTo-Json -Compress
-$inputJson | & node (Join-Path $PSScriptRoot 'fixtures/heavy-holder-deadline.cjs')
-if ($LASTEXITCODE -ne 0) { throw "holder deadline controls failed (exit $LASTEXITCODE)" }
-
 # Exercise the actual publisher and actual binding call site, not a parallel
 # test implementation. The census stops at a sentinel before any OS authority.
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
@@ -55,19 +49,21 @@ try {
   $AdmissionNonce = 'b' * 32
   $admissionResultFull = Join-Path $root 'result.json'
   $script:admissionPendingSequence = 0
+  $observedCensus = @{}
   function Get-LiveDispatchOwnership {
-    param($RuntimeRoot, $TempRoot, $ContainerRoot, $DeadlineMs, $GitIdentityResolver)
+    param($RuntimeRoot, $TempRoot, $ContainerRoot, $DeadlineMs, $GitIdentityResolver, [switch]$IncludeAttachedProduct)
     $pending = Get-Content -LiteralPath "$admissionResultFull.pending" -Raw | ConvertFrom-Json
     Assert-True ($pending.nonce -ceq $AdmissionNonce) 'pending nonce is bound to this holder'
-    Assert-True ($pending.budgetMs -eq $DeadlineMs) 'pending carries the exact census budget'
-    Assert-True ($pending.budgetMs -eq $budget) 'publisher and waiter fixture use the same fleet budget'
     Assert-True ($pending.sequence -eq $script:expectedSequence) 'each census publishes fresh progress'
     Assert-True (-not (Test-Path -LiteralPath $admissionResultFull)) 'pending never publishes acceptance'
+    $observedCensus.budgetMs = $pending.budgetMs
+    $observedCensus.deadlineMs = $DeadlineMs
     throw 'fixture-census-observed'
   }
   $script:expectedSequence = 1
   $binding = Get-HeavyCallerBinding
   Assert-True ($binding.Reason -like '*fixture-census-observed*') "binding publishes before census: $($binding.Reason)"
+  Assert-True ($observedCensus.budgetMs -eq 24000 -and $observedCensus.deadlineMs -eq 24000) 'uncapped observation and census each receive the 24s remaining budget'
 
   # Hold the pending target with the waiter's libuv sharing mode. A failed
   # replacement must not become eligibility authority or retry indefinitely.
@@ -116,6 +112,22 @@ try {
   try { Write-AdmissionPending 24000 } catch { $writeFailed = $true }
   Assert-True $writeFailed 'missing admission root still fails fast at temporary-file creation'
   Write-Output 'PASS missing admission root: temporary-file write failure still propagates'
+
+  [void][IO.Directory]::CreateDirectory((Join-Path $container 'main/.git'))
+  $admissionResultFull = Join-Path $root 'result.json'
+  $script:expectedSequence = $script:admissionPendingSequence + 1
+  $observationBudget = @{ watch = [pscustomobject]@{ ElapsedMilliseconds = 0 }; deadline = 90000 }
+  $binding = Get-HeavyCallerObservation $observationBudget 90000
+  Assert-True ($binding.Reason -like '*fixture-census-observed*') "product binding publishes before census: $($binding.Reason)"
+  Assert-True ($observedCensus.deadlineMs -eq (Get-DispatchFleetCensusDeadlineMs)) 'product census receives the shared fleet cap'
+
+  # Send the actual published budget into the production acquire VM. Only its
+  # I/O and clock are synthetic; no holder, heavy body or lock is started.
+  $inputJson = @{ source = (Read-Source 'heavy-slot.cjs'); budgetMs = $budget
+    productBudgetMs = $observedCensus.budgetMs; mutant = $Mutant } | ConvertTo-Json -Compress
+  $inputJson | & node (Join-Path $PSScriptRoot 'fixtures/heavy-holder-deadline.cjs')
+  if ($LASTEXITCODE -ne 0) { throw "holder deadline controls failed (exit $LASTEXITCODE)" }
+  Assert-True ($observedCensus.budgetMs -eq 90000) 'product heartbeat keeps the full 90s remaining observation budget'
 } finally {
   $resolved = [IO.Path]::GetFullPath($root)
   Assert-True ($resolved.StartsWith($temp + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) 'cleanup remains in owned temp root'
