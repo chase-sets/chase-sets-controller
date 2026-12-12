@@ -10,16 +10,8 @@ function Get-IntegrationRoutingAuthority {
   catch { throw "INTEGRATION_ROUTING_DATA_REFUSED: $($_.Exception.Message)" }
 }
 
-function Get-DispatchStartLabelPrefix([string]$Stem, [string]$RequestIdentity) {
-  if ($Stem -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or $RequestIdentity -cnotmatch '\A[a-f0-9]{64}\z') {
-    throw 'DISPATCH_START_REQUEST_INVALID'
-  }
-  # Keep the whole request identity and leave room for an eight-digit nonce.
-  # Pre-spawn retries must still get distinct transcripts and routing rows.
-  "$($Stem.Substring(0,[Math]::Min($Stem.Length,27)))$RequestIdentity."
-}
-
-function Read-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Label, [string]$RequestIdentity, [string]$Worktree, [string]$Branch, [string]$Head) {
+function Read-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Label, [string]$RequestIdentity, [string]$Worktree, [string]$Branch, [string]$Head,
+    [datetime]$SpawnStartedAt, [int]$WrapperPid, [string]$WrapperStartIdentity) {
   if ($Label -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\z' -or $RequestIdentity -cnotmatch '\A[a-f0-9]{64}\z') { return }
   try {
     $path = Join-Path $RuntimeRoot "watchdog-lane-$Label.json"
@@ -44,7 +36,10 @@ function Read-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Label, [s
         $launchId -isnot [string] -or $launchId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' -or
         $launchId -ceq [guid]::Empty.ToString() -or
         -not (Test-DispatchSameCanonicalPath $spec.worktree $Worktree) -or
-        -not (Test-DispatchJsonInteger $spec.launcherPid 1) -or -not (Test-DispatchUtcRoundTripIdentity $spec.launcherStartIdentity)) { return }
+        -not (Test-DispatchJsonInteger $spec.launcherPid 1) -or -not (Test-DispatchUtcRoundTripIdentity $spec.launcherStartIdentity) -or
+        ($WrapperPid -and $spec.launcherPid -ne $WrapperPid) -or
+        ($WrapperStartIdentity -and $spec.launcherStartIdentity -cne $WrapperStartIdentity) -or
+        [datetime]::Parse($spec.launcherStartIdentity, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) -lt $SpawnStartedAt) { return }
     if ($spec.schemaVersion -ceq 'watchdog-lane/v3') {
       Assert-IntegrationRequest $spec.integrationRequest
       if ($spec.integrationRequest.requestIdentity -cne $RequestIdentity -or $spec.integrationRequest.label -cne $Label -or
@@ -88,29 +83,10 @@ function Read-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Label, [s
     }
     if ($terminal -and (
         ($owner -and ($owner.childPid -ne $terminal.childPid -or $owner.childStartIdentity -cne $terminal.childStartIdentity)) -or
-        ($spec.state -cne 'launching' -and ($spec.childPid -ne $terminal.childPid -or $spec.childStartIdentity -cne $terminal.childStartIdentity)) -or
-        ($spec.state -ceq 'exited' -and $spec.exitCode -ne $terminal.exitCode))) { return }
+        ($spec.state -cne 'launching' -and ($spec.childPid -ne $terminal.childPid -or $spec.childStartIdentity -cne $terminal.childStartIdentity)))) { return }
     if (-not ($owner -or $terminal)) { return }
-    [pscustomobject]@{label=$Label; launchId=$launchId; exitCode=$(if ($terminal) {$terminal.exitCode} elseif ($spec.state -ceq 'exited') {$spec.exitCode})}
+    [pscustomobject]@{label=$Label; launchId=$launchId; childExitCode=$(if ($terminal) {$terminal.exitCode} elseif ($spec.state -ceq 'exited') {$spec.exitCode})}
   } catch { return }
-}
-
-function Find-DispatchStartedWithoutAck([string]$RuntimeRoot, [string]$Prefix, [string]$RequestIdentity, [string]$Worktree, [string]$Branch, [string]$Head) {
-  $found = $null
-  $seen = 0
-  try {
-    foreach ($path in [IO.Directory]::EnumerateFiles($RuntimeRoot, "watchdog-lane-$Prefix*.json")) {
-      $label = [IO.Path]::GetFileNameWithoutExtension($path).Substring('watchdog-lane-'.Length)
-      if ($label -cnotmatch ('\A' + [regex]::Escape($Prefix) + '[a-f0-9]{8}\z')) { continue }
-      if (++$seen -gt 32) { return [pscustomobject]@{ambiguous=$true} }
-      $evidence = Read-DispatchStartedWithoutAck $RuntimeRoot $label $RequestIdentity $Worktree $Branch $Head
-      if ($evidence) {
-        if ($found) { return [pscustomobject]@{ambiguous=$true} }
-        $found = $evidence
-      }
-    }
-  } catch { return [pscustomobject]@{ambiguous=$true} }
-  $found
 }
 
 function Assert-IntegrationRequest($Request) {

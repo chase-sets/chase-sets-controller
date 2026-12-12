@@ -1346,7 +1346,7 @@ foreach($leaf in $carrierBaselineBlobs.Keys){
         'e16ac00ef311072c6b7ed72a4543b44e14c29fe6055823deb98d6d2891079dc8',
         '88ed76caa56ecd631f1d3b005ba3a3ec771b7c695c1f5f7d7e11d9ff11878bb7',
         '82df54b2e333e07fe9cfcfeaf1225065fe7ac60700625fc33a69b0f9b5b329bb',
-        '7d06e4e59349e632bee0677b32456d8752d3e45fde8eb7b37e1167973c21ed5e'
+        '3b6a581f12594d32272336b9cf438991a4bc224c4e20545b36e10b8e9723a5c2'
       )){$expectedOwners["proof:$proof"]='watchdog-foundation'}
     }
     $owners=Get-HistoricalSuitePartOwners $suite $candidate

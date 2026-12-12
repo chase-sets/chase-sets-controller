@@ -26,9 +26,10 @@ same partial work. Missing/ambiguous/wrong-head dispatch bindings refuse rather
 than invent row/fallback. No account on source provider permits only the current
 qualified other-provider fallback. `NO_QUALIFIED_FALLBACK` and `HARNESS_CEILING`
 go to host diagnosis. A recovery counts only after exact start/ownership ack.
-An exact start without that ack blocks redispatch of the same request but
-does not record a successful relaunch or close an obligation. A failed launch
-stays retryable without relaunch/attempt increments.
+An exact start without that ack is reported only for the wrapper just waited
+for. It records neither a successful relaunch nor a closed obligation.
+Ownership fences across observations are unchanged. A failed launch stays
+retryable without relaunch/attempt increments.
 
 Ownership schema-v4 (ordinary) and v5 (interrupted integration) retain launchId,
 label, canonical runtime/transcript and launcher/child creation identity. Only

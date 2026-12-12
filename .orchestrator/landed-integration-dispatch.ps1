@@ -457,19 +457,16 @@ function Read-StartAcknowledgement([string]$Path,[string]$RequestIdentity,[strin
   if(-not[string]::Equals([IO.Path]::GetFullPath([string]$ack.ownershipRecordPath),$ownerExpected,[StringComparison]::OrdinalIgnoreCase)){throw 'INTEGRATION_DISPATCH_START_ACK_OWNER_UNKNOWN'}
   return $ack
 }
-function Invoke-DispatchForAcknowledgement([string[]]$Arguments,[string]$AckPath,[string]$RequestIdentity,[string]$ExpectedLabel,[string]$ExpectedWorktree,[string]$ExpectedBranch,[string]$ExpectedHead,$Author,[string]$LabelPrefix){
+function Invoke-DispatchForAcknowledgement([string[]]$Arguments,[string]$AckPath,[string]$RequestIdentity,[string]$ExpectedLabel,[string]$ExpectedWorktree,[string]$ExpectedBranch,[string]$ExpectedHead,$Author){
   $existing=Read-StartAcknowledgement $AckPath $RequestIdentity $ExpectedLabel $ExpectedWorktree $ExpectedBranch $ExpectedHead $Author
   if($existing){return [pscustomobject]@{status='STARTED';ack=$existing}}
-  $prior=Find-DispatchStartedWithoutAck $RuntimeRoot $LabelPrefix $RequestIdentity $ExpectedWorktree $ExpectedBranch $ExpectedHead
-  if($prior){
-    return [pscustomobject]@{status=$(if($prior.ambiguous){'LAUNCH_FAILED'}else{'STARTED_UNACKNOWLEDGED'});ack=$null;exitCode=$prior.exitCode;launchId=$prior.launchId}
-  }
   $settleWithoutAck={
-    param([int]$ExitCode)
-    $started=Read-DispatchStartedWithoutAck $RuntimeRoot $ExpectedLabel $RequestIdentity $ExpectedWorktree $ExpectedBranch $ExpectedHead
-    [pscustomobject]@{status=$(if($started){'STARTED_UNACKNOWLEDGED'}else{'LAUNCH_FAILED'});ack=$null;exitCode=$ExitCode;launchId=$started.launchId}
+    param([int]$ExitCode,[int]$WrapperPid,[string]$WrapperStartIdentity)
+    $started=Read-DispatchStartedWithoutAck $RuntimeRoot $ExpectedLabel $RequestIdentity $ExpectedWorktree $ExpectedBranch $ExpectedHead $spawnStartedAt $WrapperPid $WrapperStartIdentity
+    [pscustomobject]@{status=$(if($started){'STARTED_UNACKNOWLEDGED'}else{'LAUNCH_FAILED'});ack=$null;exitCode=$ExitCode;launchId=$started.launchId;childExitCode=$started.childExitCode}
   }
   if($SynchronousDispatch){
+    $spawnStartedAt=[datetime]::UtcNow
     & pwsh @Arguments|Out-Null
     $dispatchExit=$LASTEXITCODE
     $ack=Read-StartAcknowledgement $AckPath $RequestIdentity $ExpectedLabel $ExpectedWorktree $ExpectedBranch $ExpectedHead $Author
@@ -478,6 +475,7 @@ function Invoke-DispatchForAcknowledgement([string[]]$Arguments,[string]$AckPath
   }
   $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName='pwsh';$start.UseShellExecute=$false;$start.CreateNoWindow=$true
   foreach($arg in $Arguments){[void]$start.ArgumentList.Add($arg)}
+  $spawnStartedAt=[datetime]::UtcNow
   $process=[Diagnostics.Process]::Start($start)
   try{
     $deadline=[DateTime]::UtcNow.AddSeconds(60)
@@ -487,7 +485,8 @@ function Invoke-DispatchForAcknowledgement([string[]]$Arguments,[string]$AckPath
       if($process.HasExited){
         $ack=Read-StartAcknowledgement $AckPath $RequestIdentity $ExpectedLabel $ExpectedWorktree $ExpectedBranch $ExpectedHead $Author
         if($ack){return [pscustomobject]@{status='STARTED';ack=$ack}}
-        return (& $settleWithoutAck $process.ExitCode)
+        $wrapperStart=try{$process.StartTime.ToUniversalTime().ToString('o')}catch{''}
+        return (& $settleWithoutAck $process.ExitCode $process.Id $wrapperStart)
       }
       [Threading.Thread]::Sleep(100)
     }while([DateTime]::UtcNow-lt$deadline)
@@ -910,18 +909,9 @@ foreach($pr in $orderedPullRequests){
   $hasQualifiedSource=$review.state-ceq'authorized'-and$review.latest.outcome-ceq'PASS'
   $sourceIdentity=if($hasQualifiedSource){[string]$review.latest.receiptIdentity}else{'ABSENT_REVIEW_REQUIRED'}
   $sourceHead=if($hasQualifiedSource){[string]$review.latest.reviewedHead}else{''}
-  $labelPrefix=Get-DispatchStartLabelPrefix "$lane-" $requestIdentity
-  $unacknowledged=Find-DispatchStartedWithoutAck $RuntimeRoot $labelPrefix $requestIdentity $worktree ([string]$pr.headRefName) ([string]$pr.headRefOid)
-  if($unacknowledged){
-    $disposition.action='RETAINED_START'
-    $result=[ordered]@{pr=[int]$pr.number;action=$(if($unacknowledged.ambiguous){'LAUNCH_FAILED'}else{'STARTED_UNACKNOWLEDGED'});exitCode=$unacknowledged.exitCode}
-    if($unacknowledged.launchId){$result.launchId=$unacknowledged.launchId}
-    $results.Add($result)
-    continue
-  }
-  $dispatchLabel="$labelPrefix$([guid]::NewGuid().ToString('N').Substring(0,8))"
+  $dispatchLabel="$lane-$([guid]::NewGuid().ToString('N').Substring(0,8))"
   $disposition.action='LAUNCH'
-  $plan.Add(@{pr=$pr;disposition=$disposition;worktree=$worktree;reason=$reason;lane=$lane;sourceIdentity=$sourceIdentity;sourceHead=$sourceHead;requestIdentity=$requestIdentity;ackPath=$ackPath;dispatchLabel=$dispatchLabel;labelPrefix=$labelPrefix;author=$author})
+  $plan.Add(@{pr=$pr;disposition=$disposition;worktree=$worktree;reason=$reason;lane=$lane;sourceIdentity=$sourceIdentity;sourceHead=$sourceHead;requestIdentity=$requestIdentity;ackPath=$ackPath;dispatchLabel=$dispatchLabel;author=$author})
 }
 # The census itself supplies the partition. No target may fall through into apply.
 foreach($target in $dispositions){
@@ -1012,10 +1002,10 @@ foreach($item in $plan){
   if(-not(Test-Path -LiteralPath $prompt)){[IO.File]::WriteAllText($prompt,$text,[Text.UTF8Encoding]::new($false))}
   $args=@('-NoProfile','-NonInteractive','-File',$DispatchScript,'-Harness',$author.harness,'-Model',$author.model,'-Effort',$author.effort,'-Row',[string]$author.row,'-Placement',$author.placement,'-LaneRole','implementation','-PromptFile',$prompt,'-Worktree',$worktree,'-Label',$dispatchLabel,'-StartRequestIdentity',$requestIdentity,'-StartAcknowledgementPath',$ackPath,'-IntegrationTargetPath',$targetPath)
   if($IntegrationAuthorityFixturePath){$args+=@('-IntegrationAuthorityFixturePath',$IntegrationAuthorityFixturePath)}
-  $launch=Invoke-DispatchForAcknowledgement $args $ackPath $requestIdentity $dispatchLabel $worktree ([string]$pr.headRefName) ([string]$pr.headRefOid) $author $item.labelPrefix
+  $launch=Invoke-DispatchForAcknowledgement $args $ackPath $requestIdentity $dispatchLabel $worktree ([string]$pr.headRefName) ([string]$pr.headRefOid) $author
   if($launch.status-cne'STARTED'){
     $result=[ordered]@{pr=[int]$pr.number;action=$launch.status;exitCode=$launch.exitCode}
-    if($launch.launchId){$result.launchId=$launch.launchId}
+    if($launch.launchId){$result.launchId=$launch.launchId;$result.childExitCode=$launch.childExitCode}
     $results.Add($result);continue
   }
   & $LogScript -Log dispatch -Kind dispatch -Pr ([int]$pr.number) -IntegrationDispatchSchema landed-integration-dispatch/v1 `

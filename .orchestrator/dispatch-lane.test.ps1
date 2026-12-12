@@ -782,8 +782,11 @@ exit $LASTEXITCODE
         $terminal.childPid -eq $owner.childPid -and $terminal.childStartIdentity -ceq $owner.childStartIdentity -and $terminal.exitCode -eq 37
       } else { $null -eq $terminal })) "$mode publishes exact terminal sidecar only for an unacknowledged started request, without an Agent Pools declaration"
       if ($mode -ceq 'persistent') {
+        $terminalObservation = & (Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1') -Label $label -RuntimeRoot $runtime -HistoryPath $history -DispatchScript $noDispatch | ConvertFrom-Json
         $terminalDenied = @(Get-Content -LiteralPath $denials | Where-Object { $_ -cmatch '^exited started 800700(05|20)$' })
         Assert-True ($tail.state -ceq 'launching' -and $terminalDenied.Count -eq 4 -and -not [IO.File]::Exists($ack) -and
+          $terminalObservation.status -ceq 'OBSERVATION_ONLY' -and -not $terminalObservation.relaunch -and
+          -not [IO.File]::Exists((Join-Path $runtime "agentpools-lane-end-$($owner.launchId).receipt")) -and
           ([regex]::Matches($output,'WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=running').Count -eq 1) -and
           ([regex]::Matches($output,'WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited').Count -eq 1)) 'persistent running/exit denial emits one bounded diagnostic per phase with no terminal spec or ACK'
       } else {

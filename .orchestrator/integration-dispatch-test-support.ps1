@@ -644,9 +644,13 @@ function Write-SyntheticUnacknowledgedDispatchStub([string]$Path) {
   [IO.File]::WriteAllText($Path, @'
 param($Harness,$Model,$Effort,$Row,$Placement,$LaneRole,$PromptFile,$Worktree,$Label,$SemanticAttemptId,$WatchdogRelaunchCount,$ResumeOfLaunchId,$StartRequestIdentity,$StartAcknowledgementPath,$IntegrationTargetPath,$IntegrationAuthorityFixturePath)
 $runtime=Split-Path -Parent $StartAcknowledgementPath
+[object]$nextWork=$env:SYNTHETIC_UNACKNOWLEDGED_NEXT_WORK
+if($nextWork){
+  Import-Module $nextWork -Force -DisableNameChecking
+  Assert-NextWorkWatchdogRelaunch $runtime ([IO.Path]::GetTempPath()) $Label $Worktree $ResumeOfLaunchId $SemanticAttemptId $WatchdogRelaunchCount $StartRequestIdentity $false
+}
 [IO.File]::AppendAllText((Join-Path $runtime 'unacknowledged-calls.txt'),"$Label`n")
 $mode=$env:SYNTHETIC_UNACKNOWLEDGED_MODE
-if($mode -ceq 'pre-spawn'){exit 19}
 $launchId=[guid]::NewGuid().ToString()
 $owner=Join-Path $runtime "dispatch-launch-$launchId.json"
 $target=if($IntegrationTargetPath){Get-Content -LiteralPath $IntegrationTargetPath -Raw|ConvertFrom-Json -DateKind String}
@@ -664,6 +668,7 @@ if($target){$spec.schemaVersion='watchdog-lane/v3';$spec.integrationRequest=$tar
 if($mode -ceq 'foreign-request'){
   if($target){$spec.integrationRequest.requestIdentity='e'*64}else{$spec.label='foreign-label'}
 }
+if($mode -ceq 'stale-wrapper'){ $spec.launcherStartIdentity='2026-12-04T20:00:02.0000000Z' }
 if($mode -cin @('retained-owner','foreign-owner')){
   $record=[ordered]@{
     schemaVersion=4;launchId=$launchId;laneRole=$LaneRole;promptPath=(Join-Path $runtime "dispatch-heavy-verifier-$launchId.prompt.txt")
@@ -673,11 +678,15 @@ if($mode -cin @('retained-owner','foreign-owner')){
   }
   [IO.File]::WriteAllText($owner,($record|ConvertTo-Json -Compress))
 }
-$code=if($mode -ceq 'zero'){0}else{19}
+$code=if($mode -ceq 'zero'){0}elseif($mode -ceq 'settled-exit'){23}else{19}
+$childCode=if($mode -ceq 'settled-exit'){0}else{$code}
+if($mode -ceq 'settled-exit'){
+  $spec.state='exited';$spec.exitCode=$code;$spec.childPid=1900000002;$spec.childStartIdentity='2026-12-04T20:00:01.0000000Z'
+}
 $terminalId=if($mode -ceq 'foreign-launch'){[guid]::NewGuid().ToString()}else{$launchId}
 [IO.File]::WriteAllText((Join-Path $runtime "watchdog-lane-$Label.json"),($spec|ConvertTo-Json -Depth 12 -Compress))
-if($mode -cne 'retained-owner'){
-  [IO.File]::WriteAllText((Join-Path $runtime "agentpools-lane-end-$launchId.receipt.terminal"),"agentpools-lane-terminal/v1 $terminalId 1900000002 2026-12-04T20:00:01.0000000Z $code`n")
+if($mode -cnotin @('retained-owner','pre-spawn')){
+  [IO.File]::WriteAllText((Join-Path $runtime "agentpools-lane-end-$launchId.receipt.terminal"),"agentpools-lane-terminal/v1 $terminalId 1900000002 2026-12-04T20:00:01.0000000Z $childCode`n")
 }
 exit $code
 '@)
