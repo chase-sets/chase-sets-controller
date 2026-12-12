@@ -66,7 +66,23 @@ $publishedRecoveryBaseline = @'
   $script:recoveryOwnerHash=$startedOwner.hash
 '@
 $expected = Replace-One $expected ($originalRecoveryBaseline.Replace("`r`n", "`n")) ($publishedRecoveryBaseline.Replace("`r`n", "`n"))
-Assert-True ($source -ceq $expected) 'full ordinary source, assertions, mutants and cleanup conserved except hosted selector and recovery publication ordering'
+$originalCopy = 'foreach($name in @(''dispatch-ownership.ps1'',''heavy-nested-owner.cs'',''heavy-nested-client.cjs'',''heavy-admission-preload.cjs'',''heavy-slot.cjs'',''heavy-admission-holder-launcher.cjs'')) { Copy-Item (Join-Path $PSScriptRoot $name) $runtime }'
+$expected = Replace-One $expected $originalCopy ($originalCopy.Replace("'dispatch-ownership.ps1',", "'dispatch-ownership.ps1','review-head-contract.psm1',"))
+$readJson = 'function Read-Json($Path) {'
+$writeRouting = 'function Write-RoutingFixture($Value) { [IO.File]::WriteAllLines((Join-Path $runtime ''dispatch-log.jsonl''), @(($Value | ConvertTo-Json -Depth 16 -Compress))) }'
+$expected = Replace-One $expected $readJson ($writeRouting + "`n" + $readJson)
+$oldRoutingWrite = 'Write-Json (Join-Path $runtime ''dispatch-log.jsonl'') '
+$newRoutingWrite = 'Write-RoutingFixture '
+foreach ($prefix in @(
+  '  ',
+  '    $routing=Read-Json (Join-Path $runtime ''dispatch-log.jsonl'');$routing.row=''7'';',
+  '  $routing=Read-Json (Join-Path $runtime ''dispatch-log.jsonl'');$routing.row=''13'';',
+  '  $routing.row=''7'';'
+)) {
+  $suffix = if ($prefix -ceq '  ') { '@{ts=$record.recordedAt;' } else { '$routing' }
+  $expected = Replace-One $expected ($prefix + $oldRoutingWrite + $suffix) ($prefix + $newRoutingWrite + $suffix)
+}
+Assert-True ($source -ceq $expected) 'full ordinary source, assertions, mutants and cleanup conserved except hosted selector, recovery publication ordering and snapshot fixture writes'
 
 # End before the clock, source loading, temporary files or process fixtures.
 $prefix = $source.Substring(0, $source.IndexOf('$suiteClock ='))

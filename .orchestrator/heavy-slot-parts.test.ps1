@@ -27,7 +27,10 @@ $expected = Replace-One $expected '  # Gate/kind closure: every allowed and cros
 $expected = Replace-One $expected '  # AC1 measurement: complete unchanged work (one root, nineteen sequential' ("  if (Test-SuitePart `$Part 'measurements') {`n  # AC1 measurement: complete unchanged work (one root, nineteen sequential")
 $expected = Replace-One $expected '  # Per-guard candidate/bypass mutants: one governing variable each, every' ("  }`n  if (Test-SuitePart `$Part 'mutants') {`n  # Per-guard candidate/bypass mutants: one governing variable each, every")
 $expected = Replace-One $expected '  Write-Output "PASS heavy slot artifact acquisition, token identity, refusal, nesting, nested authority, and re-entrancy"' ("  }`n  Write-Output `"PASS heavy slot artifact acquisition, token identity, refusal, nesting, nested authority, and re-entrancy`"")
-Assert-True ($source -ceq $expected) 'full ordinary source conserved: only selector prelude and part guards added'
+$ownershipCopy = 'Copy-Item -LiteralPath $dispatchOwnershipSource -Destination $dispatchOwnership'
+$snapshotCopy = 'Copy-Item -LiteralPath (Join-Path $PSScriptRoot ''review-head-contract.psm1'') -Destination $orchestrator'
+$expected = Replace-One $expected $ownershipCopy ($ownershipCopy + "`n" + $snapshotCopy)
+Assert-True ($source -ceq $expected) 'full ordinary source conserved except selectors, part guards and snapshot fixture dependency'
 
 # Execute only the selector prelude, ending before any fixture/native support.
 $prefix = $source.Substring(0, $source.IndexOf(". (Join-Path `$PSScriptRoot 'heavy-slot-fixture-test-support.ps1')"))
