@@ -1287,6 +1287,7 @@ $ownershipRecordPath = $null
 $ownershipRecord = $null
 $process = $null
 $watchdogSpecPath = $null
+$runningSpecPublished = $false
 function Write-WatchdogSpec([string]$State, $ChildPid = $null, $ChildStart = $null, $ExitCode = $null) {
   if (-not $watchdogSpecPath -or -not $launchId) { return }
   $spec = [ordered]@{
@@ -1581,7 +1582,6 @@ try {
     if (Test-DispatchOwnershipRecordExact $publishedRecord $ownershipRecord) {
       Write-DispatchOwnershipRecord $ownershipRecordPath $startedRecord
       $ownershipRecord = $startedRecord
-      $runningSpecPublished = $false
       try {
         Write-WatchdogSpec 'running' $process.Id $startedRecord.childStartIdentity
         $runningSpecPublished = $true
@@ -1650,6 +1650,10 @@ try {
     Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
   } catch {
     Write-Warning "WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited launch=$launchId" -WarningAction Continue
+    if (-not $runningSpecPublished -and $agentPoolsWork) {
+      try { Write-AgentPoolsTerminalEndEvidence $agentPoolsWork $startedRecord $childExitCode }
+      catch { Write-Warning "AgentPools terminal recovery evidence unavailable (launch $launchId)." -WarningAction Continue }
+    }
   } finally {
     if ($agentPoolsWork) {
       try { Complete-AgentPoolsLaneWork $agentPoolsWork }

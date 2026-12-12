@@ -682,10 +682,12 @@ if ($State -ceq 'running' -or ($State -ceq 'exited' -and $env:SPEC_LOCK_MODE -ce
     if ($env:SPEC_LOCK_MODE -ceq 'persistent' -or -not [IO.File]::Exists($env:SPEC_DENIALS)) {
       $hold = [IO.File]::Open($watchdogSpecPath,'Open','Read','ReadWrite')
     }
-    [IO.File]::Move($temporary,$watchdogSpecPath,$true)
-  } catch {
-    [IO.File]::AppendAllText($env:SPEC_DENIALS,"$State $($ownershipRecord.state) $('{0:X8}' -f $_.Exception.GetBaseException().HResult)`n")
-    throw
+    try {
+      [IO.File]::Move($temporary,$watchdogSpecPath,$true)
+    } catch {
+      if ($hold) { [IO.File]::AppendAllText($env:SPEC_DENIALS,"$State $($ownershipRecord.state) $('{0:X8}' -f $_.Exception.GetBaseException().HResult)`n") }
+      throw
+    }
   } finally {
     if ($hold) { $hold.Dispose() }
   }

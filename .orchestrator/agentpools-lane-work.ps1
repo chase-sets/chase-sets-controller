@@ -90,6 +90,43 @@ function Get-AgentPoolsWorkKind([string]$Project) {
   throw 'AgentPools declaration project is invalid'
 }
 
+function Write-AgentPoolsTerminalEndEvidence($Work, $Owner, [int]$ExitCode) {
+  if (-not $Work.receipt) { return }
+  # The wrapper has waited for this started child. Persist separately from
+  # the spec that could not be replaced, before attempting end delivery.
+  $path = "$($Work.receipt.path).terminal"
+  $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+  $bytes = [Text.Encoding]::ASCII.GetBytes("agentpools-lane-terminal/v1 $($Owner.launchId) $($Owner.childPid) $($Owner.childStartIdentity) $ExitCode`n")
+  try {
+    $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }
+    [IO.File]::Move($temporary, $path)
+  } finally {
+    [IO.File]::Delete($temporary)
+  }
+}
+
+function Read-AgentPoolsTerminalEndEvidence([string]$RuntimeRoot, [string]$LaunchId) {
+  if ($LaunchId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' -or $LaunchId -ceq [guid]::Empty.ToString()) { return }
+  $info = [IO.FileInfo]::new((Join-Path $RuntimeRoot "agentpools-lane-end-$LaunchId.receipt.terminal"))
+  if ([int]$info.Attributes -eq -1 -or
+      ($info.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint))) { return }
+  $stream = [IO.File]::Open($info.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  try {
+    if ($stream.Length -lt 1 -or $stream.Length -gt 128) { return }
+    $bytes = [byte[]]::new($stream.Length)
+    $stream.ReadExactly($bytes)
+  } finally { $stream.Dispose() }
+  $value = [Text.Encoding]::ASCII.GetString($bytes)
+  if ($value -cnotmatch '\Aagentpools-lane-terminal/v1 ([0-9a-f-]{36}) ([1-9][0-9]{0,9}) ([0-9TZ:.-]{28}) (-?[0-9]{1,10})\n\z' -or $Matches[1] -cne $LaunchId) { return }
+  $childPid = $exitCode = 0
+  $childStart = [datetime]::MinValue
+  if (-not [int]::TryParse($Matches[2], [ref]$childPid) -or -not [int]::TryParse($Matches[4], [ref]$exitCode) -or
+      -not [datetime]::TryParseExact($Matches[3], 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$childStart) -or
+      $childStart.Kind -ne [DateTimeKind]::Utc) { return }
+  [pscustomobject]@{childPid=$childPid; childStartIdentity=$Matches[3]; exitCode=$exitCode}
+}
+
 function Get-AgentPoolsEndReceiptLine([string]$Binding, [string]$Project) {
   $kind = Get-AgentPoolsWorkKind $Project
   $bytes = [Text.Encoding]::ASCII.GetBytes("$Binding $Project $kind")
@@ -202,8 +239,8 @@ function Complete-AgentPoolsLaneWork($Work) {
 }
 
 function Repair-AgentPoolsLaneEnd([string]$RuntimeRoot, $Spec, [string]$RootSid) {
-  # Caller supplies the complete current watchdog spec only after it proved
-  # exact launcher/child death and no remaining descendants.
+  # Caller supplies a complete anchor only after proving exact launcher/child
+  # death and no remaining descendants. Send rechecks its full receipt digest.
   $receipt = Get-AgentPoolsEndReceipt $RuntimeRoot $Spec $Spec.harness $Spec.model $Spec.effort $Spec.partialReportPath
   if (-not [IO.File]::Exists($receipt.path)) { return }
   $end = [ordered]@{id=$Spec.launchId; ended=$true; provider=$Spec.harness; model=$Spec.model; effort=$Spec.effort}

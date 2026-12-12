@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
 
 $root = [IO.Directory]::CreateTempSubdirectory('agentpools-lane-work-').FullName
-$path = Join-Path $root 'lane.jsonl'
+$path = Join-Path $root 'test-lane.jsonl'
 $sid = '10000000-0000-7000-8000-000000000001'
 $otherSid = '10000000-0000-7000-8000-000000000002'
 $id = '20000000-0000-4000-8000-000000000001'
@@ -229,9 +229,10 @@ try {
   [IO.File]::WriteAllText($mutant, $lifecycle.Replace($guard, '$true'))
 
   $proofPath = Join-Path $root "agentpools-lane-end-$id.receipt"
+  $terminalPath = "$proofPath.terminal"
   function New-LifecycleOwner([string]$State) {
     @{state=$State; launchId=$id; label='test-lane'; head=('a'*40); branch='test-branch'; worktree=$root; transcriptPath=$path
-      launcherPid=21; launcherStartIdentity='2026-12-04T20:00:00Z'; childPid=42; childStartIdentity='2026-12-04T20:00:01Z'}
+      launcherPid=1900000001; launcherStartIdentity='2026-12-04T20:00:00.0000000Z'; childPid=1900000002; childStartIdentity='2026-12-04T20:00:01.0000000Z'}
   }
   function Invoke-LifecycleFixture($Variant, [string]$Script = $fixture) {
     $ownershipRecord = New-LifecycleOwner $Variant.state
@@ -240,7 +241,7 @@ try {
     $launchId=$id; $ReviewTarget=if ($Variant.product) { 'product' } else { 'controller' }; $LaneRole='review'
     $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $Row=11; $Label=$ownershipRecord.label; $stdoutPath=$path; $runtimeRoot=$root
     $agentPoolsWork=$null; $startedRecord=$ownershipRecord; $runningSpecPublished=$false
-    $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;terminalAttempted=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
+    $process = [pscustomobject]@{Id=$ownershipRecord.childPid;ExitCode=17;exited=$false;receipt=$false;terminalAttempted=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
     $process | Add-Member ScriptMethod WaitForExit {
       if ($args.Count -eq 0) { $this.exited=$true; return }
       $this.waited += $args[0]
@@ -252,12 +253,13 @@ try {
         if ($Variant.failRunningSpec) { throw 'synthetic running publication refusal' }
         return
       }
-      $process.terminalAttempted = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq 42 -and $Identity -ceq $ownershipRecord.childStartIdentity -and $Code -eq 17
+      $process.terminalAttempted = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq $process.Id -and $Identity -ceq $ownershipRecord.childStartIdentity -and $Code -eq 17
       if ($Variant.failTerminalSpec) { throw 'synthetic terminal publication refusal' }
       $process.receipt = $process.terminalAttempted
     }
     $script:requests.Clear()
     [IO.File]::Delete($proofPath)
+    [IO.File]::Delete($terminalPath)
     Set-RootRecord $(if ($Variant.lateRoot) { $codex } else { $codex+"`n" })
     if ($Variant.failStart) { $script:fail.Enqueue($true) }
     if ($Variant.failEnd) { $script:endFailures = 2 }
@@ -296,6 +298,72 @@ try {
     $expectedReceipt = if ($failEnd) { Get-AgentPoolsEndReceiptLine $receipt.binding 'chase-sets-controller' } else { '' }
     Assert-LaneWork ([IO.File]::ReadAllText($proofPath) -ceq $expectedReceipt) 'failed terminal transport after degraded spec retains exact pending receipt, accepted transport clears it'
   }
+  # The last variant left both publishes denied, both end attempts failed, and
+  # the pending receipt intact. The real launcher has since removed its owner.
+  . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
+  $routingTestScope = Enter-RoutingDataTestScope
+  try {
+    $null = New-RoutingDataFixture -Root $routingTestScope.root -Families @(@{name='sol';provider='codex';current='gpt-6.2-sol';historical=@()})
+    $anchor = New-LifecycleOwner 'started'
+    $launchingSpec = [ordered]@{
+      schemaVersion='watchdog-lane/v2'; label=$anchor.label; attemptId='synthetic-degraded-end'; relaunchCount=0; resumeOfLaunchId=$null
+      harness='codex'; model='gpt-6.2-sol'; effort='high'; row=11; placement='provisional'; laneRole='review'
+      originalPromptPath=$path; partialReportPath=$path; errorPath=(Join-Path $root 'test-lane.err.log')
+      worktree=$anchor.worktree; branch=$anchor.branch; head=$anchor.head; launchId=$id
+      ownershipRecordPath=(Join-Path $root "dispatch-launch-$id.json")
+      launcherPid=$anchor.launcherPid; launcherStartIdentity=$anchor.launcherStartIdentity
+      childPid=$null; childStartIdentity=$null; state='launching'; exitCode=$null; updatedAt=[datetime]::UtcNow.ToString('o')
+    }
+    $launchingPath = Join-Path $root 'watchdog-lane-test-lane.json'
+    $launchingBytes = $launchingSpec | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($launchingPath,$launchingBytes)
+    $forbidden = Join-Path $root 'forbidden-relaunch.ps1'
+    [IO.File]::WriteAllText($forbidden, 'throw "unexpected dispatch or log write"')
+    $degradedWatchdog = Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1'
+    $watchdogArgs = @{Label='test-lane'; RuntimeRoot=$root; DispatchScript=$forbidden; LogScript=$forbidden; SynchronousDispatch=$true}
+    function Invoke-DegradedWatchdog { . $degradedWatchdog @watchdogArgs | ConvertFrom-Json }
+    $terminalBytes = [IO.File]::ReadAllText($terminalPath)
+    $pendingBytes = [IO.File]::ReadAllText($proofPath)
+    Assert-LaneWork ($terminalBytes -ceq "agentpools-lane-terminal/v1 $id $($anchor.childPid) $($anchor.childStartIdentity) 17`n") 'terminal evidence binds the exact waited child and observed exit code'
+    $liveAnchor = New-LifecycleOwner 'started'
+    $liveAnchor.childPid = $PID
+    $liveAnchor.childStartIdentity = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+    $liveReceipt = Get-AgentPoolsEndReceipt $root $liveAnchor 'codex' 'gpt-6.2-sol' 'high' $path
+    $liveReceiptBytes = Get-AgentPoolsEndReceiptLine $liveReceipt.binding 'chase-sets-controller'
+    foreach ($refusal in @(
+      @{name='absent'; terminal=$null; ownerRefusal=$true}
+      @{name='foreign launch'; terminal=$terminalBytes.Replace($id,$otherSid); ownerRefusal=$true}
+      @{name='different child'; terminal=$terminalBytes.Replace($anchor.childStartIdentity,'2026-12-04T20:00:02.0000000Z')}
+      @{name='live child'; terminal="agentpools-lane-terminal/v1 $id $($liveAnchor.childPid) $($liveAnchor.childStartIdentity) 17`n"; receipt=$liveReceiptBytes}
+    )) {
+      if ($refusal.terminal) { [IO.File]::WriteAllText($terminalPath,$refusal.terminal) }
+      else { [IO.File]::Delete($terminalPath) }
+      $testReceipt = if ($refusal.receipt) { $refusal.receipt } else { $pendingBytes }
+      [IO.File]::WriteAllText($proofPath,$testReceipt)
+      $script:requests.Clear()
+      try {
+        $observed = Invoke-DegradedWatchdog
+        Assert-LaneWork (-not $refusal.ownerRefusal -and $observed.status -ceq 'OBSERVATION_ONLY' -and -not $observed.relaunch) "untrusted terminal evidence grants no recovery: $($refusal.name)"
+      } catch {
+        if (-not $refusal.ownerRefusal -or $_.Exception.Message -cne 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE') { throw }
+      }
+      Assert-LaneWork ($script:requests.Count -eq 0 -and [IO.File]::ReadAllText($proofPath) -ceq $testReceipt -and
+        [IO.File]::ReadAllText($launchingPath) -ceq $launchingBytes) "untrusted terminal evidence cannot send end or consume the receipt: $($refusal.name)"
+    }
+    [IO.File]::WriteAllText($terminalPath,$terminalBytes)
+    [IO.File]::WriteAllText($proofPath,$pendingBytes)
+    $script:requests.Clear()
+    $recovered = Invoke-DegradedWatchdog
+    Assert-LaneWork ($recovered.status -ceq 'OBSERVATION_ONLY' -and -not $recovered.relaunch -and
+      $script:requests.Count -eq 1 -and $script:requests[0].ended -and $script:requests[0].id -ceq $id -and
+      $script:requests[0].rootSid -ceq $sid -and [IO.File]::ReadAllText($proofPath) -ceq '' -and
+      [IO.File]::ReadAllText($launchingPath) -ceq $launchingBytes) "degraded terminal accounting delivers exactly one matching end without changing the stale spec (status=$($recovered.status), requests=$($script:requests.Count))"
+    $repeated = Invoke-DegradedWatchdog
+    Assert-LaneWork ($repeated.status -ceq 'OBSERVATION_ONLY' -and -not $repeated.relaunch -and $script:requests.Count -eq 1) 'acknowledged degraded end cannot be replayed or used to relaunch'
+  } finally {
+    Exit-RoutingDataTestScope $routingTestScope
+    [IO.File]::Delete($launchingPath)
+  }
   foreach ($variant in @(
     @{state='launching';fake=$false;verifier=$false},
     @{state='started';fake=$true;verifier=$false},
@@ -327,6 +395,7 @@ $runtimeFull=$PSScriptRoot
 $specBytes=Get-Content -LiteralPath $specPath -Raw
 $spec=$specBytes|ConvertFrom-Json -DateKind String
 $partial=$spec.partialReportPath
+$accountingOnly=$false;$agentPoolsEndSpec=$spec
 $ownerState='dead';$descendantState='none';$stopped=$true;$fixture=$null;$interrupted=$false
 function Invoke-WebRequest { throw 'mock subprocess terminal transport unavailable' }
 '@
@@ -339,6 +408,7 @@ function Invoke-WebRequest { throw 'mock subprocess terminal transport unavailab
     if ($Variant.otherChild) { $spec.childStartIdentity='2026-12-04T20:00:02Z' }
     if ($Variant.otherRoute) { $spec.effort='medium' }
     $runtimeFull=$root; $partial=$path; $fixture=$Variant.fixture
+    $accountingOnly=$false; $agentPoolsEndSpec=$spec
     $ownerState=if ($Variant.owner) { $Variant.owner } else { 'dead' }
     $descendantState=if ($Variant.descendant) { $Variant.descendant } else { 'none' }
     $stopped=-not $Variant.transcriptMoving
