@@ -1287,6 +1287,8 @@ function Get-PlatformDeployObservation {
   $seenRunIds = @{}
   $previousCreated = $null
   $previousRunId = [long]::MaxValue
+  # A later row can invalidate the order or identity of an apparent authority.
+  # Validate the entire bounded list before requesting any jobs.
   foreach ($run in $runs) {
     if (-not (Test-ObjectProperty $run "databaseId") -or
         -not (Test-WholeNumber $run.databaseId 1) -or
@@ -1298,9 +1300,15 @@ function Get-PlatformDeployObservation {
     }
     $runId = [long]$run.databaseId
     $created = ConvertTo-ReviewInstant ([string]$run.createdAt)
-    if ($null -eq $created -or
+    if ($run.createdAt -isnot [string] -or $null -eq $created -or
         $run.status -isnot [string] -or
         $run.status -cnotin @("completed", "queued", "pending", "waiting", "requested", "in_progress") -or
+        ($run.status -ceq "completed" -and
+          ($run.conclusion -isnot [string] -or $run.conclusion -cnotin @(
+            "success", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped", "stale", "startup_failure"
+          ))) -or
+        ($run.status -cne "completed" -and $null -ne $run.conclusion -and
+          ($run.conclusion -isnot [string] -or $run.conclusion -cne "")) -or
         $run.headSha -isnot [string] -or
         [string]$run.headSha -cnotmatch "^[a-f0-9]{40}$" -or
         $seenRunIds.ContainsKey($runId) -or
@@ -1311,6 +1319,10 @@ function Get-PlatformDeployObservation {
     $seenRunIds[$runId] = $true
     $previousCreated = $created
     $previousRunId = $runId
+  }
+
+  foreach ($run in $runs) {
+    $runId = [long]$run.databaseId
     $inFlight = $run.status -cne "completed"
 
     $jobsResult = Invoke-ExternalProcess $GhCommand @(
@@ -1429,15 +1441,16 @@ function Get-PlatformDeployObservation {
       continue
     }
 
+    # Staging success is not deploy success when a later production job failed.
     return [pscustomobject][ordered]@{
       complete = $true
       reason = "DEPLOY_AUTHORITY_OBSERVED"
       status = [string]$staging.status
-      conclusion = [string]$staging.conclusion
+      conclusion = if ($run.conclusion -ceq "success") { [string]$staging.conclusion } else { $run.conclusion }
       runId = $runId
       jobId = $jobId
       headSha = [string]$run.headSha
-      createdAt = $created.ToString("o")
+      createdAt = (ConvertTo-ReviewInstant $run.createdAt).ToString("o")
       nonAuthority = @($nonAuthority)
       unobservableRunId = $null
     }

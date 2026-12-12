@@ -227,6 +227,83 @@ function New-SyntheticStagingJobs(
   }
 }
 
+function Test-DeployRunAuthority {
+  $Pr = 6254
+  $ControllerCandidate = $false
+  $fixtureScenario = (Get-Content $fixture -Raw | ConvertFrom-Json -DateKind String).scenarios.'unhealthy-deploy'
+  $observation = Copy-TestValue $fixtureScenario.observations[0]
+  $review = @{ state = 'authorized'; currentHead = $headA; latest = @{
+      reviewedHead = $headA; outcome = 'PASS'; receiptIdentity = 'a' * 64
+    } }
+  $pending = New-SyntheticDeployRun 33 '2030-08-03T00:00:00Z' 'pending' $null
+  $red = New-SyntheticDeployRun 22 '2030-08-02T00:00:00Z' 'completed' 'failure'
+  $green = New-SyntheticDeployRun 11 '2030-08-01T00:00:00Z'
+  $jobsById = @{
+    '22' = New-SyntheticStagingJobs 220 'completed' 'failure' 1
+    '11' = New-SyntheticStagingJobs 110 'completed' 'success' 1
+  }
+  $queries = [Collections.Generic.List[string]]::new()
+  function Invoke-ExternalProcess([string]$Command, [string[]]$Arguments) {
+    if ($Arguments[0] -ceq 'run') {
+      return @{ exitCode = 0; stdout = ConvertTo-Json -InputObject $runList -Depth 10 }
+    }
+    if ($Arguments[1] -notmatch '/actions/runs/(\d+)/jobs\?') { throw 'Unexpected deploy request' }
+    $id = $Matches[1]
+    $queries.Add($id)
+    if ($id -eq '33') { return @{ exitCode = 1; stdout = '' } }
+    return @{ exitCode = 0; stdout = ConvertTo-Json -InputObject $jobsById[$id] -Depth 10 }
+  }
+
+  # The direct repair path already qualifies a fully reviewed product head on
+  # completed red. A pending run must neither confer nor remove that authority.
+  foreach ($runList in @(@($red, $green), @($pending, $red, $green))) {
+    $queries.Clear()
+    $observation.deploy = Get-PlatformDeployObservation
+    $observation.complete = $observation.deploy.complete
+    foreach ($scope in @('deployable', 'unknown')) {
+      $observation['changeScope'] = if ($scope -ceq 'deployable') { New-SyntheticChangeScope 'deployable' } else { $null }
+      $decision = Test-PreflightObservation $observation $review
+      $direct = Test-DirectLandingAuthorityComplete $observation $review
+      Assert-True ($decision.status -ceq 'refused' -and $decision.reason -ceq 'DEPLOY_UNHEALTHY' -and
+        $direct -and $observation.deploy.runId -eq 22 -and $queries -cnotcontains '11') `
+        "$scope runs=$($runList.Count) completed red: $($decision.status)/$($decision.reason) direct=$direct queries=$queries"
+      $ControllerCandidate = $true
+      Assert-True (-not (Test-DirectLandingAuthorityComplete $observation $review)) 'controller candidates never qualify for direct repair'
+      $ControllerCandidate = $false
+      Assert-True (-not (Test-DirectLandingAuthorityComplete $observation $null)) 'in-flight rows cannot authorize an unreviewed head'
+    }
+  }
+
+  $jobsById['22'] = New-SyntheticStagingJobs 220 'completed' 'success' 1
+  $jobsById['22'].jobs += @{ name = 'Deploy Production'; status = 'completed'; conclusion = 'failure' }
+  $jobsById['22'].total_count = 2
+  foreach ($runList in @(@($red, $green), @($pending, $red, $green))) {
+    $queries.Clear()
+    $observation.deploy = Get-PlatformDeployObservation
+    $observation.complete = $observation.deploy.complete
+    $decision = Test-PreflightObservation $observation $review
+    Assert-True ($decision.status -ceq 'refused' -and $decision.reason -ceq 'DEPLOY_UNHEALTHY' -and
+      $observation.deploy.conclusion -ceq 'failure' -and $observation.deploy.runId -eq 22 -and $queries -cnotcontains '11') `
+      "failed production runs=$($runList.Count): $($decision.reason) conclusion=$($observation.deploy.conclusion) queries=$queries"
+  }
+
+  foreach ($case in @('out-of-order', 'reversed-tie', 'duplicate', 'bad-head', 'malformed-conclusion', 'unknown-conclusion')) {
+    $runList = Copy-TestValue @($pending, $green, $red)
+    switch ($case) {
+      'out-of-order' {}
+      'reversed-tie' { $runList[2].createdAt = $green.createdAt }
+      'duplicate' { $runList[2].createdAt = '2030-07-31T00:00:00Z'; $runList[2].databaseId = 11 }
+      'bad-head' { $runList[2].createdAt = '2030-07-31T00:00:00Z'; $runList[2].headSha = 'bad' }
+      'malformed-conclusion' { $runList = Copy-TestValue @($pending, $red, $green); $runList[1].conclusion = @{ value = 'success' } }
+      'unknown-conclusion' { $runList = Copy-TestValue @($pending, $red, $green); $runList[1].conclusion = 'unknown' }
+    }
+    $queries.Clear()
+    $deploy = Get-PlatformDeployObservation
+    Assert-True (-not $deploy.complete -and $deploy.diagnostic -ceq 'RUN_LIST_ROW_INVALID' -and $queries.Count -eq 0) `
+      "$case must fail before any jobs query: diagnostic=$($deploy.diagnostic) authority=$($deploy.runId) queries=$queries"
+  }
+}
+
 function Set-DeployFixtures($Runs, [hashtable]$JobsByRun) {
   $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture `
     ("runs-" + [guid]::NewGuid().ToString("N") + ".json") $Runs
@@ -1513,6 +1590,9 @@ foreach ($functionName in @(
     "Test-JsonTokenClosure", "ConvertFrom-ClosedJson", "Get-ChangeScopeOutputMaps",
     "Test-RequiredCheckInstant", "ConvertTo-RequiredCheckProvenance", "New-RequiredCheckReduction",
     "Reduce-RequiredCheckObservations", "New-FailClosedChangeScopeObservation", "Get-HostedChangeScopeObservation",
+    "Get-PlatformDeployObservation", "New-IncompleteDeployObservation", "ConvertTo-EffectiveChangeScope",
+    "Test-DeployScopeExemption", "Test-PreflightPullObservation", "Test-PreflightObservation",
+    "Test-NonHoldPreflightObservation", "Test-DirectLandingAuthorityComplete",
     "ConvertTo-CanonicalJson", "Get-ObservedType", "New-FieldEvidence", "Get-ScalarFieldEvidence",
     "Get-NestedObjectFieldEvidence", "ConvertTo-QueueEntryObservation", "Get-StableEntryConjuncts",
     "New-EnqueueMutationResult", "Get-RetryConsumptionRefName", "Test-RetryAttemptPolicy", "ConvertTo-RemoteRefObservation",
@@ -4582,6 +4662,8 @@ try {
 
   $deployHistory = New-History @((New-Pass $headA))
   if ($RegressionOnly -in @("All", "DeployCompletionOnly")) {
+    Test-DeployRunAuthority
+    Write-Output 'PASS completed red direct qualification, failed production, and whole deploy list validation'
     $activeRun = [long]9007199254740603
     $previousRun = [long]9007199254740602
     $oldGreenRun = [long]9007199254740601
@@ -4642,8 +4724,9 @@ try {
       $activeStatus = if ($case.latest -in @('in_progress', 'unknown')) { $case.latest } else { 'completed' }
       $activeConclusion = if ($activeStatus -ceq 'completed') { $case.latest } else { $null }
       $runs[0].status = if ($activeStatus -ceq 'unknown') { 'completed' } else { $activeStatus }
-      $runs[0].conclusion = $activeConclusion
-      $runs[1].conclusion = $case.prior
+      # Keep workflow rows valid when isolating malformed or unavailable jobs.
+      $runs[0].conclusion = if ($runs[0].status -ceq 'completed' -and -not $activeConclusion) { 'success' } else { $activeConclusion }
+      $runs[1].conclusion = if ($case.prior -ceq 'unreadable') { 'success' } else { $case.prior }
       if ($case.prior -ceq 'missing') { $runs = @($runs[0]) }
       Set-DeployFixtures $runs @{
         "$activeRun" = New-SyntheticStagingJobs 8007199254740603 $activeStatus $activeConclusion 1
@@ -4947,7 +5030,7 @@ if ([string]$staging.status -ceq "in_progress") {
     $duplicateRunControl = Invoke-LoggedProductionPreflight $deployHistory
     Assert-True ($duplicateRunControl.result.status -eq "unknown" -and
       [long]$duplicateRunControl.result.observations.initial.deploy.unobservableRunId -eq $duplicateRun -and
-      (Get-JobQueryCount $duplicateRunControl $duplicateRun) -eq 1 -and
+      (Get-JobQueryCount $duplicateRunControl $duplicateRun) -eq 0 -and
       (Get-JobQueryCount $duplicateRunControl $duplicateRunOlder) -eq 0) `
       "a duplicate run ID is unreadable even when its timestamps differ"
 
