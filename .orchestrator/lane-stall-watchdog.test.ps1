@@ -1882,7 +1882,72 @@ while(-not(Test-Path -LiteralPath $Identity)){Start-Sleep -Milliseconds 50}
   $ruledOld=New-Spec 'historical-opus-todd-placement' 'claude-opus-5' high 0 4 override-Todd
   $result=Invoke-Watchdog $ruledOld $ruledOld.spec.label
   Assert-True ($result.status-ceq'RETIRED_MODEL_REQUIRES_REDISPATCH'-and-not$result.relaunch) 'historical Todd placement lost predecessor refusal'
-  if(-not $Part -or $Part -ceq 'watchdog-foundation') { Test-SonnetCutover; Test-ExplicitRoutingRelaunch }
+  if(-not $Part -or $Part -ceq 'watchdog-foundation') {
+    Test-SonnetCutover
+    Test-ExplicitRoutingRelaunch
+    $split = New-Spec 'synthetic-running-spec-split'
+    $split.spec.state = 'launching'
+    $split.spec.childPid = $null; $split.spec.childStartIdentity = $null; $split.spec.exitCode = $null
+    $split.spec.launcherPid = [long]$PID
+    $split.spec.launcherStartIdentity = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+    Save-Spec $split
+    $held = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 90') -WindowStyle Hidden -PassThru
+    try {
+      $ownerPath = $split.spec.ownershipRecordPath
+      $owner = [ordered]@{
+        schemaVersion=4; launchId=$split.spec.launchId; laneRole=$split.spec.laneRole; state='started'
+        promptPath=(Join-Path $runtime "dispatch-heavy-verifier-$($split.spec.launchId).prompt.txt"); reviewIsolationRoot=$null
+        launcherPid=$split.spec.launcherPid; launcherStartIdentity=$split.spec.launcherStartIdentity; recordedAt=[datetime]::UtcNow.ToString('o')
+        childPid=$held.Id; childStartIdentity=$held.StartTime.ToUniversalTime().ToString('o')
+        worktree=$split.spec.worktree; lane=(Split-Path -Leaf $split.spec.worktree); identityMode='branch'
+        branch=$split.spec.branch; head=$split.spec.head; label=$split.spec.label; transcriptPath=$split.partial
+      }
+      $splitInvocation = @{
+        Label=$split.spec.label; RuntimeRoot=$runtime; HistoryPath=$history; DispatchScript=$stub; SynchronousDispatch=$true
+      }
+      $snapshotRuntime = {
+        @(Get-ChildItem -LiteralPath $runtime -File | Get-FileHash | ForEach-Object { "$($_.Path):$($_.Hash)" }) -join ','
+      }
+      $writeOwner = { param($Value) [IO.File]::WriteAllText($ownerPath,($Value | ConvertTo-Json -Compress)) }
+      & $writeOwner $owner
+      $before = & $snapshotRuntime
+      $observedSplit = & $watchdog @splitInvocation | ConvertFrom-Json
+      Assert-True ($observedSplit.status -ceq 'OBSERVATION_ONLY' -and $observedSplit.diagnosis -ceq 'WATCHDOG_RUNNING_SPEC_DEGRADED' -and
+        -not $observedSplit.relaunch -and $before -ceq (& $snapshotRuntime)) 'split native owner can be observed without any filesystem write'
+      $split.spec.state = 'running'; $split.spec.childPid = [long]$owner.childPid; $split.spec.childStartIdentity = $owner.childStartIdentity
+      Save-Spec $split
+      $observedRunning = & $watchdog @splitInvocation | ConvertFrom-Json
+      Assert-True ($observedRunning.status -ceq 'LIVE_SLOW' -and -not $observedRunning.relaunch) 'next read after normal publication uses the unchanged running path for the same live child'
+      $split.spec.state = 'launching'; $split.spec.childPid = $null; $split.spec.childStartIdentity = $null
+      Save-Spec $split
+      $mismatches = [ordered]@{
+        launchId=[guid]::NewGuid().ToString()
+        worktree=(Join-Path $root "foreign/$($owner.lane)")
+        transcriptPath=(Join-Path $runtime 'foreign.jsonl')
+        launcherPid=($PID + 1)
+        launcherStartIdentity=([datetime]::UtcNow.AddDays(-1).ToString('o'))
+        childStartIdentity=([datetime]::UtcNow.AddDays(-1).ToString('o'))
+        head=('b'*40)
+      }
+      foreach ($field in @($mismatches.Keys)+@('missing-owner','dead-child')) {
+        $candidate = [ordered]@{}; foreach ($key in $owner.Keys) { $candidate[$key] = $owner[$key] }
+        switch ($field) {
+          'missing-owner' { [IO.File]::Delete($ownerPath) }
+          'dead-child' { $held.Kill(); $held.WaitForExit(); & $writeOwner $owner }
+          default { $candidate[$field] = $mismatches[$field]; & $writeOwner $candidate }
+        }
+        $before = & $snapshotRuntime
+        $reason = $null
+        try { & $watchdog @splitInvocation | Out-Null } catch { $reason = $_.Exception.Message }
+        Assert-True ($reason -ceq 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE' -and $before -ceq (& $snapshotRuntime)) "split owner $field cannot grant adoption, vacancy, or mutation"
+      }
+      Write-Output 'PASS started/launching split observes only; normal publication and exact binding negatives'
+    } finally {
+      if (-not $held.HasExited) { $held.Kill(); [void]$held.WaitForExit(5000) }
+      $held.Dispose()
+      [IO.File]::Delete($split.spec.ownershipRecordPath)
+    }
+  }
   if(-not $Part) { Test-QuotaNoEscalation }
   if(-not $Part) { Test-PolicyFallback; Test-PolicyFallbackMutants }
   $same=New-Spec 'same-config';$sameResult=Invoke-Watchdog $same 'same';Assert-True ($sameResult.status-ceq'RELAUNCHED'-and$sameResult.model-ceq'gpt-6.1-sol'-and$sameResult.effort-ceq'high') 'dead owner was not relaunched same-config'

@@ -636,18 +636,54 @@ if($hostHold -and -not(Assert-HostHoldRelease $hostHold $runtimeFull $Label)){
   [pscustomobject]@{schemaVersion='watchdog-observation-result/v1';status='OBSERVATION_ONLY';relaunch=$false;diagnosis='HOST_HOLD';holdState='HELD';holdPath=$effectiveHostHoldPath}|ConvertTo-Json -Compress;return
 }
 $fixture=if($ObservationFixture){Get-Content -LiteralPath $ObservationFixture -Raw|ConvertFrom-Json -DateKind String -ErrorAction Stop}else{$null}
+$record=$null
 if(-not$fixture-and(Test-Path -LiteralPath $expectedOwner -PathType Leaf)){
   $record=Get-ValidatedDispatchOwnershipRecord $expectedOwner $runtimeFull ([IO.Path]::GetTempPath())
   if($null-eq$record-or[string]$record.launchId-cne[string]$spec.launchId-or[int64]$record.launcherPid-ne[int64]$spec.launcherPid-or
     [string]$record.launcherStartIdentity-cne[string]$spec.launcherStartIdentity-or
-    ($record.state-ceq'started'-and([int64]$record.childPid-ne[int64]$spec.childPid-or[string]$record.childStartIdentity-cne[string]$spec.childStartIdentity))){throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE'}
+    ($spec.state-cne'launching'-and$record.state-ceq'started'-and([int64]$record.childPid-ne[int64]$spec.childPid-or[string]$record.childStartIdentity-cne[string]$spec.childStartIdentity))){throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE'}
 }
 $partial=[IO.Path]::GetFullPath($(if($TranscriptPath){$TranscriptPath}else{[string]$spec.partialReportPath}))
 if(-not[string]::Equals($partial,[IO.Path]::GetFullPath([string]$spec.partialReportPath),[StringComparison]::OrdinalIgnoreCase)-or-not(Test-Path -LiteralPath $partial -PathType Leaf)){throw 'WATCHDOG_UNKNOWN_PARTIAL'}
-$ownerState=if($fixture){[string]$fixture.ownerState}else{Get-WatchdogOwnerState $spec}
-$descendantState=if($fixture){[string]$fixture.descendantState}else{Get-WatchdogDescendantState $spec}
+$agentPoolsEndSpec = $spec
+$accountingOnly = $false
+if (-not $fixture -and $spec.state -ceq 'launching') {
+  if ($record -and $record.state -ceq 'started') {
+    # This can be a denied publication or a read during normal publication.
+    # Neither is restart, cleanup, acknowledgement, or terminal authority.
+    if ($record.schemaVersion -notin @(4,5) -or $record.label -cne $Label -or $record.laneRole -cne $laneRole -or
+        [string]$record.head -cne [string]$spec.head -or [string]$record.branch -cne [string]$spec.branch -or
+        -not (Test-DispatchSameCanonicalPath $record.worktree $spec.worktree) -or
+        -not (Test-DispatchSameCanonicalPath $record.transcriptPath $partial) -or
+        $interrupted -ne ($record.schemaVersion -eq 5) -or
+        ($interrupted -and [string]$record.interruptedIntegration -cne [string]$spec.interruptedIntegration)) {
+      throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE'
+    }
+    if ((Get-WatchdogProcessIdentityState $record.childPid $record.childStartIdentity) -ceq 'live') {
+      [pscustomobject]@{schemaVersion='watchdog-observation-result/v1';status='OBSERVATION_ONLY';relaunch=$false;laneRole=$laneRole;diagnosis='WATCHDOG_RUNNING_SPEC_DEGRADED'} | ConvertTo-Json -Compress
+      return
+    }
+  }
+  if (-not $record -or $record.state -ceq 'started') {
+    # Only the wrapper's terminal evidence can fill the missing child fields.
+    # It does not change the spec or establish terminal/restart authority.
+    $terminal = $null
+    try {
+      . (Join-Path $PSScriptRoot 'agentpools-lane-work.ps1')
+      $terminal = Read-AgentPoolsTerminalEndEvidence $runtimeFull $spec.launchId
+    } catch { }
+    if (-not $terminal -or ($record -and ($record.childPid -ne $terminal.childPid -or
+        $record.childStartIdentity -cne $terminal.childStartIdentity))) { throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE' }
+    $agentPoolsEndSpec = $spec.PSObject.Copy()
+    $agentPoolsEndSpec.childPid = $terminal.childPid
+    $agentPoolsEndSpec.childStartIdentity = $terminal.childStartIdentity
+    $accountingOnly = $true
+  }
+}
+$ownerState=if($fixture){[string]$fixture.ownerState}else{Get-WatchdogOwnerState $agentPoolsEndSpec}
+$descendantState=if($fixture){[string]$fixture.descendantState}else{Get-WatchdogDescendantState $agentPoolsEndSpec}
 $stopped=if($fixture){$fixture.transcriptStopped-eq$true}else{$true}
-$pendingAgentPoolsEnd = -not $fixture -and $spec.state -cin @('running','exited') -and $ownerState -ceq 'dead' -and $descendantState -ceq 'none' -and $stopped -and
+$pendingAgentPoolsEnd = -not $fixture -and ($accountingOnly -or $spec.state -cin @('running','exited')) -and $ownerState -ceq 'dead' -and $descendantState -ceq 'none' -and $stopped -and
   [IO.File]::Exists((Join-Path $runtimeFull "agentpools-lane-end-$($spec.launchId).receipt"))
 if ($pendingAgentPoolsEnd) {
   try {
@@ -656,13 +692,17 @@ if ($pendingAgentPoolsEnd) {
     if ((Get-Content -LiteralPath $specPath -Raw) -ceq $specBytes) {
       # The batch reads stdout as exactly one JSON observation. The native
       # pwsh -File host otherwise renders Write-Warning there as well.
-      Repair-AgentPoolsLaneEnd $runtimeFull $spec $agentPoolsRoot 3>&1 | ForEach-Object {
+      Repair-AgentPoolsLaneEnd $runtimeFull $agentPoolsEndSpec $agentPoolsRoot 3>&1 | ForEach-Object {
         if ($_ -is [Management.Automation.WarningRecord]) { [Console]::Error.WriteLine("WARNING: $($_.Message)") }
       }
     }
   } catch {
     [Console]::Error.WriteLine("WARNING: AgentPools end reconciliation unavailable (launch $($spec.launchId)); continuing watchdog observation.")
   }
+}
+if ($accountingOnly) {
+  [pscustomobject]@{schemaVersion='watchdog-observation-result/v1';status='OBSERVATION_ONLY';relaunch=$false;laneRole=$laneRole;diagnosis='WATCHDOG_DEGRADED_END_ACCOUNTING'} | ConvertTo-Json -Compress
+  return
 }
 $observed=if($fixture){[datetimeoffset]::Parse([string]$fixture.observedAt).ToUniversalTime()}else{[datetimeoffset]::Parse($ObservedAt).ToUniversalTime()}
 $now=if($fixture){[datetimeoffset]::Parse([string]$fixture.nowUtc).ToUniversalTime()}else{[datetimeoffset]::UtcNow}
