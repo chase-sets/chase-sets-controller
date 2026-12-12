@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param([string]$LauncherPath=(Join-Path $PSScriptRoot 'dispatch-lane.ps1'),
   [ValidateSet('all','policy','current','admission','explicit','lkg','evidence','ledger-readers','capacity-shadow','capacity-active','capacity-validation','capacity-matrix','capacity-history','capacity-override','capacity-exemptions','capacity-logger','capacity-reserve','capacity-roles','capacity-continuation')][string]$Case='all',
-  [string]$EvidenceDir,[switch]$CapacityMutantsOnly,[string]$Part='')
+  [string]$EvidenceDir,[switch]$CapacityMutantsOnly,[string]$Part='',[string]$CapacityProbe='')
 $ErrorActionPreference='Stop'; . (Join-Path $PSScriptRoot 'suite-parts.ps1')
-Assert-SuiteSelection $Part (Get-SuiteRoutingParts ([IO.File]::ReadAllText($PSCommandPath))) $PSBoundParameters @('Case','CapacityMutantsOnly')
+Assert-SuiteSelection $Part (Get-SuiteRoutingParts ([IO.File]::ReadAllText($PSCommandPath))) $PSBoundParameters @('Case','CapacityMutantsOnly','CapacityProbe')
+if($CapacityProbe -and ($Case -notlike 'capacity-*' -or $CapacityMutantsOnly)){throw 'A probe requires one capacity case'}
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'routing-data-test-support.ps1')
 . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1')
@@ -86,8 +87,139 @@ function Assert-HistoryModels([string[]]$Expected,[string]$Artifact='code',[int]
   $history=Get-CapacityAuthorHistory @args
   Assert-True ($history.complete -and ((@($history.models|Sort-Object -Unique)-join ',') -ceq (@($Expected|Sort-Object -Unique)-join ','))) "complete $Artifact history retains exact author attribution expected=[$(@($Expected|Sort-Object -Unique)-join ',')] actual=[$(@($history.models|Sort-Object -Unique)-join ',')] complete=$($history.complete) at=$((Get-PSCallStack)[1].ScriptLineNumber)"
 }
+# Only a measured transition to the specific broken result is a mutant kill.
+# Setup errors, unrelated assertions and unexpected observations never emit this verdict.
+function Assert-Probe($Actual,[string]$Intact,[string]$Mutated) {
+  if([string]$Actual -ceq $Intact){ Write-Output "PASS guard=$CapacityProbe observed=$Actual";return }
+  if([string]$Actual -cne $Mutated){throw "Unexpected $CapacityProbe observation: [$Actual]; expected [$Intact] or [$Mutated]"}
+  Write-Output "ASSERTION FAILED: guard=$CapacityProbe expected=$Intact actual=$Actual"
+  exit 1
+}
+function Test-CapacityProbe {
+  . (Join-Path (Split-Path -Parent $LauncherPath) 'routing-data.ps1') -Library
+  $f=Copy-Forecast
+  if($Case -ceq 'capacity-validation'){
+    $expected='malformed';$mutated='in-force'
+    switch($CapacityProbe){
+      'duration-omitted' { $f.staleAfter=[DateTimeOffset]::UtcNow.AddHours(1).ToString('o') }
+      'digest-omitted' { $f.decisionDigest='bad' }
+      'mode-omitted' { $f.mode='paused';$mutated='shadow' }
+      'format-omitted' { $f.format='other' }
+      'object-omitted' { $f.providers=@($f.providers) }
+      'provider-state-omitted' { $f.providers.codex.state='other' }
+      'stale-omitted' { $f.staleAfter=[DateTimeOffset]::UtcNow.ToString('o');$expected='stale' }
+      'unknown-omitted' { $f.providers.claude.state='unknown';$expected='unknown' }
+      'steps-integer-omitted' { $f.balance.steps=1.5 }
+      'toward-presence-omitted' { $f.balance.PSObject.Properties.Remove('toward') }
+      'steps-upper-omitted' { $f.balance.steps=5 }
+      'steps-lower-omitted' { $f.balance.steps=-1 }
+      'instant-syntax-omitted' { $f.generatedAt=$f.generatedAt.Replace('T',' ') }
+      default { throw "Unknown forecast probe: $CapacityProbe" }
+    }
+    Set-Forecast $f
+    Assert-Probe (Get-CapacityForecast -StateRoot $fixture.stateRoot).status $expected $mutated
+    return
+  }
+  $branch=(& git -C $repo branch --show-current).Trim()
+  $author=@{kind='dispatch';laneRole='implementation';model='claude-opus-5-5';branch=$branch;issue=900042}
+  $history=Join-Path $runtime 'dispatch-log.jsonl'
+  switch($CapacityProbe){
+    'explicit-guard-omitted' {
+      $fixture.registry.families.astra.current='gpt-6.3-astra'
+      $fixture.registry.models['gpt-6.3-astra']=$fixture.registry.models['gpt-6-astra']
+      $fixture.registry.models.Remove('gpt-6-astra')
+      Write-State
+      $pin=@{Model='gpt-6.3-astra';Effort='high';Placement='override-Todd'}
+      $active=Plan $pin
+      $f.mode='shadow';Set-Forecast $f
+      $shadow=Plan $pin
+      foreach($p in @($active,$shadow)){
+        Assert-True ($p.capacityDecisionDigest -ceq $f.decisionDigest) 'pinned route evaluated the forecast'
+      }
+      Assert-True ($active.capacityForecastStatus -ceq 'in-force' -and $null -eq $active.capacityShadowFlip -and
+        $shadow.capacityForecastStatus -ceq 'shadow' -and $null -eq $shadow.capacityFlip -and
+        $shadow.harness -ceq 'codex' -and $shadow.routing.model -ceq $pin.Model -and
+        $shadow.routing.effort -ceq 'high' -and $shadow.routing.slot -ceq 'explicit') 'active and shadow retain their mode'
+      $route="$($active.harness)/$($active.routing.model)/$($active.routing.effort)"
+      $proposal=$shadow.capacityShadowFlip
+      if($null -eq $active.capacityFlip -and $null -eq $proposal){
+        Assert-True ($active.routing.slot -ceq 'explicit' -and $active.capacityFlipSkip -ceq 'EXPLICIT_SELECTION' -and
+          $shadow.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') 'both pinned routes skip without proposing'
+        $observed="$route EXPLICIT_SELECTION shadow=none"
+      }else{
+        Assert-True ($null -eq $active.capacityFlipSkip -and $null -eq $shadow.capacityFlipSkip -and
+          $proposal.from.slot -ceq 'explicit' -and $proposal.to.slot -ceq 'claude.primary' -and
+          $proposal.to.family -ceq 'opus' -and $proposal.to.effort -ceq 'medium') 'unexpected explicit flip shape'
+        $observed="$route from=$($active.capacityFlip.from.slot) shadow=$($proposal.to.slot)"
+      }
+      Assert-Probe $observed 'codex/gpt-6.3-astra/high EXPLICIT_SELECTION shadow=none' 'claude/claude-opus-5-5/medium from=explicit shadow=claude.primary'
+    }
+    'fable-row-restriction-restored' {
+      $fixture.policy.rows['4'].slots['claude.primary'].family='fable';Write-State
+      $p=Plan
+      Assert-Probe "$($p.routing.model)/$($p.capacityFlipSkip)" 'claude-fable-5-1/' 'gpt-6.1-sol/SLOT_NOT_ADMITTED'
+    }
+    'third-model-authorship-restored' {
+      Write-History @($author)
+      $p=Plan @{LaneRole='review';Issue=900042;ReviewArtifact='code';Row=11}
+      Assert-Probe "$($p.routing.model)/$($p.capacityFlipSkip)" 'claude-opus-5-5/' 'gpt-6.1-sol/REVIEWER_INDEPENDENCE'
+    }
+    'override-omission' {
+      $selection=Resolve-RoutingSelection -Row 4 -Harness codex -ReadOnly
+      $p=Resolve-CapacityRouting -Selection $selection -HistoryPath $history -Branch $branch -Exempt $true
+      Assert-Probe "$($p.capacityForecastStatus)/$($p.selection.harness)" 'not-evaluated/codex' 'in-force/claude'
+    }
+    'non-prefix-flip' {
+      $f.balance.toward='codex';$f.balance.steps=1;Set-Forecast $f
+      Assert-Probe (Plan @{Harness='claude';Row=4}).routing.slot 'claude.primary' 'codex.primary'
+    }
+    'claude-prefix-restored' {
+      $f.balance.steps=1;Set-Forecast $f
+      Assert-Probe (Plan).routing.slot 'claude.primary' 'codex.primary'
+    }
+    'ruled-placement-omitted' { Assert-Probe (Plan @{Row=11}).capacityFlip.to.placement 'override-Todd' 'provisional' }
+    'shadow-applied' {
+      $p=Plan
+      Assert-Probe "$($p.harness)/$($p.capacityShadowFlip.to.slot)/$($p.capacityFlip.to.slot)" 'codex/claude.primary/' 'claude//claude.primary'
+    }
+    'own-row-effort' { Assert-Probe (Plan).routing.effort 'medium' 'high' }
+    'artifact-required-omitted' {
+      $p=Plan @{LaneRole='review';Row=11;Issue=900042}
+      Assert-Probe "$($p.capacityFlipSkip)/$($p.capacityFlip.to.slot)" 'REVIEWER_HISTORY_UNKNOWN/' '/claude.fallback'
+    }
+    'lifecycle-brief-author-omitted' { $author.kind='lane-complete';$author.laneRole='planning';Assert-Probe (Get-CapacityAuthorArtifact ([pscustomobject]$author)) 'brief' '' }
+    'lifecycle-code-author-omitted' { $author.kind='lane-complete';Assert-Probe (Get-CapacityAuthorArtifact ([pscustomobject]$author)) 'code' '' }
+    'planning-receipt-authorship-restored' { $author.kind='review-complete';$author.laneRole='planning';Assert-Probe (Get-CapacityAuthorArtifact ([pscustomobject]$author)) 'lifecycle' 'brief' }
+    'code-exclusion-dropped' { Assert-Probe (Get-CapacityAuthorArtifact ([pscustomobject]$author)) 'code' '' }
+    'brief-authors-merged' { $author.laneRole='planning';Assert-Probe (Get-CapacityAuthorArtifact ([pscustomobject]$author)) 'brief' 'code' }
+    {$_ -cin @('other-artifact-followed','drop-generic-author','drop-patched-reviewer')} {
+      $rows=@($author);$broken=''
+      if($CapacityProbe -ceq 'other-artifact-followed'){
+        $rows+=@{kind='dispatch';laneRole='implementation';model='gpt-6.1-sol';branch=$branch;issue=900043}
+        $broken='claude-opus-5-5,gpt-6.1-sol'
+      }
+      if($CapacityProbe -ceq 'drop-patched-reviewer'){
+        $author.kind='review-complete';$author.laneRole='review';$author.reviewerPatch=$true
+      }
+      Write-History $rows
+      $h=Get-CapacityAuthorHistory -Path $history -Issue 900042 -Artifact code -Registry (Get-RoutingData -ReadOnly).registry
+      Assert-True $h.complete 'probe requires complete author history'
+      Assert-Probe (@($h.models | Sort-Object) -join ',') 'claude-opus-5-5' $broken
+    }
+    {$_ -cin @('partial-history-admitted','duplicate-author-erased','unknown-history-admitted')} {
+      if($CapacityProbe -ceq 'duplicate-author-erased'){
+        [IO.File]::WriteAllText($history,('{"model":"gpt-6-astra",'+($author|ConvertTo-Json -Compress).Substring(1))+"`n")
+      }elseif($CapacityProbe -ceq 'partial-history-admitted'){
+        $author.historyComplete=$false;Write-History @($author)
+      }else{ [IO.File]::WriteAllText($history,"{partial`n") }
+      $p=Plan
+      Assert-Probe "$($p.capacityFlipSkip)/$($p.capacityFlip.to.slot)" 'REVIEWER_HISTORY_UNKNOWN/' '/claude.primary'
+    }
+    default { throw "Unknown capacity probe: $CapacityProbe" }
+  }
+}
 function Test-CapacityCases([string]$Name) {
-  if ($Name -cin @('capacity-roles','capacity-history','capacity-logger')) {
+  if (-not $CapacityProbe -and $Name -cin @('capacity-roles','capacity-history','capacity-logger')) {
     . (Join-Path $PSScriptRoot 'brief-attribution-test-support.ps1')
     Test-BriefAttribution -Mode $Name
     Write-History @()
@@ -319,6 +451,22 @@ function Test-CapacityCases([string]$Name) {
         CapacityForecastStatus=$p.capacityForecastStatus;CapacityDecisionDigest=$p.capacityDecisionDigest;CapacityFlip=$p.capacityFlip
         CapacityShadowFlip=$null;CapacityFlipSkip=$null;OutFile=(Join-Path $root 'capacity-log.jsonl');NoBoard=$true}
       $logger=Join-Path (Split-Path -Parent $LauncherPath) 'log-event.ps1'
+      if($CapacityProbe){
+        if($CapacityProbe -ceq 'nested-validator-omitted'){
+          $base.CapacityFlip.to | Add-Member extra 'unexpected'
+        }elseif($CapacityProbe -cin @('role-row-rule-omitted','logger-ruled-placement-omitted')){
+          $base.CapacityFlip.row=11;$base.Row='11';$base.RoutingSlot=$base.CapacityFlip.to.slot='claude.fallback'
+          $base.Effort=$base.CapacityFlip.to.effort='high'
+        }else{throw "Unknown logger probe: $CapacityProbe"}
+        $result='accepted'
+        try{ & $logger @base | Out-Null }catch{ $result=$_.Exception.Message }
+        switch($CapacityProbe){
+          'nested-validator-omitted' { Assert-Probe $result 'CAPACITY_EVIDENCE_INVALID' 'accepted' }
+          'role-row-rule-omitted' { Assert-Probe $result 'accepted' 'CAPACITY_EVIDENCE_INVALID' }
+          'logger-ruled-placement-omitted' { Assert-Probe $result 'accepted' 'CAPACITY_EVIDENCE_INVALID: own policy slot mismatch' }
+        }
+        return
+      }
       & $logger @base | Out-Null
       $record=Get-Content $base.OutFile -Tail 1 | ConvertFrom-Json -DateKind String
       Assert-True ((Test-DispatchRoutingLedgerEvidence $record) -and @($record.PSObject.Properties).Count -eq 26) 'real logger v3 round trip and five fields'
@@ -609,6 +757,7 @@ function Invoke-Case([string]$Name){
       decision=@{modelWindowStates=@{claude=@{Fable='spend'};codex=@{}}}
     }
     Set-Forecast $validForecast
+    if($CapacityProbe -and $Name -cne 'capacity-logger'){Test-CapacityProbe;return}
     if($Name -cnotin @('capacity-active','capacity-shadow')){Test-CapacityCases $Name;return}
     $fixture.registry.families.astra.current='gpt-6.3-astra'
     $fixture.registry.models['gpt-6.3-astra']=$fixture.registry.models['gpt-6-astra']
@@ -617,7 +766,7 @@ function Invoke-Case([string]$Name){
     $pinned=Plan @{Model='gpt-6.3-astra';Effort='high';Placement='override-Todd'}
     Assert-True ($pinned.harness -ceq 'codex' -and $pinned.routing.model -ceq 'gpt-6.3-astra' -and
       $pinned.routing.effort -ceq 'high' -and $pinned.routing.slot -ceq 'explicit' -and
-      $null -eq $pinned.capacityFlip -and $pinned.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') `
+      $null -eq $pinned.capacityFlip -and $null -eq $pinned.capacityShadowFlip -and $pinned.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') `
       "explicit Codex row 4 must stay pinned; got $($pinned.harness)/$($pinned.routing.model)/$($pinned.routing.effort) status=$($pinned.capacityForecastStatus) from=$($pinned.capacityFlip.from.slot)"
     $claude=@{Harness='claude';Model='claude-opus-5-5';Effort='high';Placement='override-Todd'}
     $f=Copy-Forecast;$f.balance.toward='codex';Set-Forecast $f
@@ -754,6 +903,15 @@ try {
     'capacity-validation','capacity-matrix','capacity-history','capacity-override','capacity-exemptions','capacity-logger',
     'capacity-reserve','capacity-roles','capacity-continuation')
   if(-not $CapacityMutantsOnly){foreach($name in $cases){if($Case-ceq'all'-or$Case-ceq$name){if(Test-SuitePart $Part "case-$name"){Invoke-Case $name}}}}
+  if($Case -ceq 'all'){
+    # The launcher classifies its parent checkout, not the synthetic lane or cwd.
+    # Keep Git metadata in our disposable fixture, never in a caller's EvidenceDir.
+    $checkout=Join-Path $root 'controller'
+    & git init --quiet $checkout
+    Assert-True ($LASTEXITCODE -eq 0) 'controller checkout initialized'
+    & git -C $checkout remote add origin https://github.com/chase-sets/chase-sets-controller.git
+    Assert-True ($LASTEXITCODE -eq 0) 'controller origin configured'
+  }
   if($Case-ceq'all' -and -not $CapacityMutantsOnly){
     $source=[IO.File]::ReadAllText($LauncherPath)
     $mutants=@(
@@ -765,18 +923,26 @@ try {
       @{name='drop-digest';case='evidence';old='-RegistryAuthorityDigest $dispatchRouting.registryAuthorityDigest';new='-RegistryAuthorityDigest "wrong-digest"'},
       @{name='drop-family';case='evidence';old='-RoutingFamily $dispatchRouting.family';new='-RoutingFamily "wrong-family"'},
       @{name='drop-slot';case='evidence';old='-RoutingSlot $dispatchRouting.slot';new='-RoutingSlot "explicit"'})
-    $evidence=if($EvidenceDir){[IO.Path]::GetFullPath($EvidenceDir)}else{Join-Path $root 'mutants'}
+    $evidence=if($EvidenceDir){[IO.Path]::GetFullPath($EvidenceDir)}else{$checkout}
     [void][IO.Directory]::CreateDirectory($evidence)
     foreach($m in $mutants){
       if(-not(Test-SuitePart $Part "routing-mutant-$($m.name)")){continue}
       Assert-True ($source.Contains($m.old)) "mutation seam $($m.name)"
-      $dir=Join-Path $evidence $m.name;[void][IO.Directory]::CreateDirectory($dir)
+      $dir=Join-Path $checkout $m.name;[void][IO.Directory]::CreateDirectory($dir)
       Get-ChildItem -LiteralPath (Split-Path -Parent $LauncherPath) -File | Where-Object Extension -In @('.ps1','.psm1','.cjs') | Copy-Item -Destination $dir
       Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'contracts') -Destination $dir -Recurse
       $mutant=Join-Path $dir 'dispatch-lane.ps1';[IO.File]::WriteAllText($mutant,$source.Replace($m.old,$m.new))
       $log=Join-Path $dir 'child.log';$arguments=@('-NoProfile','-NonInteractive','-File',$PSCommandPath,'-LauncherPath',$mutant,'-Case',$m.case)
       & pwsh @arguments *> $log;$exit=$LASTEXITCODE
       Assert-True ($exit-eq1-and([IO.File]::ReadAllText($log)).Contains('ASSERTION FAILED')) "discriminating mutant $($m.name)"
+      Assert-True (([IO.File]::ReadAllText($log)) -notmatch 'NEXT_WORK_|unexpectedly refused') "routing mutant $($m.name) failed before routing"
+      if($EvidenceDir){
+        $saved=Join-Path $evidence $m.name
+        [void][IO.Directory]::CreateDirectory($saved)
+        Copy-Item -Path (Join-Path $dir '*') -Destination $saved -Recurse -Force
+        $mutant=Join-Path $saved 'dispatch-lane.ps1';$log=Join-Path $saved 'child.log'
+        $arguments[$arguments.IndexOf('-LauncherPath')+1]=$mutant
+      }
       $receipt=[ordered]@{name=$m.name;case=$m.case;exit=$exit;source=$mutant;log=$log;arguments=$arguments}
       [IO.File]::AppendAllText((Join-Path $evidence 'results.jsonl'),(($receipt|ConvertTo-Json -Compress)+[Environment]::NewLine))
       Write-Output "PASS dispatch routing mutant=$($m.name) exit=$exit"
@@ -832,14 +998,25 @@ try {
       if(-not(Test-SuitePart $Part "capacity-mutant-$($m.name)")){continue}
       $source=[IO.File]::ReadAllText((Join-Path (Split-Path -Parent $LauncherPath) $m.file)).Replace("`r`n","`n")
       $old=$m.old.Replace("`r`n","`n");Assert-True ($source.Contains($old)) "capacity mutation seam $($m.name)"
-      $dir=Join-Path $evidence $m.name;[void][IO.Directory]::CreateDirectory($dir)
+      $logs=Join-Path $evidence $m.name;[void][IO.Directory]::CreateDirectory($logs)
+      $dir=Join-Path $checkout $m.name;[void][IO.Directory]::CreateDirectory($dir)
       Get-ChildItem -LiteralPath (Split-Path -Parent $LauncherPath) -File | Where-Object Extension -In @('.ps1','.psm1','.cjs') | Copy-Item -Destination $dir
       Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'contracts') -Destination $dir -Recurse -Force
-      [IO.File]::WriteAllText((Join-Path $dir $m.file),$source.Replace($old,$m.new))
-      $log=Join-Path $dir 'child.log'
-      & pwsh -NoProfile -NonInteractive -File $PSCommandPath -LauncherPath (Join-Path $dir 'dispatch-lane.ps1') -Case $m.case *> $log
+      $arguments=@('-NoProfile','-NonInteractive','-File',$PSCommandPath,'-LauncherPath',(Join-Path $dir 'dispatch-lane.ps1'),'-Case',$m.case,'-CapacityProbe',$m.name)
+      $control=Join-Path $logs 'control.log'
+      & pwsh @arguments *> $control
       $code=$LASTEXITCODE
-      Assert-True ($code -eq 1 -and ([IO.File]::ReadAllText($log)).Contains('ASSERTION FAILED:')) "capacity mutant killed $($m.name) exit=$code"
+      $output=[IO.File]::ReadAllText($control).Trim()
+      Assert-True ($code -eq 0 -and $output.StartsWith("PASS guard=$($m.name) observed=") -and
+        $output -notmatch 'NEXT_WORK_|unexpectedly refused|ASSERTION FAILED|[\r\n]') "intact capacity control $($m.name) exit=$code log=$control"
+      [IO.File]::WriteAllText((Join-Path $dir $m.file),$source.Replace($old,$m.new))
+      $log=Join-Path $logs 'child.log'
+      & pwsh @arguments *> $log
+      $code=$LASTEXITCODE
+      $failure=[IO.File]::ReadAllText($log).Trim()
+      $expected=$output.Substring("PASS guard=$($m.name) observed=".Length)
+      Assert-True ($code -eq 1 -and $failure.StartsWith("ASSERTION FAILED: guard=$($m.name) expected=$expected actual=") -and
+        $failure -notmatch 'NEXT_WORK_|unexpectedly refused|[\r\n]') "capacity mutant killed $($m.name) exit=$code log=$log"
       [IO.File]::AppendAllText((Join-Path $evidence 'capacity-results.jsonl'),(([ordered]@{name=$m.name;case=$m.case;exit=$code;log=$log}|ConvertTo-Json -Compress)+"`n"))
       Write-Output "PASS capacity mutant=$($m.name) exit=$code"
     }

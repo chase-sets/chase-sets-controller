@@ -23,6 +23,11 @@ $newTestPins=@{
 $conservationRetirements=@{
   # #239: dispatch-lane refuses row 6 before routing; capacity-continuation now asserts that refusal for these row-6 plans.
   'dispatch-routing-data.test.ps1'=@(
+    'BinaryExpressionAst:$code -eq 1 -and ([IO.File]::ReadAllText($log)).Contains(''ASSERTION FAILED:'')'
+    'CommandAst:& pwsh -NoProfile -NonInteractive -File $PSCommandPath -LauncherPath (Join-Path $dir ''dispatch-lane.ps1'') -Case $m.case *> $log'
+    'CommandAst:Assert-True ($code -eq 1 -and ([IO.File]::ReadAllText($log)).Contains(''ASSERTION FAILED:'')) "capacity mutant killed $($m.name) exit=$code"'
+    'CommandAst:Join-Path $dir ''child.log'''
+    'CommandAst:Join-Path $root ''mutants'''
     # Explicit selections no longer flip. Retire only the exact superseded fixture nodes;
     # sourceConservation binds the slot-based replacements and the explicit route controls.
     'CommandAst:Plan @{Harness=$from;Model=$model;Effort=''high'';Placement=$(if($from -ceq ''codex''){''provisional''}else{''override-Todd''});Row=$row}'
