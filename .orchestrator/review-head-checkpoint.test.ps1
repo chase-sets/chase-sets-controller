@@ -52,8 +52,11 @@ function Read-WithParseWitness([string]$Path, [hashtable]$Limits = @{}, [string]
         [IO.File]::WriteAllText($script:checkpointAppendPath, $script:checkpointReplacement, [Text.UTF8Encoding]::new($false))
       }
       if ($script:checkpointDiscard) {
+        $store = Join-Path (Split-Path -Parent $script:checkpointAppendPath) '.dispatch-history-checkpoint.d'
+        $published = @(Get-ChildItem -LiteralPath $store -Filter '*.json' -File)
+        if ($published.Count -ne 1) { throw 'ABA fixture did not observe B publish its active token' }
         $peer = & $script:checkpointDiscard[0] -NoProfile -NonInteractive -File $script:checkpointDiscard[1] -Child discard -Ledger $script:checkpointAppendPath 2>$null
-        $script:checkpointPeerDiscarded = $LASTEXITCODE -eq 0 -and $peer -ceq 'HISTORY_COMPLETE'
+        $script:checkpointPeerDiscarded = $LASTEXITCODE -eq 0 -and $peer -ceq 'HISTORY_COMPLETE' -and -not [IO.File]::Exists($published[0].FullName)
       }
       & $script:checkpointBeforeAppend $Bytes
     }
