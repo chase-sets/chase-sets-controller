@@ -1032,13 +1032,13 @@ function Get-LiveDispatchOwnership($Runtime,$Temp,$Container){[pscustomobject]@{
     # Terminal exclusion and admitted re-entry use canonical routing/history,
     # not a PR title, kind label, plain dispatch note or stale observation window.
     $stop=@{ts=$at.AddMinutes(-2).ToString('o');kind='lane-blocked';issue=905601;lane='synthetic-905601';outcome='REPLAN_REQUIRED'}
-    [IO.File]::AppendAllText($logPath,[Environment]::NewLine+($stop|ConvertTo-Json -Compress))
+    [IO.File]::AppendAllLines($logPath,@(($stop|ConvertTo-Json -Compress)))
     $stopped=Get-VelocityLandingCandidates $root $at
     Assert-Velocity ($stopped.complete -and @($stopped.candidates.pr) -notcontains 906101) '9056 durable terminal stop excludes product candidate'
     $route=Get-Content (Join-Path $PSScriptRoot 'fixtures/velocity-launch-routes-8674.jsonl') -First 1|ConvertFrom-Json -DateKind String
     $route.ts=$at.AddMinutes(-1).ToString('o');$route.issue=905601;$route.lane='synthetic-905601-reentry';$route.label='synthetic-905601-reentry';$route.attemptId='synthetic-905601-reentry'
     $route.worktree=Join-Path $root 'synthetic-905601-reentry';$route.branch='synthetic/905601-reentry';$route.head='a'*40;$route.transcript=Join-Path $runtime 'synthetic-905601-reentry.jsonl'
-    [IO.File]::AppendAllText($logPath,[Environment]::NewLine+($route|ConvertTo-Json -Compress -Depth 30))
+    [IO.File]::AppendAllLines($logPath,@(($route|ConvertTo-Json -Compress -Depth 30)))
     $reentered=Get-VelocityLandingCandidates $root $at
     Assert-Velocity ($reentered.complete -and @($reentered.candidates.pr) -contains 906101) "9056 canonical admitted re-entry is retained: $($reentered.gaps -join ',')"
     [IO.File]::WriteAllLines($logPath,@((@{ts=$at.AddDays(-30).ToString('o');kind='review-complete';issue=905610;lane='controller-905610-review';reviewTarget='controller'}|ConvertTo-Json -Compress)))
