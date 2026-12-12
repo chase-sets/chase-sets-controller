@@ -601,6 +601,9 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   }
   function Add-GraphStep($Queue,[string]$Name,[string[]]$QueryContains,$Variables,$Payload,[string]$Error=$null){
     if($QueryContains.Count-eq1-and$QueryContains[0]-ceq'mergeStateStatus changedFiles'){$QueryContains+=@('defaultBranchRef{target{oid}} pullRequest(number:$pr)','baseRefName baseRefOid')}
+    if($Name-like'open-page-*'-or$Name-match'^target-\d+-(before|after|settle)$'){
+      $QueryContains+=@('isInMergeQueue','mergeQueueEntry{id state position pullRequest{number headRefOid}}')
+    }
     $Queue.Add([ordered]@{name=$Name;queryContains=$QueryContains;variables=$Variables;payload=$Payload;error=$Error})
   }
   function New-CorePayload($Pr,[string]$State,[string]$Head,[string]$Branch,[string]$Mergeable,[string]$MergeState,[long]$ChangedFiles,[string]$TargetBranch='main',[string]$TargetBase=$base){
@@ -608,6 +611,8 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
     $payload.data.repository.defaultBranchRef=[ordered]@{target=[ordered]@{oid=$base}}
     $payload.data.repository.pullRequest.baseRefName=$TargetBranch
     $payload.data.repository.pullRequest.baseRefOid=$TargetBase
+    $payload.data.repository.pullRequest.isInMergeQueue=$false
+    $payload.data.repository.pullRequest.mergeQueueEntry=$null
     return $payload
   }
   function New-FilePayload($Pr,[string]$Head,[long]$ChangedFiles,$Connection){
@@ -624,6 +629,8 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
     foreach($position in 1..$OuterCount){
       $pr=910000+$position;$isTarget=$position-eq$TargetPosition;$head=if($isTarget){$productionHead}else{('{0:x40}' -f $position)}
       $openNodes.Add([ordered]@{number=[long]$pr;headRefOid=$head;headRefName=$(if($isTarget){'synthetic/cap-boundary'}else{"synthetic/outer-$position"});mergeable='MERGEABLE';mergeStateStatus='CLEAN';changedFiles=[long]$(if($isTarget){$TargetFileCount}else{1});milestone=$null})
+      $openNodes[-1].isInMergeQueue=$false
+      $openNodes[-1].mergeQueueEntry=$null
     }
     $firstOpen=@($openNodes|Select-Object -First 100);$hasOuterNext=$OuterCount-gt100
     $openPayload=[ordered]@{data=[ordered]@{repository=[ordered]@{pullRequests=(New-Connection $firstOpen $OuterCount $hasOuterNext $(if($hasOuterNext){'synthetic-open-100'}else{$null}))}}}
@@ -674,6 +681,9 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
       $n=$_.number
       $_.mergeable-ceq'CONFLICTING'-or$_.mergeStateStatus-ceq'DIRTY'-or@($Queue|Where-Object{$_.payload.data.repository.pullRequest.number-eq$n-and@($_.payload.data.repository.pullRequest.files.nodes|Where-Object path -CEQ 'catalog/pin.json').Count}).Count
     })
+    $reasonNodes=@($reasonNodes|Where-Object{
+      if($ExpectedActions.Count){$ExpectedActions[[int]$_.number]-cne'QUEUE_OWNED'}else{$ExpectedAction-cne'QUEUE_OWNED'}
+    })
     function Add-LegacyRead($Steps){Add-GraphStep $Steps 'legacy-milestone' 'milestone(number:$milestone){number state}' @{milestone=9908018} @{data=@{repository=@{milestone=@{number=9908018L;state=$LegacyState}}}}}
     $expanded=[Collections.Generic.List[object]]::new()
     if($LegacyState){Add-LegacyRead $expanded}
@@ -719,6 +729,9 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
       Assert-True $matchesFailure "$Name returned the wrong refusal: $failure"
     }
     foreach($pr in $ExpectedActions.Keys){Assert-True (@($value.targets|Where-Object{$_.pr-eq$pr-and$_.action-ceq$ExpectedActions[$pr]}).Count-eq1) "$Name wrong result for $pr"}
+    foreach($target in @($value.targets|Where-Object action -CEQ 'QUEUE_OWNED')){
+      Assert-True ($target.reason-ceq'QUEUE_OWNED'-and@($value.targets|Where-Object pr -EQ $target.pr).Count-eq1) "$Name queue-owned disposition missing from result"
+    }
     $plans=@(Get-ChildItem $controlRuntime -Filter 'integration-plan-*.json')
     if($ExpectedFailure-ceq'LEGACY_PLATFORM_REGISTER_ACTIVE'-and-not$BeforeApply){Assert-True ($plans.Count-eq0) "$Name global unreadability claimed a plan"}
     if($ExpectPass-or$RequirePlan){
@@ -793,12 +806,15 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   ($recomputed | Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'
   Invoke-GraphControl 'open-roster-merge-state-recomputed' $recomputed $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason CONFLICTING
 
-  function Add-MergeSettleSteps($Queue,[int]$Pr,[object[]]$Observations){
+  function Add-MergeSettleSteps($Queue,[int]$Pr,[object[]]$Observations,[switch]$Reinventory){
     $steps=[Collections.Generic.List[object]]::new()
     foreach($step in $Queue){
       $steps.Add($step)
       if($step.name-ceq"target-$Pr-after"){
         foreach($observation in $Observations){
+          if($Reinventory){
+            foreach($fileStep in @($Queue|Where-Object{$_.name-like'target-*files*'-and$_.variables.pr-eq$Pr})){$steps.Add($fileStep)}
+          }
           Add-GraphStep $steps "target-$Pr-settle" $step.queryContains $step.variables $observation
         }
       }
@@ -832,6 +848,80 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
     Invoke-GraphControl "file-bracket-base-moves-$phase" $bracket $false -ExpectedFailure "CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=$phase fields=baseOid values=$base/$movedBase"
   }
   $unresolved=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+  function Set-QueuedGraphNode($Node,[string]$EntryId='MQE_synthetic-first',[string]$State='AWAITING_CHECKS',[long]$Position=1){
+    $Node.isInMergeQueue=$true
+    $Node.mergeQueueEntry=[ordered]@{id=$EntryId;state=$State;position=$Position;pullRequest=[ordered]@{number=$Node.number;headRefOid=$Node.headRefOid}}
+  }
+  $queued=New-GraphQueue -TargetFileCount 1
+  Set-QueuedGraphNode ($queued|Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[0]
+  foreach($step in @($queued|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+    $step.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+    Set-QueuedGraphNode $step.payload.data.repository.pullRequest
+  }
+  Set-QueuedGraphNode ($queued|Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest 'MQE_synthetic-first' 'QUEUED' 2
+  Invoke-GraphControl 'queued-unknown-peer-is-queue-owned' $queued $true 'QUEUE_OWNED' -ExpectedReason QUEUE_OWNED
+
+  $invalidQueuedMergeFailures=[Collections.Generic.List[string]]::new()
+  foreach($field in 'mergeable','mergeStateStatus'){
+    $malformed=New-GraphQueue -TargetFileCount 1
+    ($malformed|Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'
+    foreach($step in @($malformed|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+      $step.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1
+      Set-QueuedGraphNode $step.payload.data.repository.pullRequest
+    }
+    if($field-ceq'mergeable'){
+      ($malformed|Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest.mergeable=$null
+      $values='INVALID/MERGEABLE'
+    }else{
+      ($malformed|Where-Object name -CEQ 'target-910001-after').payload.data.repository.pullRequest.mergeStateStatus=@{raw='synthetic value not safe for output'}
+      $values='CLEAN/INVALID'
+    }
+    try{
+      Invoke-GraphControl "queued-invalid-$field" $malformed $false -ExpectedFailure "CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=910001 fields=$field values=$values"
+    }catch{$invalidQueuedMergeFailures.Add($_.Exception.Message)}
+  }
+  Assert-True ($invalidQueuedMergeFailures.Count-eq0) ($invalidQueuedMergeFailures -join '; ')
+
+  $queuedPayload=($queued|Where-Object name -CEQ 'target-910001-after').payload
+  $joining=New-GraphQueue -TargetFileCount 1
+  ($joining|Where-Object name -CEQ 'target-910001-after').payload=$queuedPayload
+  Invoke-GraphControl 'queue-join-rebrackets-files' (Add-MergeSettleSteps $joining 910001 @($queuedPayload) -Reinventory) $true 'QUEUE_OWNED' -ExpectedReason QUEUE_OWNED
+  Invoke-GraphControl 'queue-membership-never-settles' (Add-MergeSettleSteps $joining 910001 (@($resolved,$queuedPayload)*3) -Reinventory) $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_QUEUE_MEMBERSHIP: pr=910001 fields=mergeQueueEntry values=UNQUEUED/QUEUED'
+
+  $leaving=New-GraphQueue -TargetFileCount 1
+  ($leaving|Where-Object name -CEQ 'target-910001-before').payload=$queuedPayload
+  Invoke-GraphControl 'queue-departure-restores-integration-candidacy' (Add-MergeSettleSteps $leaving 910001 @($resolved) -Reinventory) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason INTERSECTING
+
+  $changedEntry=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+  Set-QueuedGraphNode $changedEntry.data.repository.pullRequest 'MQE_synthetic-second'
+  $requeued=New-GraphQueue -TargetFileCount 1
+  ($requeued|Where-Object name -CEQ 'target-910001-before').payload=$queuedPayload
+  ($requeued|Where-Object name -CEQ 'target-910001-after').payload=$changedEntry
+  Invoke-GraphControl 'queue-entry-replacement-rebrackets-files' (Add-MergeSettleSteps $requeued 910001 @($changedEntry) -Reinventory) $true 'QUEUE_OWNED' -ExpectedReason QUEUE_OWNED
+
+  $queuedMoved=New-CorePayload 910001 'OPEN' ('9'*40) 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+  Set-QueuedGraphNode $queuedMoved.data.repository.pullRequest
+  $queuedDrift=New-GraphQueue -TargetFileCount 1
+  ($queuedDrift|Where-Object name -CEQ 'target-910001-before').payload=$queuedPayload
+  ($queuedDrift|Where-Object name -CEQ 'target-910001-after').payload=$queuedMoved
+  Invoke-GraphControl 'queued-peer-head-moves' $queuedDrift $false -ExpectedFailure "CENSUS_UNKNOWN_OPEN_PR_MOVED: pr=910001 phase=after fields=headRefOid values=$productionHead/$('9'*40)"
+
+  $wrongEntry=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'UNKNOWN' 'UNKNOWN' 1
+  Set-QueuedGraphNode $wrongEntry.data.repository.pullRequest
+  $wrongEntry.data.repository.pullRequest.mergeQueueEntry.pullRequest.headRefOid=('9'*40)
+  $badBinding=New-GraphQueue -TargetFileCount 1
+  ($badBinding|Where-Object name -CEQ 'target-910001-before').payload=$queuedPayload
+  ($badBinding|Where-Object name -CEQ 'target-910001-after').payload=$wrongEntry
+  Invoke-GraphControl 'queued-entry-source-head-mismatch' $badBinding $false -ExpectedFailure 'CENSUS_UNKNOWN_NATIVE_QUEUE_MEMBERSHIP: pr=910001 phase=after fields=mergeQueueEntry.pullRequest values=IDENTITY_MISMATCH'
+
+  $mixedQueue=New-GraphQueue -OuterCount 2 -TargetFileCount 1
+  $mixedPeer=($mixedQueue|Where-Object name -CEQ 'open-page-1').payload.data.repository.pullRequests.nodes[1]
+  $mixedPayload=New-CorePayload $mixedPeer.number 'OPEN' $mixedPeer.headRefOid $mixedPeer.headRefName 'UNKNOWN' 'UNKNOWN' 1
+  Set-QueuedGraphNode $mixedPeer
+  Set-QueuedGraphNode $mixedPayload.data.repository.pullRequest
+  foreach($step in @($mixedQueue|Where-Object name -CIn @('target-910002-before','target-910002-after'))){$step.payload=$mixedPayload}
+  Invoke-GraphControl 'queue-owned-peer-does-not-hide-unqueued-target' $mixedQueue $true -ExpectedTargets 2 -ExpectedActions @{910001='LAUNCHED';910002='QUEUE_OWNED'} -ExpectedReason QUEUE_OWNED
+
   $unknown=New-GraphQueue -TargetFileCount 1
   foreach($step in @($unknown|Where-Object name -CIn @('target-910001-before','target-910001-after'))){$step.payload=$unresolved}
   Invoke-GraphControl 'unknown-merge-state-settles' (Add-MergeSettleSteps $unknown 910001 @($resolved,$resolved)) $true 'TERMINAL_AUTHORITY_STOP' -TerminalStop -ExpectedReason INTERSECTING
