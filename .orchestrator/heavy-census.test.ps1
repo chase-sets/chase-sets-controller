@@ -124,14 +124,15 @@ function Get-DispatchGitIdentitySnapshot {
 }
 function Write-AdmissionPending([int]$BudgetMs) { $fixture.Pending.Add($BudgetMs) }
 function Get-LiveDispatchOwnership {
-  param($RuntimeRoot, $TempRoot, $ContainerRoot, [int]$DeadlineMs, [scriptblock]$GitIdentitySnapshotResolver)
+  param($RuntimeRoot, $TempRoot, $ContainerRoot, [int]$DeadlineMs, [scriptblock]$GitIdentitySnapshotResolver,
+    [switch]$IncludeAttachedProduct)
   $fixture.Calls++
   Assert-True ($fixture.Pending.Count -gt 0 -and $fixture.Pending[-1] -eq $DeadlineMs -and
     $DeadlineMs -le 210000) 'every census receives its exact pending heartbeat budget'
   $callerSnapshotResolver = $GitIdentitySnapshotResolver
   $parameters = @{
     RuntimeRoot = $RuntimeRoot; TempRoot = $TempRoot; ContainerRoot = $ContainerRoot; DeadlineMs = $DeadlineMs
-    MaxRecords = $fixture.MaxRecords
+    MaxRecords = $fixture.MaxRecords; IncludeAttachedProduct = $IncludeAttachedProduct
     ProcessStateSnapshotResolver = { param($ProcessIds)
       $map = [Collections.Generic.Dictionary[int, object]]::new()
       foreach ($processId in @($ProcessIds)) {
@@ -187,6 +188,67 @@ function Assert-Refusal([string]$Reason, [string]$Case, [switch]$Observation) {
   }
   Assert-True ($binding.Reason -ceq $Reason) "$Case reason=$($binding.Reason) expected=$Reason"
   return $binding
+}
+
+function Test-HeavyAttachedProductCensus {
+  . (Join-Path $PSScriptRoot 'product-census-test-support.ps1')
+  $topology = New-CensusFixture (Join-Path $root 'attached-product')
+  $container = $topology.container
+  [void](Invoke-CensusFixtureGit $topology.main @('remote','add','origin','https://github.com/chase-sets/chase-sets.git'))
+  $attachedPath = Join-Path $topology.parent 'attached-seat'
+  [void](Invoke-CensusFixtureGit $topology.main @('worktree','add','-q','-b','synthetic/attached',$attachedPath,'HEAD'))
+  $selected = New-CensusFixtureOwner $topology $topology.product
+  $peer = New-CensusFixtureOwner $topology $attachedPath
+  $selected.record.childPid = 9011
+  $peer.record.childPid = 9012
+  foreach ($owner in @($selected, $peer)) {
+    $owner.record.launcherStartIdentity = $instant.AddSeconds(-2).ToString('o')
+    $owner.record.childStartIdentity = $instant.ToString('o')
+    $owner.record.recordedAt = $instant.AddSeconds(-1).ToString('o')
+    Write-DispatchOwnershipRecord $owner.path $owner.record
+  }
+  $acquiredGitIdentity = [pscustomobject]@{
+    Worktree = $selected.record.worktree; Branch = $selected.record.branch; Head = $selected.record.head
+  }
+  $routeRow = $routing | ConvertTo-Json -Compress | ConvertFrom-Json -AsHashtable -DateKind String
+  $routeRow.label = $selected.record.label; $routeRow.lane = $selected.record.lane
+  $routeRow.transcript = Split-Path -Leaf $selected.record.transcriptPath
+  $routeRow.worktree = $selected.record.worktree; $routeRow.branch = $selected.record.branch; $routeRow.head = $selected.record.head
+  [IO.File]::WriteAllText((Join-Path $topology.runtime 'dispatch-log.jsonl'), ($routeRow | ConvertTo-Json -Compress) + "`n")
+  $bytes = [IO.File]::ReadAllText($selected.path)
+  $peerBytes = [IO.File]::ReadAllText($peer.path)
+  function Get-DispatchGitIdentitySnapshot([string[]]$Worktrees, [string]$ContainerRoot) {
+    & $nativeGitSnapshot $Worktrees $ContainerRoot
+  }
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $binding = Get-HeavyCallerBinding
+  $watch.Stop()
+  Assert-True (-not $binding.Reason) "verified attached peer allows heavy caller: $($binding.Reason); $(Get-DispatchBlockingDiagnostics $fixture.Last)"
+  $eligible = Assert-HeavyCallerEligibility $binding
+  Assert-True ($eligible.Path -ceq $selected.path -and $eligible.Raw -ceq $bytes -and $eligible.Row -eq 7) 'verified peer never displaces exact selected owner'
+  Assert-True ($fixture.Last.health.counts.examined -eq 2 -and $fixture.Last.activeLanes.Count -eq 2 -and
+    @($fixture.Last.activeLanes | Where-Object launchId -CEQ $peer.record.launchId).Count -eq 1) 'same census record set includes the live linked peer'
+  Assert-True ($fixture.Pending[-1] -eq (Get-DispatchFleetCensusDeadlineMs)) 'product observation uses the shared bounded deadline'
+  $evaluation = @{ watch = (New-CensusClock); deadline = 90000 }
+  $dispatchCheckedBudgets = @($evaluation, $script:heavyAdmissionBudget)
+  $bounded = Get-HeavyCallerObservation $evaluation 24000
+  Assert-True (-not $bounded.Reason -and $fixture.Pending[-1] -eq 24000) 'product census never extends the remaining admission budget'
+  Write-Output "PASS heavy attached census: exact owner and linked peer, measured first observation $($watch.ElapsedMilliseconds) ms"
+
+  [void](Invoke-CensusFixtureGit $topology.main @('remote','set-url','origin','https://example.invalid/foreign.git'))
+  $null = Assert-Refusal 'dispatch census unknown or incomplete' 'linked peer with unverified product origin'
+  Assert-True ((Get-DispatchBlockingDiagnostics $fixture.Last) -cmatch '^worktree-outside-container:attached-seat') 'unverified linked peer stays blocking'
+  Assert-True ([IO.File]::ReadAllText($selected.path) -ceq $bytes -and [IO.File]::ReadAllText($peer.path) -ceq $peerBytes) 'admitted and refused reads preserve both owner records'
+  Write-Output 'PASS heavy attached census: unverified product origin refuses'
+
+  [void](Invoke-CensusFixtureGit $topology.main @('remote','set-url','origin','https://github.com/chase-sets/chase-sets.git'))
+  [IO.File]::Delete($peer.path)
+  $foreign = New-CensusFixtureOwner $topology
+  $foreign.record.childPid = 9012; $foreign.record.childStartIdentity = $instant.ToString('o')
+  Write-DispatchOwnershipRecord $foreign.path $foreign.record
+  $null = Assert-Refusal 'dispatch census unknown or incomplete' 'foreign platform peer'
+  Assert-True ((Get-DispatchBlockingDiagnostics $fixture.Last) -ceq 'worktree-outside-container:platform-seat') 'heavy observation never projects a Platform owner out'
+  Write-Output 'PASS heavy attached census: foreign Platform seat refuses'
 }
 
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
@@ -695,9 +757,10 @@ try {
   Assert-True ($again.Raw -ceq $binding.Raw -and $again.RoutingRaw -ceq $binding.RoutingRaw -and
     $fixture.GitCalls -eq 22 -and $fixture.Calls -eq 2) 'canonical eligibility recheck reads fresh ownership and Git'
   Write-Output 'PASS restored exact caller; no heavy reservation or command body executed'
+  Test-HeavyAttachedProductCensus
 } finally {
   $resolved = [IO.Path]::GetFullPath($root)
   Assert-True ((Split-Path -Parent $resolved) -ceq $temp -and
     (Split-Path -Leaf $resolved) -like 'heavy-census-test-*') 'cleanup stays in this test-created temp root'
-  if ([IO.Directory]::Exists($resolved)) { [IO.Directory]::Delete($resolved, $true) }
+  if ([IO.Directory]::Exists($resolved)) { Remove-Item -LiteralPath $resolved -Recurse -Force }
 }
