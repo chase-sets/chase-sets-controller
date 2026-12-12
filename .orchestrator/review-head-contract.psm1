@@ -998,10 +998,10 @@ function Read-ExactHeadCheckpointPrefix($Checkpoint, [byte[]]$Snapshot, [int]$Co
     # Foreign limits are a cache miss, not evidence of a rewind for this read.
     # Keep their proven cursor, however, to prevent a lower publication.
     if ($state.maxRows -ne $MaxRows -or $state.maxBytes -ne $MaxBytes) { return }
-    if ($state.cursor -gt $Snapshot.Length) { return @{ refusal = 'CHECKPOINT_REWOUND' } }
+    if ($state.cursor -gt $Snapshot.Length) { return @{ invalidReason = 'CHECKPOINT_REWOUND' } }
     if ($state.cursor -gt $CommittedLength -or $Snapshot[$state.cursor - 1] -ne 10 -or
         $state.prefixHash -cne (Get-ExactHeadPrefixHash $Snapshot $state.cursor)) {
-      return @{ refusal = 'CHECKPOINT_DIGEST_MISMATCH' }
+      return @{ invalidReason = 'CHECKPOINT_DIGEST_MISMATCH' }
     }
     return @{ state = $state }
   } catch { return }
@@ -1038,15 +1038,28 @@ function Invoke-ExactHeadCheckpointChange($Checkpoint, [scriptblock]$Change) {
   }
 }
 
-function Move-ExactHeadCheckpointAside($Checkpoint) {
-  # Quarantine is a bounded metadata rename, not a checkpoint publication.
-  # Keep one diagnostic copy per ledger key, replacing it on the next refusal.
+function Remove-InvalidExactHeadCheckpoint($Checkpoint) {
   Invoke-ExactHeadCheckpointChange $Checkpoint {
-    $destination = [IO.Path]::ChangeExtension($Checkpoint.Path, '.quarantine')
-    if ([IO.File]::Exists($destination)) {
-      [IO.File]::Replace($Checkpoint.Path, $destination, [System.Management.Automation.Language.NullString]::Value)
-    } else { [IO.File]::Move($Checkpoint.Path, $destination) }
+    [IO.File]::Delete($Checkpoint.Path)
+    $Checkpoint.Token = $null
+    $Checkpoint.PublishedCursor = 0
   }
+}
+
+function Test-ExactHeadLedgerPrefix([IO.FileStream]$Ledger, [int]$Length, [string]$ExpectedHash) {
+  if ($Ledger.Length -lt $Length) { return $false }
+  $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+  try {
+    $buffer = [byte[]]::new([Math]::Min(65536, $Length))
+    $remaining = $Length
+    while ($remaining -gt 0) {
+      $read = $Ledger.Read($buffer, 0, [Math]::Min($buffer.Length, $remaining))
+      if ($read -le 0) { return $false }
+      $hash.AppendData($buffer, 0, $read)
+      $remaining -= $read
+    }
+    return [Convert]::ToHexString($hash.GetHashAndReset()) -ceq $ExpectedHash
+  } finally { $hash.Dispose() }
 }
 
 function Remove-StaleExactHeadCheckpointTemporaries($Checkpoint) {
@@ -1066,7 +1079,7 @@ function Remove-StaleExactHeadCheckpointTemporaries($Checkpoint) {
   } catch {}
 }
 
-function Write-ExactHeadHistoryCheckpoint($Checkpoint, [byte[]]$Snapshot, [int]$CommittedLength, [int]$Lines, [int]$MaxRows, [long]$MaxBytes, [object[]]$Rows) {
+function Write-ExactHeadHistoryCheckpoint($Checkpoint, [string]$LedgerPath, [string]$PrefixHash, [int]$CommittedLength, [int]$Lines, [int]$MaxRows, [long]$MaxBytes, [object[]]$Rows) {
   $temporary = $null
   try {
     if ($CommittedLength -lt $Checkpoint.PublishedCursor) { return }
@@ -1079,20 +1092,27 @@ function Write-ExactHeadHistoryCheckpoint($Checkpoint, [byte[]]$Snapshot, [int]$
     $temporary = $candidate
     try {
       [ChaseSets.Controller.ExactHeadCheckpoint]::Write($file, $script:exactHeadCheckpointSchema, $script:exactHeadCheckpointReader,
-        $Checkpoint.SourcePath, $MaxRows, $MaxBytes, $CommittedLength, (Get-ExactHeadPrefixHash $Snapshot $CommittedLength),
+        $Checkpoint.SourcePath, $MaxRows, $MaxBytes, $CommittedLength, $prefixHash,
         $Lines, $Rows, $script:exactHeadCheckpointMaxBytes)
       $newToken = Get-ExactHeadCheckpointToken $file
     } finally { $file.Dispose() }
     Invoke-ExactHeadCheckpointChange $Checkpoint {
       # This cursor belongs to the now-confirmed publication token.
       if ($CommittedLength -lt $Checkpoint.PublishedCursor) { return }
-      if ($null -eq $Checkpoint.Token) { [IO.File]::Move($temporary, $Checkpoint.Path) }
-      else {
-        # Windows Move(overwrite) refuses a held destination even with delete
-        # sharing. Replace can publish while another reader holds the old file.
-        [IO.File]::Replace($temporary, $Checkpoint.Path, [System.Management.Automation.Language.NullString]::Value)
-      }
-      $Checkpoint.Token = $newToken
+      # A missing token can repeat after a peer publishes then invalidates.
+      # Verify the actual ledger even when the token CAS passes. Keep the read
+      # handle append-compatible, but pin the file against rotation on Windows.
+      $ledger = [IO.FileStream]::new($LedgerPath, 'Open', 'Read', 'ReadWrite', 65536, 'SequentialScan')
+      try {
+        if (-not (Test-ExactHeadLedgerPrefix $ledger $CommittedLength $prefixHash)) { return }
+        if ($null -eq $Checkpoint.Token) { [IO.File]::Move($temporary, $Checkpoint.Path) }
+        else {
+          # Windows Move(overwrite) refuses a held destination even with delete
+          # sharing. Replace can publish while another reader holds the old file.
+          [IO.File]::Replace($temporary, $Checkpoint.Path, [System.Management.Automation.Language.NullString]::Value)
+        }
+        $Checkpoint.Token = $newToken
+      } finally { $ledger.Dispose() }
     }
   } catch {
     # A checkpoint publication is optional.
@@ -1124,6 +1144,7 @@ function Read-ExactHeadReviewHistory(
   }
   $rows = [Collections.Generic.List[object]]::new()
   $checkpoint = $null
+  $invalidCheckpointToken = $null
   $cursor = 0
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
     $audit.pathStatus = "missing"
@@ -1175,12 +1196,12 @@ function Read-ExactHeadReviewHistory(
     $checkpointable = $null -ne $checkpoint -and $committedLength -gt 0 -and $snapshot[0] -notin @(0, 0xef, 0xff, 0xfe)
     if ($null -ne $checkpoint) {
       $prefix = Read-ExactHeadCheckpointPrefix $checkpoint $snapshot $committedLength $MaxRows $MaxBytes
-      if ($prefix.refusal) {
+      if ($prefix.invalidReason) {
+        $invalidCheckpointToken = $checkpoint.Token
         $checkpoint.Stream.Dispose()
         $checkpoint.Stream = $null
-        Move-ExactHeadCheckpointAside $checkpoint
-        $audit.pathStatus = 'checkpoint'
-        return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = $prefix.refusal }
+        try { [Console]::Error.WriteLine($prefix.invalidReason) } catch {}
+        Remove-InvalidExactHeadCheckpoint $checkpoint
       }
       if ($checkpointable -and $null -ne $prefix.state) {
         $cursor = [int]$prefix.state.cursor
@@ -1263,13 +1284,18 @@ function Read-ExactHeadReviewHistory(
   $history = [pscustomobject][ordered]@{ complete = $true; rows = @($rows); audit = $audit; reason = "HISTORY_COMPLETE" }
   if (-not $NoCache) {
     if (-not $NoCheckpointPublication -and $checkpointable -and $committedLength -gt $cursor) {
-      Write-ExactHeadHistoryCheckpoint $checkpoint $snapshot $committedLength $lineNumber $MaxRows $MaxBytes $history.rows
+      # A complete read necessarily ended at the captured LF, so its cache
+      # digest also binds the checkpoint cursor.
+      Write-ExactHeadHistoryCheckpoint $checkpoint $snapshotPath $snapshotHash $committedLength $lineNumber $MaxRows $MaxBytes $history.rows
     }
     try {
-      $script:exactHeadHistoryCache = @{
-        path = $snapshotPath; maxRows = $MaxRows; maxBytes = $MaxBytes; hash = $snapshotHash
-        checkpointToken = $checkpoint.Token
-        history = Copy-ExactHeadReviewHistory $history
+      # If deletion failed, re-observe that stale checkpoint on the next call.
+      if ($null -eq $invalidCheckpointToken -or $checkpoint.Token -cne $invalidCheckpointToken) {
+        $script:exactHeadHistoryCache = @{
+          path = $snapshotPath; maxRows = $MaxRows; maxBytes = $MaxBytes; hash = $snapshotHash
+          checkpointToken = $checkpoint.Token
+          history = Copy-ExactHeadReviewHistory $history
+        }
       }
     } catch {
       # Run uncached if the process cannot load or use the copy helper.
