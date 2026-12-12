@@ -1279,63 +1279,87 @@ function New-TamperedTransport([string]$Transport, [hashtable]$Overrides) {
   return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($table | ConvertTo-Json -Compress -Depth 4)))
 }
 function Test-LauncherNonReentry {
-  $embedded = Join-Path $root 'embedded.cjs'
-  $activeNode = Join-Path $root 'active node'
-  $linkedNode = Join-Path $root 'linked node'
-  New-Item -ItemType Junction -Path $activeNode -Target (Split-Path $node) | Out-Null
-  New-Item -ItemType Directory -Path $linkedNode | Out-Null
-  New-Item -ItemType SymbolicLink -Path (Join-Path $linkedNode 'node.exe') -Target $node | Out-Null
-  [IO.File]::WriteAllText($embedded, @'
+  [IO.File]::WriteAllText((Join-Path $worktree 'scripts/embedded.cmd'), @'
+@"%FIXTURE_PNPM%" --filter heavy-slot-fixture exec vitest run --config ./vitest.config.ts
+'@)
+  $bin = Join-Path $worktree 'node_modules/.bin'
+  $vitest = Join-Path $worktree 'node_modules/vitest/vitest.mjs'
+  [void][IO.Directory]::CreateDirectory($bin)
+  [void][IO.Directory]::CreateDirectory((Split-Path $vitest))
+  [IO.File]::WriteAllText((Join-Path $bin 'vitest.cmd'), @'
+@echo off
+echo shim>"%SLOT_MARKER%.shim"
+"%FIXTURE_NODE%" "%~dp0..\vitest\vitest.mjs" %*
+exit /b %errorlevel%
+'@)
+  [IO.File]::WriteAllText($vitest, @'
+import fs from "node:fs";
+fs.writeFileSync(process.env.SLOT_MARKER, process.env.CHASE_SETS_HEAVY_SLOT_ID || "missing");
+'@)
+  # Observe reservation and holder launch even if cleanup removes their artifacts.
+  $probe = Join-Path $root 'launcher-probe.cjs'
+  [IO.File]::WriteAllText($probe, @'
 const cp = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-process.execPath = path.join(__dirname, "pnpm.exe");
-process.argv = [process.execPath, "--filter", "@fixture/pkg", "exec", "vitest", "run"];
-// Supply a fixture machine installation without changing the host registry.
-const sync = cp.spawnSync;
-cp.spawnSync = (file, args, options) => {
-  if (args.at(-1)?.includes("GetEnvironmentVariable('NVM_SYMLINK', 'Machine')")) {
-    return { status: 0, stdout: process.env.FIXTURE_MACHINE_NODE };
-  }
-  return sync(file, args, options);
+if (process.env.FIXTURE_OTHER_HOST) process.execPath = path.join(__dirname, "other.exe");
+const mkdtemp = fs.mkdtempSync;
+fs.mkdtempSync = (prefix, ...args) => {
+  if (path.basename(prefix) === "chase-sets-heavy-admission-") fs.writeFileSync(process.env.SLOT_MARKER + ".reservation", "");
+  return mkdtemp(prefix, ...args);
 };
 const spawn = cp.spawn;
 cp.spawn = (file, args, options) => {
-  fs.writeFileSync(process.env.SLOT_MARKER + ".launcher", file);
+  if (path.basename(args[0]) === "heavy-admission-holder-launcher.cjs") fs.writeFileSync(process.env.SLOT_MARKER + ".launcher", file);
   return spawn(file, args, options);
 };
-require(process.env.FIXTURE_PRELOAD);
-fs.writeFileSync(process.env.SLOT_MARKER, process.env.CHASE_SETS_HEAVY_SLOT_ID || "missing");
 '@)
   $dispatchConfig = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{
     schemaVersion = 1; guardPath = $guard; powershellPath = $pwsh; containerRoot = $container
     worktree = $worktree; lane = $laneName; branch = 'codex/heavy-slot-fixture'; head = $fixtureHead
   } | ConvertTo-Json -Compress)))
   foreach ($case in @(
-    @{ name = 'attached'; machine = $activeNode; expected = (Join-Path $activeNode 'node.exe') },
-    @{ name = 'missing'; machine = (Join-Path $root 'missing') },
-    @{ name = 'linked'; machine = $linkedNode },
-    @{ name = 'untrusted-shell'; machine = $activeNode; shell = $node },
-    @{ name = 'non-node-shell'; machine = $activeNode; shell = $pwsh },
-    @{ name = 'dispatched'; shell = $node; config = $dispatchConfig; expected = $node }
+    @{ name = 'attached' },
+    @{ name = 'direct-node'; direct = $true; admitted = $true },
+    @{ name = 'untrusted-shell'; shell = $node },
+    @{ name = 'other-host'; direct = $true; other = '1' },
+    @{ name = 'dispatched'; shell = $node; config = $dispatchConfig; admitted = $true }
   )) {
     $marker = Join-Path $root "embedded-$($case.name)"
-    $entry = Start-Fixture -Script $embedded -ExtraEnvironment @{
-      SLOT_MARKER = $marker; FIXTURE_PRELOAD = $preload; FIXTURE_MACHINE_NODE = $case.machine
-      NVM_SYMLINK = (Split-Path $node); npm_config_script_shell = $case.shell
-      CHASE_SETS_HEAVY_ADMISSION_CONFIG = $case.config
+    $environment = @{
+      SLOT_MARKER = $marker; FIXTURE_NODE = $node; FIXTURE_OTHER_HOST = $case.other
+      NODE_OPTIONS = '--require="' + $probe.Replace('\','/') + '" --require="' + $preloadForNode + '"'
+      npm_config_script_shell = $case.shell; CHASE_SETS_HEAVY_ADMISSION_CONFIG = $case.config
     }
-    if ($case.expected) {
-      Complete-Fixture $entry 0 "embedded pnpm $($case.name)" | Out-Null
-      Assert-True ([IO.File]::ReadAllText("$marker.launcher") -ceq $case.expected -and
-        [IO.File]::ReadAllText($marker) -cmatch '^[a-f0-9]{32}$') 'exact launcher and admitted body'
-      Wait-Condition { -not (Test-Path -LiteralPath $lock) } 'embedded pnpm release' 1200
-    } else {
-      $result = Complete-Fixture $entry 73 "embedded pnpm $($case.name)"
-      Assert-True ($result.stderr -match 'pnpm.exe.*Node-hosted pnpm.*command body was not executed' -and
-        !(Test-Path $marker) -and !(Test-Path "$marker.launcher") -and !(Test-Path $lock)) 'refuse before holder or body'
+    $ownership = if ($case.config -and !$dispatchRecord) { Write-DispatchOwnership }
+    try {
+      $entry = if ($case.direct) {
+        Start-Fixture -Script $vitest -Arguments @('run', '--config', './vitest.config.ts') -ExtraEnvironment $environment
+      } else {
+        $environment.FIXTURE_PNPM = $nativePnpm
+        Start-CmdFixture 'scripts\embedded.cmd' $environment
+      }
+      if ($case.admitted) {
+        Complete-Fixture $entry 0 $case.name | Out-Null
+        Assert-True ((Test-Path "$marker.reservation") -and [IO.File]::ReadAllText("$marker.launcher") -ceq $node -and
+          [IO.File]::ReadAllText($marker) -cmatch '^[a-f0-9]{32}$' -and (Test-Path "$marker.shim") -eq (!$case.direct)) "$($case.name) exact launcher and admitted body"
+        Wait-Condition { -not (Test-Path -LiteralPath $lock) } "$($case.name) release" 1200
+      } else {
+        $result = Complete-Fixture $entry 73 $case.name
+        $reason = if ($case.other) {
+          'admission holder launcher Node executable was unavailable or unsafe; use invoke-heavy-verifier.ps1 -Gate or -WorkspaceTest; command body was not executed'
+        } else {
+          'attached pnpm.exe: nested admission requires dispatch authority; retain the admission preload and run node ./node_modules/vitest/vitest.mjs run --config ./vitest.config.ts from the package directory, or use a dispatched lane; command body was not executed'
+        }
+        Assert-True ($result.stderr.Contains($reason)) "$($case.name) named refusal: $($result.stderr)"
+        if (!$case.other) { Assert-True (!(Test-Path "$marker.reservation")) "$($case.name) refused before reservation" }
+        Assert-True (!(Test-Path "$marker.launcher") -and !(Test-Path $lock) -and
+          !(Test-Path "$marker.shim") -and !(Test-Path $marker)) "$($case.name) refused before holder, shim or body"
+      }
+      Write-Output "PASS launcher $($case.name) exit=$($entry.Process.ExitCode) shim=$(Test-Path "$marker.shim") body=$(Test-Path $marker)"
+    } finally {
+      if ($ownership) { Remove-DispatchOwnership $ownership }
     }
-    Write-Output "PASS embedded pnpm $($case.name) exit=$($entry.Process.ExitCode)"
   }
   # These claims arrive after startup, without an active preload. Direct
   # acquisition derives live identity; holder scrubbing prevents re-entry.

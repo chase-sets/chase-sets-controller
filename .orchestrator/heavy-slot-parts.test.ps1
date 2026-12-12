@@ -35,7 +35,7 @@ $start = $source.IndexOf($launcherAnchor, [StringComparison]::Ordinal) + $launch
 $end = $source.IndexOf('  # These claims arrive after startup,', $start, [StringComparison]::Ordinal)
 $embeddedCases = $source.Substring($start, $end - $start)
 $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($embeddedCases)))
-Assert-True ($digest -eq '665d3bde00480677e3c2ce63b381ad92d4f6efb3d9a5cd69b422760106e3db7f') 'exact embedded pnpm launcher controls'
+Assert-True ($digest -eq '9a262abe9181b405c2b78cfbf495ecd8301fbe8ad2064622b2931a22e1cfdf0b') 'exact embedded pnpm launcher controls'
 $expected = Replace-One $expected $launcherAnchor ($launcherAnchor + $embeddedCases)
 Assert-True ($source -ceq $expected) 'full ordinary source conserved except selectors, part guards, snapshot fixture dependency and pinned embedded pnpm controls'
 
