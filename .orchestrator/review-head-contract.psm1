@@ -781,12 +781,21 @@ function Get-ReviewReceiptValidation($Row, [object]$Vocabulary = $null) {
 # Retain at most one complete snapshot per module instance. The private
 # history graph is never returned: callers can annotate or extend their copy.
 $script:exactHeadHistoryCache = $null
+$script:exactHeadCheckpointSchema = 'exact-head-history-checkpoint/v1'
+# Bump when the committed-frame, JSON parse, row identity or audit contract changes.
+$script:exactHeadCheckpointReader = "exact-head-reader/v1+pwsh-$($PSVersionTable.PSVersion)"
+$script:exactHeadCheckpointMaxBytes = 256MB
 
-function Copy-ExactHeadReviewHistory($History) {
-  # Keep the copy in-process and preserve PSObject member order and exact
-  # numeric and scalar types without reserializing or invoking PowerShell per row.
-  if ($null -eq ('ChaseSets.Controller.ExactHeadHistoryCopy' -as [type])) {
-    Add-Type -TypeDefinition @'
+function Initialize-ExactHeadHistoryCacheTypes {
+  if ($null -ne ('ChaseSets.Controller.ExactHeadCheckpoint' -as [type])) { return }
+
+  Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Management.Automation;
 
 namespace ChaseSets.Controller {
@@ -817,9 +826,108 @@ namespace ChaseSets.Controller {
       return value; // JSON scalars are immutable.
     }
   }
+
+  public static class ExactHeadCheckpoint {
+    // One JSON document: ["<SHA-256 of exact state JSON>",{...state...}].
+    // This digest detects corruption, not authorization; the independently
+    // captured ledger provides the prefix identity.
+    // A fixed frame permits a cheap compare-and-swap under the publish mutex.
+    private const string Frame = "[\"0000000000000000000000000000000000000000000000000000000000000000\",";
+    public const int FrameLength = 68;
+
+    public static string Decode(byte[] bytes) {
+      if (bytes.Length <= FrameLength || bytes[0] != '[' || bytes[1] != '"' ||
+          bytes[66] != '"' || bytes[67] != ',' || bytes[bytes.Length - 1] != ']')
+        throw new InvalidDataException("Checkpoint frame");
+      var state = bytes.AsSpan(FrameLength, bytes.Length - FrameLength - 1);
+      if (Encoding.ASCII.GetString(bytes, 2, 64) != Convert.ToHexString(SHA256.HashData(state)))
+        throw new InvalidDataException("Checkpoint state digest");
+      // Validate strict JSON before using PowerShell's date and numeric semantics.
+      var reader = new Utf8JsonReader(state, new JsonReaderOptions { MaxDepth = 1032 });
+      if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+        throw new InvalidDataException("Checkpoint state object");
+      reader.Skip();
+      if (reader.Read()) throw new InvalidDataException("Checkpoint extra state");
+      return new UTF8Encoding(false, true).GetString(state);
+    }
+
+    public static void Write(FileStream file, string schema, string contract, string path,
+        int maxRows, long maxBytes, int cursor, string prefixHash, int lines, object[] rows, int limit) {
+      file.Write(Encoding.ASCII.GetBytes(Frame));
+      using (var writer = new Utf8JsonWriter(file, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })) {
+        writer.WriteStartObject();
+        writer.WriteString("schema", schema);
+        writer.WriteString("contract", contract);
+        writer.WriteString("sourcePath", path);
+        writer.WriteNumber("maxRows", maxRows);
+        writer.WriteNumber("maxBytes", maxBytes);
+        writer.WriteNumber("cursor", cursor);
+        writer.WriteString("prefixHash", prefixHash);
+        writer.WriteNumber("lines", lines);
+        writer.WriteStartArray("rows");
+        foreach (PSObject row in rows) {
+          string raw = (string)row.Properties["raw"].Value;
+          writer.WriteStartObject();
+          writer.WriteNumber("line", (int)row.Properties["line"].Value);
+          writer.WriteString("raw", raw);
+          writer.WriteNumber("byteLength", (int)row.Properties["byteLength"].Value);
+          writer.WriteString("rawSha256", (string)row.Properties["rawSha256"].Value);
+          writer.WritePropertyName("value");
+          // The complete read already validated this row. Preserve the exact
+          // lexeme, including big integers, exponents and nested array shape.
+          writer.WriteRawValue(raw, skipInputValidation: true);
+          writer.WriteEndObject();
+          if (writer.BytesPending >= 65536) {
+            writer.Flush();
+            if (file.Position >= limit) throw new InvalidDataException("Checkpoint size");
+          }
+        }
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+      }
+      long end = file.Position;
+      if (end >= limit) throw new InvalidDataException("Checkpoint size");
+      file.Position = FrameLength;
+      byte[] digest = Encoding.ASCII.GetBytes(Convert.ToHexString(SHA256.HashData(file)));
+      file.Position = 2;
+      file.Write(digest);
+      file.Position = end;
+      file.WriteByte((byte)']');
+      file.Flush(true);
+    }
+
+    public static object[] RestoreRows(object[] rows, int lines) {
+      long prior = 0;
+      foreach (PSObject row in rows) {
+        var fields = row.Properties;
+        if (!(fields["line"].Value is long line) ||
+            line <= prior || line > lines || !(fields["raw"].Value is string raw) ||
+            String.IsNullOrWhiteSpace(raw) || !(fields["byteLength"].Value is long bytes) ||
+            bytes <= 0 || bytes > Int32.MaxValue ||
+            !(fields["rawSha256"].Value is string hash) || hash.Length != 64)
+          throw new InvalidDataException("Checkpoint row");
+        prior = line;
+        fields["line"].Value = (int)line;
+        fields["byteLength"].Value = (int)bytes;
+        // The full reader assigns pipeline output, enumerating root arrays
+        // once (but not nested arrays). Match its empty/singleton semantics.
+        var value = fields["value"];
+        if (value.Value is object[] array) {
+          if (array.Length == 0) value.Value = System.Management.Automation.Internal.AutomationNull.Value;
+          else if (array.Length == 1) value.Value = array[0];
+        }
+      }
+      return rows;
+    }
+  }
 }
 '@
-  }
+}
+
+function Copy-ExactHeadReviewHistory($History) {
+  # Preserve member order and exact numeric and scalar types without
+  # reserializing or invoking PowerShell per row.
+  Initialize-ExactHeadHistoryCacheTypes
   $copy = $History.PSObject.Copy()
   $auditCopy = [ordered]@{}
   foreach ($key in $History.audit.Keys) { $auditCopy[$key] = $History.audit[$key] }
@@ -827,6 +935,116 @@ namespace ChaseSets.Controller {
   $copy.audit = $auditCopy
   $copy.rows = [ChaseSets.Controller.ExactHeadHistoryCopy]::CopyRows($History.rows)
   return $copy
+}
+
+function Open-ExactHeadHistoryCheckpoint($Item) {
+  try {
+    # Do not leave derived files beside arbitrary user-supplied histories.
+    if ($Item.Name -ine 'dispatch-log.jsonl' -or $Item.Directory.Name -ine '.orchestrator') { return }
+    $sourcePath = $Item.FullName
+    if ($IsWindows) { $sourcePath = $sourcePath.ToUpperInvariant() }
+    $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sourcePath)))
+    $directory = Join-Path $Item.DirectoryName '.dispatch-history-checkpoint.d'
+    $path = Join-Path $directory "$key.json"
+    $checkpoint = @{ Path = $path; SourcePath = $sourcePath; Directory = $directory; Key = $key; Stream = $null; Token = $null; CanWrite = $false }
+    if ([IO.Directory]::Exists($directory) -and (([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return }
+    try {
+      $checkpoint.Stream = [IO.File]::Open($path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+      $checkpoint.Token = Get-ExactHeadCheckpointToken $checkpoint.Stream
+    } catch [IO.FileNotFoundException] {
+    } catch [IO.DirectoryNotFoundException] {
+    } catch {
+      if ($null -ne $checkpoint.Stream) { $checkpoint.Stream.Dispose() }
+      return
+    }
+    $checkpoint.CanWrite = $true
+    return $checkpoint
+  } catch { return }
+}
+
+function Get-ExactHeadCheckpointToken([IO.FileStream]$Stream) {
+  $length = $Stream.Length
+  $header = [byte[]]::new([Math]::Min(68, $length))
+  $Stream.Position = 0
+  $Stream.ReadExactly($header, 0, $header.Length)
+  $Stream.Position = 0
+  return "$($length):$([Convert]::ToBase64String($header))"
+}
+
+function Get-ExactHeadPrefixHash([byte[]]$Snapshot, [int]$Length) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return [Convert]::ToHexString($sha.ComputeHash($Snapshot, 0, $Length)) }
+  finally { $sha.Dispose() }
+}
+
+function Read-ExactHeadCheckpointPrefix($Checkpoint, [byte[]]$Snapshot, [int]$CommittedLength, [int]$MaxRows, [long]$MaxBytes) {
+  try {
+    if ($null -eq $Checkpoint.Stream -or $Checkpoint.Stream.Length -gt $script:exactHeadCheckpointMaxBytes) { return }
+    $bytes = [byte[]]::new([int]$Checkpoint.Stream.Length)
+    $Checkpoint.Stream.ReadExactly($bytes, 0, $bytes.Length)
+    Initialize-ExactHeadHistoryCacheTypes
+    $json = [ChaseSets.Controller.ExactHeadCheckpoint]::Decode($bytes)
+    $state = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $json -DateKind String -Depth 1032
+    if ($state -isnot [pscustomobject] -or $state.schema -isnot [string] -or $state.schema -cne $script:exactHeadCheckpointSchema -or
+        $state.contract -isnot [string] -or $state.contract -cne $script:exactHeadCheckpointReader -or
+        $state.sourcePath -isnot [string] -or $state.sourcePath -cne $Checkpoint.SourcePath -or
+        $state.maxRows -isnot [long] -or $state.maxRows -ne $MaxRows -or
+        $state.maxBytes -isnot [long] -or $state.maxBytes -ne $MaxBytes -or
+        $state.cursor -isnot [long] -or $state.cursor -lt 1 -or $state.cursor -gt $CommittedLength -or
+        $state.lines -isnot [long] -or $state.lines -lt 1 -or $state.lines -gt [Math]::Min($MaxRows, $state.cursor) -or
+        $state.rows -isnot [object[]] -or $state.rows.Length -gt $state.lines -or $state.prefixHash -isnot [string] -or
+        $Snapshot[$state.cursor - 1] -ne 10 -or $state.prefixHash -cne (Get-ExactHeadPrefixHash $Snapshot $state.cursor)) { return }
+    $state.rows = [ChaseSets.Controller.ExactHeadCheckpoint]::RestoreRows($state.rows, $state.lines)
+    return $state
+  } catch { return }
+}
+
+function Write-ExactHeadHistoryCheckpoint($Checkpoint, [byte[]]$Snapshot, [int]$CommittedLength, [int]$Lines, [int]$MaxRows, [long]$MaxBytes, [object[]]$Rows) {
+  $temporary = $null
+  $mutex = $null
+  $locked = $false
+  try {
+    Initialize-ExactHeadHistoryCacheTypes
+    [void][IO.Directory]::CreateDirectory($Checkpoint.Directory)
+    if (([IO.File]::GetAttributes($Checkpoint.Directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+    $candidate = Join-Path $Checkpoint.Directory ([guid]::NewGuid().ToString('N') + '.tmp')
+    $file = [IO.File]::Open($candidate, 'CreateNew', 'ReadWrite', 'None')
+    $temporary = $candidate
+    try {
+      [ChaseSets.Controller.ExactHeadCheckpoint]::Write($file, $script:exactHeadCheckpointSchema, $script:exactHeadCheckpointReader,
+        $Checkpoint.SourcePath, $MaxRows, $MaxBytes, $CommittedLength, (Get-ExactHeadPrefixHash $Snapshot $CommittedLength),
+        $Lines, $Rows, $script:exactHeadCheckpointMaxBytes)
+    } finally { $file.Dispose() }
+    $name = 'ChaseSets.ExactHeadCheckpoint.' + $Checkpoint.Key
+    if ($IsWindows) { $name = 'Global\' + $name }
+    $mutex = [Threading.Mutex]::new($false, $name)
+    try { $locked = $mutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { return }
+
+    # The original checkpoint handle was opened before the ledger capture.
+    # If a peer published since then, never replace its newer observation.
+    $currentToken = $null
+    try {
+      $current = [IO.File]::Open($Checkpoint.Path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+      try { $currentToken = Get-ExactHeadCheckpointToken $current }
+      finally { $current.Dispose() }
+    } catch [IO.FileNotFoundException] {
+    } catch [IO.DirectoryNotFoundException] {}
+    if ($currentToken -cne $Checkpoint.Token) { return }
+    if ($null -eq $currentToken) { [IO.File]::Move($temporary, $Checkpoint.Path) }
+    else {
+      # Windows Move(overwrite) refuses a held destination even with delete
+      # sharing. Replace can publish while another reader holds the old file.
+      [IO.File]::Replace($temporary, $Checkpoint.Path, [System.Management.Automation.Language.NullString]::Value)
+    }
+  } catch {
+    # A checkpoint is derived cache only. It cannot veto a ledger result.
+  } finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    if ($null -ne $mutex) { $mutex.Dispose() }
+    if ($temporary) { try { [IO.File]::Delete($temporary) } catch {} }
+  }
 }
 
 function Read-ExactHeadReviewHistory(
@@ -850,12 +1068,15 @@ function Read-ExactHeadReviewHistory(
     malformedLineNumbers = @()
   }
   $rows = [Collections.Generic.List[object]]::new()
+  $checkpoint = $null
+  $cursor = 0
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
     $audit.pathStatus = "missing"
     return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_MISSING" }
   }
   try {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $NoCache) { $checkpoint = Open-ExactHeadHistoryCheckpoint $item }
     # Appenders share this file (#85): open with write sharing, copy only the
     # bytes present at open, and release the handle before parsing. Parsing
     # then decodes only the LF-terminated prefix, with File.OpenText's BOM rules.
@@ -893,7 +1114,21 @@ function Read-ExactHeadReviewHistory(
     }
     $committedLength = Get-OrchestrationLogFrameLength $snapshot
     $lineNumber = 0
-    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($snapshot, 0, $committedLength, $false), [Text.Encoding]::UTF8, $true)
+    # Canonical writers use BOM-less UTF-8. Other encodings retain the full
+    # reader's BOM detection without trying to infer a decoder at an offset.
+    if ($null -ne $checkpoint -and $committedLength -gt 0 -and
+        $snapshot[0] -notin @(0, 0xef, 0xff, 0xfe)) {
+      $prefix = Read-ExactHeadCheckpointPrefix $checkpoint $snapshot $committedLength $MaxRows $MaxBytes
+      if ($null -ne $prefix) {
+        $cursor = [int]$prefix.cursor
+        $lineNumber = [int]$prefix.lines
+        $rows.AddRange($prefix.rows)
+        $audit.rows = $rows.Count
+        $audit.parsedRows = $rows.Count
+      }
+    } elseif ($null -ne $checkpoint) { $checkpoint.CanWrite = $false }
+    $encoding = if ($cursor) { [Text.UTF8Encoding]::new($false) } else { [Text.Encoding]::UTF8 }
+    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($snapshot, $cursor, ($committedLength - $cursor), $false), $encoding, (-not $cursor))
     try { while ($null -ne ($line = $reader.ReadLine())) {
       $lineNumber += 1
       if ($lineNumber -gt $MaxRows) {
@@ -953,6 +1188,8 @@ function Read-ExactHeadReviewHistory(
   } catch {
     $audit.pathStatus = "unreadable"
     return [pscustomobject][ordered]@{ complete = $false; rows = @(); audit = $audit; reason = "HISTORY_UNREADABLE" }
+  } finally {
+    if ($null -ne $checkpoint -and $null -ne $checkpoint.Stream) { $checkpoint.Stream.Dispose() }
   }
   if ($audit.truncated) {
     return [pscustomobject][ordered]@{ complete = $false; rows = @($rows); audit = $audit; reason = "HISTORY_TRUNCATED" }
@@ -969,6 +1206,9 @@ function Read-ExactHeadReviewHistory(
       }
     } catch {
       # Run uncached if the process cannot load or use the copy helper.
+    }
+    if ($null -ne $checkpoint -and $checkpoint.CanWrite -and $committedLength -gt $cursor) {
+      Write-ExactHeadHistoryCheckpoint $checkpoint $snapshot $committedLength $lineNumber $MaxRows $MaxBytes $history.rows
     }
   }
   return $history
