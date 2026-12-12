@@ -1510,8 +1510,8 @@ Write-Output 'PASS full manifest execution coverage preserved at every shard cou
 }
 Write-Output 'PASS fixture-owned post-entry evidence distinguishes inventory, staging and helper failures without raw output; unavailable or unbound evidence stays unknown'
 
-# Reconstruct the split from the pinned whole suite. Only selector guards and
-# the trailing parameter may change; preserve every fixture body and its order.
+# Reconstruct the split from the pinned whole suite, keeping each fixture body
+# and its order apart from the exact snapshot dependency in the runtime copy.
 $preloadParts=@('derived-routing','derived-protection','browser-probe','classifier','identity-gates','contention')
 $preloadPath=Join-Path $PSScriptRoot 'heavy-admission-preload.test.ps1'
 $preloadBaseline=ConvertTo-R3ProofText (ConvertFrom-CiUtf8 (Read-CiGitBytes $root @('cat-file','blob','55f69eef6b38a7372c6b9b9a61f4ca9cd9bd6282')))
@@ -1542,6 +1542,9 @@ foreach($edit in $preloadGuards.GetEnumerator()){
   $preloadExpected.InsertRange($edit.Key,[string[]]$edit.Value)
 }
 $preloadExpectedText=$preloadExpected -join "`n"
+$preloadCopy='foreach ($dependency in @("heavy-nested-owner.cs", "heavy-nested-client.cjs", "dispatch-ownership.ps1")) {'
+Assert-Ci (([regex]::Matches($preloadExpectedText,[regex]::Escape($preloadCopy))).Count -eq 1) 'preload fixture copy seam missing or ambiguous'
+$preloadExpectedText=$preloadExpectedText.Replace($preloadCopy,$preloadCopy.Replace('"dispatch-ownership.ps1"', '"dispatch-ownership.ps1", "review-head-contract.psm1"'))
 function Assert-PreloadPartCoverage([string]$Source,$Item) {
   Assert-Ci ($Item.selector -ceq '-Part' -and
     ($Item.parts.name -join ',') -ceq ($preloadParts -join ',') -and
