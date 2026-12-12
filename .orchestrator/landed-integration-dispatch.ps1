@@ -226,9 +226,10 @@ function Resolve-CensusMergeObservation($Before,$After,$Files,[string]$Query,[ha
   for($attempt=0;;$attempt++){
     $queueChanged=$previousQueue-cne$currentQueue
     $different=@(0..1|Where-Object{$current[$_]-cin@('UNKNOWN','INVALID')-or$previous[$_]-cne$current[$_]})
-    if(-not$queueChanged){
-      if($null-ne$currentQueue-or$different.Count-eq0){return @{target=$After;files=$Files;queueOwned=($null-ne$currentQueue)}}
-      if($previous-ccontains'INVALID'-or$current-ccontains'INVALID'){break}
+    $invalidMergeObservation=$previous-ccontains'INVALID'-or$current-ccontains'INVALID'
+    if($invalidMergeObservation){break}
+    if(-not$queueChanged-and($null-ne$currentQueue-or$different.Count-eq0)){
+      return @{target=$After;files=$Files;queueOwned=($null-ne$currentQueue)}
     }
     if($attempt-ge$delaysMs.Count){break}
     if($script:ownershipInvalid[[int]$Before.number]){
@@ -256,7 +257,7 @@ function Resolve-CensusMergeObservation($Before,$After,$Files,[string]$Query,[ha
     $previousQueue=$currentQueue;$currentQueue=Get-CensusQueueEntryId $After 'settle'
     $previous=$current;$current=@(Get-CensusMergeObservations $After)
   }
-  if($queueChanged){
+  if($queueChanged-and-not$invalidMergeObservation){
     $values=if($null-eq$previousQueue){'UNQUEUED/QUEUED'}elseif($null-eq$currentQueue){'QUEUED/UNQUEUED'}else{'ENTRY_CHANGED'}
     throw "CENSUS_UNKNOWN_NATIVE_QUEUE_MEMBERSHIP: pr=$($Before.number) fields=mergeQueueEntry values=$values"
   }

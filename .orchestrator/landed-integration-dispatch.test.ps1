@@ -861,6 +861,27 @@ param($LandedPr,$LandedHead,$HistoryPath,$RuntimeRoot,$FixturePath,[switch]$Sync
   Set-QueuedGraphNode ($queued|Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest 'MQE_synthetic-first' 'QUEUED' 2
   Invoke-GraphControl 'queued-unknown-peer-is-queue-owned' $queued $true 'QUEUE_OWNED' -ExpectedReason QUEUE_OWNED
 
+  $invalidQueuedMergeFailures=[Collections.Generic.List[string]]::new()
+  foreach($field in 'mergeable','mergeStateStatus'){
+    $malformed=New-GraphQueue -TargetFileCount 1
+    ($malformed|Where-Object name -CEQ 'target-910001-files').payload.data.repository.pullRequest.files.nodes[0].path='synthetic/disjoint.txt'
+    foreach($step in @($malformed|Where-Object name -CIn @('target-910001-before','target-910001-after'))){
+      $step.payload=New-CorePayload 910001 'OPEN' $productionHead 'synthetic/cap-boundary' 'MERGEABLE' 'CLEAN' 1
+      Set-QueuedGraphNode $step.payload.data.repository.pullRequest
+    }
+    if($field-ceq'mergeable'){
+      ($malformed|Where-Object name -CEQ 'target-910001-before').payload.data.repository.pullRequest.mergeable=$null
+      $values='INVALID/MERGEABLE'
+    }else{
+      ($malformed|Where-Object name -CEQ 'target-910001-after').payload.data.repository.pullRequest.mergeStateStatus=@{raw='synthetic value not safe for output'}
+      $values='CLEAN/INVALID'
+    }
+    try{
+      Invoke-GraphControl "queued-invalid-$field" $malformed $false -ExpectedFailure "CENSUS_UNKNOWN_NATIVE_MERGEABILITY: pr=910001 fields=$field values=$values"
+    }catch{$invalidQueuedMergeFailures.Add($_.Exception.Message)}
+  }
+  Assert-True ($invalidQueuedMergeFailures.Count-eq0) ($invalidQueuedMergeFailures -join '; ')
+
   $queuedPayload=($queued|Where-Object name -CEQ 'target-910001-after').payload
   $joining=New-GraphQueue -TargetFileCount 1
   ($joining|Where-Object name -CEQ 'target-910001-after').payload=$queuedPayload
