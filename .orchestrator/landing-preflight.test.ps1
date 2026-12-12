@@ -234,6 +234,10 @@ function Set-DeployFixtures($Runs, [hashtable]$JobsByRun) {
     $name = "LANDING_PREFLIGHT_MOCK_JOBS_$($entry.Key)"
     $value = if ($entry.Value -is [string] -and $entry.Value -ceq "FAIL") {
       "FAIL"
+    } elseif ($entry.Value -is [string] -and $entry.Value -ceq "EMPTY") {
+      $empty = Join-Path $testRoot "jobs-$($entry.Key)-empty.json"
+      [IO.File]::WriteAllText($empty, "")
+      $empty
     } else {
       Write-JsonFixture ("jobs-$($entry.Key)-" + [guid]::NewGuid().ToString("N") + ".json") $entry.Value
     }
@@ -4586,6 +4590,42 @@ try {
       (New-SyntheticDeployRun $previousRun "2030-08-02T00:00:00Z"),
       (New-SyntheticDeployRun $oldGreenRun "2030-08-01T00:00:00Z")
     )
+    foreach ($case in @(
+        @{ status = 'pending'; jobs = 'FAIL'; reason = 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' },
+        @{ status = 'pending'; jobs = 'EMPTY'; reason = 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' },
+        @{ status = 'pending'; jobs = @{ total_count = 0; jobs = @() }; reason = 'RUN_IN_FLIGHT_ZERO_JOBS' },
+        @{ status = 'queued'; jobs = 'FAIL'; reason = 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' },
+        @{ status = 'waiting'; jobs = 'EMPTY'; reason = 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' },
+        @{ status = 'requested'; jobs = 'FAIL'; reason = 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' },
+        @{ status = 'in_progress'; jobs = New-SyntheticStagingJobs 8007199254740603 'completed' 'failure' 1; reason = 'RUN_IN_FLIGHT' }
+      )) {
+      $runs = Copy-TestValue $completionRuns
+      $runs[0].status = $case.status
+      Set-DeployFixtures $runs @{
+        "$activeRun" = $case.jobs
+        "$previousRun" = New-SyntheticStagingJobs 8007199254740602 'completed' 'success' 1
+      }
+      $control = Invoke-LoggedProductionPreflight $deployHistory
+      $deploy = $control.result.observations.initial.deploy
+      Assert-True ($control.result.status -ceq 'eligible' -and $control.result.mutationCount -eq 0 -and
+        $deploy.runId -eq $previousRun -and $deploy.nonAuthority.Count -eq 1 -and
+        $deploy.nonAuthority[0].runId -eq $activeRun -and $deploy.nonAuthority[0].status -ceq $case.status -and
+        $deploy.nonAuthority[0].reason -ceq $case.reason -and (Get-JobQueryCount $control $previousRun) -eq 1) `
+        "$($case.status) $($case.reason) must select older green; got $($control.result.reason)/$($deploy.diagnostic)"
+      Write-Output "PASS $($case.status) $($case.reason) selects completed green"
+    }
+    $pending = New-SyntheticDeployRun $activeRun "2030-08-03T00:00:00Z" 'pending' $null
+    Set-DeployFixtures @($pending) @{ "$activeRun" = 'FAIL' }
+    $pendingOnly = Invoke-ProductionPreflight $deployHistory
+    Assert-True ($pendingOnly.status -ceq 'unknown' -and $pendingOnly.reason -ceq 'DEPLOY_AUTHORITY_UNREADABLE' -and
+      $pendingOnly.observations.initial.deploy.diagnostic -ceq 'NO_EXECUTED_STAGING' -and
+      $pendingOnly.observations.initial.deploy.nonAuthority[0].reason -ceq 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' -and
+      $null -eq $pendingOnly.observations.initial.deploy.runId) 'only pending runs cannot manufacture deploy authority'
+    $pending.status = 'unrecognized'
+    Set-DeployFixtures @($pending, $completionRuns[1]) @{ "$activeRun" = 'FAIL' }
+    $malformed = Invoke-LoggedProductionPreflight $deployHistory
+    Assert-True ($malformed.result.observations.initial.deploy.diagnostic -ceq 'RUN_LIST_ROW_INVALID' -and
+      (Get-JobQueryCount $malformed $previousRun) -eq 0) 'unknown run status cannot be skipped as in flight'
     $completionCases = @(
       @{ name = 'in-progress-after-success'; latest = 'in_progress'; prior = 'success'; status = 'eligible'; reason = 'REPORT_ONLY_ELIGIBLE' },
       @{ name = 'in-progress-after-failure'; latest = 'in_progress'; prior = 'failure'; status = 'refused'; reason = 'DEPLOY_UNHEALTHY' },
@@ -4601,7 +4641,7 @@ try {
       $runs = Copy-TestValue $completionRuns
       $activeStatus = if ($case.latest -in @('in_progress', 'unknown')) { $case.latest } else { 'completed' }
       $activeConclusion = if ($activeStatus -ceq 'completed') { $case.latest } else { $null }
-      $runs[0].status = $activeStatus
+      $runs[0].status = if ($activeStatus -ceq 'unknown') { 'completed' } else { $activeStatus }
       $runs[0].conclusion = $activeConclusion
       $runs[1].conclusion = $case.prior
       if ($case.prior -ceq 'missing') { $runs = @($runs[0]) }
@@ -5178,6 +5218,24 @@ if ([string]$staging.status -ceq "in_progress") {
       $productionScope.changeScope.evidence.deploy -eq $false) `
       "the exact current Change Scope check resolves through its owning job/run/log and retains singleton typed evidence (observed=$($productionScope | ConvertTo-Json -Compress -Depth 20))"
 
+    $scopeDeployRun = [long]9007199254740604
+    Set-DeployFixtures @((New-SyntheticDeployRun $scopeDeployRun "2030-08-04T00:00:00Z")) @{ "$scopeDeployRun" = "FAIL" }
+    $unreadable = Invoke-ProductionPreflight $currentHistory
+    Assert-True ($unreadable.status -ceq 'eligible' -and $unreadable.observations.initial.complete -and
+      $unreadable.changeScope.reason -ceq 'CHANGE_SCOPE_EXACT_HEAD_NON_DEPLOYABLE' -and
+      $unreadable.observations.initial.deploy.complete -eq $false -and
+      $unreadable.observations.initial.deploy.diagnostic -ceq 'JOB_LIST_UNAVAILABLE' -and
+      $unreadable.observations.initial.deploy.unobservableRunId -eq $scopeDeployRun) `
+      "non-deployable head retains unreadable deploy evidence without refusal; got $($unreadable.reason)"
+    Set-ScopeProviderFixtures $scopeJobId $scopeRunId $headA $true @("src/main.ts")
+    $requiredDeploy = Invoke-ProductionPreflight $currentHistory
+    Assert-True ($requiredDeploy.status -ceq 'unknown' -and $requiredDeploy.reason -ceq 'DEPLOY_AUTHORITY_UNREADABLE' -and
+      $requiredDeploy.changeScope.reason -ceq 'CHANGE_SCOPE_EXACT_HEAD_DEPLOYABLE' -and
+      $requiredDeploy.observations.initial.deploy.diagnostic -ceq 'JOB_LIST_UNAVAILABLE') `
+      'exact-head deployable scope still requires completed deploy evidence'
+    $env:LANDING_PREFLIGHT_MOCK_RUNS = Write-JsonFixture "scope-runs-restored.json" (New-RealDeployRunFixture)
+    Set-RealDeployJobFixtures
+
     foreach ($attemptCase in @(
         [ordered]@{ name = "absent"; jobRunAttempt = $null },
         [ordered]@{ name = "lower"; jobRunAttempt = 1; runAttempt = 2 },
@@ -5340,23 +5398,39 @@ if ([string]$staging.status -ceq "in_progress") {
   $drift = Invoke-ScopeBreakerFixture @($scopeInitial, $scopeFinal) $currentHistory
   Assert-True ($drift.reason -ceq 'PIPELINE_BREAKER_OPEN' -and $drift.mutationCount -eq 0 -and
     $drift.changeScope.reason -ceq 'CHANGE_SCOPE_MOVED_BETWEEN_READS') 'current output hash drift reaches scope reread guard'
-  $otherAuthority = Copy-TestValue $scopeInitial
-  $otherAuthority.deploy.conclusion = 'failure'
+  $redScope = Copy-TestValue $scopeInitial
+  $redScope.deploy.conclusion = 'failure'
+  $redScopeResult = Invoke-ScopeBreakerFixture @($redScope, $redScope) $currentHistory
+  Assert-True ($redScopeResult.reason -ceq 'ENQUEUE_CONFIRMED' -and $redScopeResult.mutationCount -eq 1 -and
+    $redScopeResult.observations.initial.deploy.conclusion -ceq 'failure' -and
+    $redScopeResult.observations.final.deploy.conclusion -ceq 'failure') 'exact non-deployable head retains red deploy evidence on both reads'
+  $noDeploy = Copy-TestValue $redScope
+  $noDeploy.breaker = @{ complete = $true; healthy = $true; open = @() }
+  $noDeploy.deploy = @{ complete = $false; reason = 'DEPLOY_AUTHORITY_UNREADABLE'; diagnostic = 'RUN_LIST_REQUEST_FAILED' }
+  $stable = Invoke-ScopeBreakerFixture @($noDeploy, $noDeploy) $currentHistory
+  Assert-True ($stable.reason -ceq 'ENQUEUE_CONFIRMED' -and $stable.mutationCount -eq 1 -and
+    $stable.observations.initial.deploy.complete -eq $false -and
+    $stable.observations.final.deploy.diagnostic -ceq 'RUN_LIST_REQUEST_FAILED') 'unreadable deploy preserved on both reads'
+  $changed = Copy-TestValue $noDeploy
+  $changed.changeScope.evidence.outputSha256 = 'f' * 64
+  $moved = Invoke-ScopeBreakerFixture @($noDeploy, $changed) $currentHistory
+  Assert-True ($moved.reason -ceq 'CHANGE_SCOPE_MOVED_BETWEEN_READS' -and $moved.mutationCount -eq 0) `
+    'a healthy breaker cannot hide a changed deploy exemption'
+  $deployableRed = Copy-TestValue $redScope
+  $deployableRed.changeScope = New-SyntheticChangeScope 'deployable'
+  $deployableRed.breaker = $noDeploy.breaker
+  $requiredRed = Invoke-ScopeBreakerFixture @($deployableRed) $currentHistory 'Report'
+  Assert-True ($requiredRed.reason -ceq 'DEPLOY_UNHEALTHY' -and $requiredRed.mutationCount -eq 0) 'deployable scope retains the red-deploy gate'
+  $otherAuthority = Copy-TestValue $redScope
+  $otherAuthority.pr.closingIssues = @(@{ blockersComplete = $true; blockers = @(@{ state = 'OPEN' }) })
   $other = Invoke-ScopeBreakerFixture @($otherAuthority, $otherAuthority) $currentHistory
-  Assert-True ($other.reason -ceq 'DEPLOY_UNHEALTHY' -and $other.mutationCount -eq 0) 'scope-output-through-report-apply does not bypass deploy authority'
+  Assert-True ($other.reason -ceq 'OPEN_NATIVE_ISSUE_BLOCKER' -and $other.mutationCount -eq 0) 'scope-output-through-report-apply does not bypass blocker authority'
   foreach ($mutant in @(
       @{name='skip-scope-reread';before='if (-not $scopeStable)';after='if ($false)';observations=@($scopeInitial,$scopeFinal)},
-      @{name='scope-bypasses-other-authority';before='if ([string]$Observation.deploy.status -cne "completed" -or';after='if ($false -and [string]$Observation.deploy.status -cne "completed" -or';observations=@()}
+      @{name='skip-deployable-health';before='[string]$Observation.deploy.conclusion -cne "success"';after='$false';observations=@($deployableRed,$deployableRed)},
+      @{name='scope-bypasses-other-authority';before='if (@($issue.blockers | Where-Object { [string]$_.state -ceq "OPEN" }).Count -gt 0) {';after='if ($false) {';observations=@($otherAuthority,$otherAuthority)}
     )) {
     $mutantSource = [IO.File]::ReadAllText($preflight)
-    if ($mutant.name -ceq 'scope-bypasses-other-authority') {
-      # Remove just the complete deploy predicate; the positive scope and all
-      # review/queue/check/breaker facts remain identical to its red control.
-      $mutant.before = '[string]$Observation.deploy.status -cne "completed" -or' + "`n" + '      [string]$Observation.deploy.conclusion -cne "success"'
-      $mutantSource = $mutantSource.Replace("`r`n", "`n")
-      $mutant.after = '$false'
-      $mutant.observations = @($otherAuthority,$otherAuthority)
-    }
     Assert-True ($mutantSource.Contains($mutant.before, [StringComparison]::Ordinal)) "Apply mutant $($mutant.name) clause exists"
     $mutantSource = $mutantSource.Replace($mutant.before, $mutant.after).Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'"))
     $control = [ordered]@{schema='landing-preflight-fixture/v1';scenarios=[ordered]@{scope=[ordered]@{

@@ -1250,6 +1250,17 @@ function New-IncompleteDeployObservation(
   }
 }
 
+function Test-DeployScopeExemption($Deploy, $Scope, [string]$Head) {
+  if ($Deploy.complete -eq $true -and [string]$Deploy.status -ceq "completed" -and
+      [string]$Deploy.conclusion -ceq "success") { return $false }
+  $effective = ConvertTo-EffectiveChangeScope $Scope $Head
+  return $effective.proven -is [bool] -and $effective.proven -and
+    $effective.classification -ceq "non-deployable" -and
+    $effective.reason -ceq "CHANGE_SCOPE_EXACT_HEAD_NON_DEPLOYABLE" -and
+    $effective.evidence.head -ceq $Head -and $effective.evidence.deploy -is [bool] -and
+    -not $effective.evidence.deploy
+}
+
 function Get-PlatformDeployObservation {
   $owner, $name = $Repository.Split("/")
   $listResult = Invoke-ExternalProcess $GhCommand @(
@@ -1288,7 +1299,9 @@ function Get-PlatformDeployObservation {
     $runId = [long]$run.databaseId
     $created = ConvertTo-ReviewInstant ([string]$run.createdAt)
     if ($null -eq $created -or
-        [string]::IsNullOrWhiteSpace([string]$run.status) -or
+        $run.status -isnot [string] -or
+        $run.status -cnotin @("completed", "queued", "pending", "waiting", "requested", "in_progress") -or
+        $run.headSha -isnot [string] -or
         [string]$run.headSha -cnotmatch "^[a-f0-9]{40}$" -or
         $seenRunIds.ContainsKey($runId) -or
         ($null -ne $previousCreated -and $created -gt $previousCreated) -or
@@ -1298,6 +1311,7 @@ function Get-PlatformDeployObservation {
     $seenRunIds[$runId] = $true
     $previousCreated = $created
     $previousRunId = $runId
+    $inFlight = $run.status -cne "completed"
 
     $jobsResult = Invoke-ExternalProcess $GhCommand @(
       "api",
@@ -1305,6 +1319,15 @@ function Get-PlatformDeployObservation {
       "-H", "Accept: application/vnd.github+json"
     )
     if ($jobsResult.exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($jobsResult.stdout)) {
+      if ($inFlight) {
+        $nonAuthority.Add([pscustomobject][ordered]@{
+            runId = $runId
+            reason = "RUN_IN_FLIGHT_JOBS_UNAVAILABLE"
+            status = $run.status
+            conclusion = $run.conclusion
+          })
+        continue
+      }
       return New-IncompleteDeployObservation "JOB_LIST_UNAVAILABLE" @($nonAuthority) $runId
     }
     try {
@@ -1340,7 +1363,9 @@ function Get-PlatformDeployObservation {
       }
       $nonAuthority.Add([pscustomobject][ordered]@{
           runId = $runId
-          reason = $(if ($jobs.Count -eq 0) { "RUN_HAS_ZERO_JOBS" } else { "DEPLOY_STAGING_JOB_ABSENT" })
+          reason = if ($jobs.Count -gt 0) { "DEPLOY_STAGING_JOB_ABSENT" }
+            elseif ($inFlight) { "RUN_IN_FLIGHT_ZERO_JOBS" }
+            else { "RUN_HAS_ZERO_JOBS" }
           status = [string]$run.status
           conclusion = [string]$run.conclusion
         })
@@ -1391,6 +1416,17 @@ function Get-PlatformDeployObservation {
     if ([string]$staging.status -cne "completed" -or
         [string]::IsNullOrWhiteSpace([string]$staging.conclusion)) {
       return New-IncompleteDeployObservation "STAGING_JOB_INVALID" @($nonAuthority) $runId
+    }
+    # Staging can finish while the workflow is still deploying production.
+    if ($inFlight) {
+      $nonAuthority.Add([pscustomobject][ordered]@{
+          runId = $runId
+          jobId = $jobId
+          reason = "RUN_IN_FLIGHT"
+          status = $run.status
+          conclusion = $run.conclusion
+        })
+      continue
     }
 
     return [pscustomobject][ordered]@{
@@ -1577,6 +1613,7 @@ query($owner:String!, $name:String!, $pr:Int!, $cursor:String) {
 
   $deploy = Get-PlatformDeployObservation
   $changeScope = Get-HostedChangeScopeObservation ([string]$pull.headRefOid) ([object[]]@($changeScopeCheckCandidates))
+  $deployObservable = $deploy.complete -or (Test-DeployScopeExemption $deploy $changeScope ([string]$pull.headRefOid))
 
   $history = Read-ExactHeadReviewHistory -Path $HistoryPath -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes
   $breaker = Get-PipelineBreakerObservation $history
@@ -1585,12 +1622,12 @@ query($owner:String!, $name:String!, $pr:Int!, $cursor:String) {
     Get-RepairQueueLedgerBindings $history $Pr ([string]$pull.id) ([string]$pull.headRefOid)
   }
   [pscustomobject][ordered]@{
-    complete = $closingComplete -and $checksComplete -and $deploy.complete -and $breaker.complete
+    complete = $closingComplete -and $checksComplete -and $deployObservable -and $breaker.complete
     reason = if (-not $closingComplete) {
       "ISSUE_DEPENDENCY_PAGINATION_INCOMPLETE"
     } elseif (-not $checksComplete) {
       "CHECK_PAGINATION_INCOMPLETE"
-    } elseif (-not $deploy.complete) {
+    } elseif (-not $deployObservable) {
       "DEPLOY_AUTHORITY_UNREADABLE"
     } elseif (-not $breaker.complete) {
       $breaker.reason
@@ -3883,12 +3920,14 @@ function Test-NonHoldPreflightObservation($Observation, $Review, [switch]$Prereq
       return [pscustomobject][ordered]@{ status = "refused"; reason = "OPEN_NATIVE_ISSUE_BLOCKER" }
     }
   }
-  if ($Observation.deploy.complete -ne $true) {
-    return [pscustomobject][ordered]@{ status = "unknown"; reason = "DEPLOY_AUTHORITY_UNREADABLE" }
-  }
-  if ([string]$Observation.deploy.status -cne "completed" -or
-      [string]$Observation.deploy.conclusion -cne "success") {
-    return [pscustomobject][ordered]@{ status = "refused"; reason = "DEPLOY_UNHEALTHY" }
+  if (-not (Test-DeployScopeExemption $Observation.deploy $Observation.changeScope ([string]$pull.head))) {
+    if ($Observation.deploy.complete -ne $true) {
+      return [pscustomobject][ordered]@{ status = "unknown"; reason = "DEPLOY_AUTHORITY_UNREADABLE" }
+    }
+    if ([string]$Observation.deploy.status -cne "completed" -or
+        [string]$Observation.deploy.conclusion -cne "success") {
+      return [pscustomobject][ordered]@{ status = "refused"; reason = "DEPLOY_UNHEALTHY" }
+    }
   }
   if ($PrerequisitesOnly) { return [ordered]@{ status = 'eligible'; reason = 'PREREQUISITES_CURRENT' } }
   if ($Observation.breaker.complete -ne $true) {
@@ -4800,6 +4839,15 @@ if ($standingAdmission) {
     New-PreflightResult 'refused' 'PIPELINE_BREAKER_OPEN' 0 $initial $final $finalReview | ConvertTo-Json -Depth 100
     return
   }
+}
+# An exception used on either read must be backed by the same proof on both,
+# even when the breaker is healthy and direct enqueue would otherwise qualify.
+if (((Test-DeployScopeExemption $initial.deploy $initial.changeScope $initial.pr.head) -or
+     (Test-DeployScopeExemption $final.deploy $final.changeScope $final.pr.head)) -and
+    (Get-CanonicalSha256 $initial.changeScope) -cne (Get-CanonicalSha256 $final.changeScope)) {
+  New-PreflightResult "unknown" "CHANGE_SCOPE_MOVED_BETWEEN_READS" 0 $initial $final $finalReview |
+    ConvertTo-Json -Depth 100
+  return
 }
 if ($finalDecision.status -ne "eligible") {
   $finalDirectAuthority = Test-DirectLandingAuthorityComplete $final $finalReview
