@@ -347,15 +347,21 @@ forecast last-known-good or relaunch balance. Before Todd activated the
 forecast the interim Claude preference on rows 3/4/5/10/13 governed; the active
 forecast now governs.
 
+Forecast flips apply only to slot-based selections. Specifying `-Harness` or
+`-Slot` alone leaves the route unpinned. An explicit `-Model`/`-Effort` pair
+keeps its exact route. When the forecast direction and row prefix would
+apply, preparation and dispatch record `capacityFlipSkip: EXPLICIT_SELECTION`
+instead of an active or shadow flip.
+
 Toward Claude (Todd 2026-10-10, 4388/6098327249): while the forecast balances
-toward Claude with `balance.steps >= 1`, every lane a Claude model can
+toward Claude with `balance.steps >= 1`, every unpinned lane a Claude model can
 admissibly take goes to Claude and Codex keeps the rest. Each row whose
 ordinary selection is not Claude flips to its own Claude policy slot (primary
 first) with that slot's family, effort and slot; `steps` no longer limits rows
 and `steps: 0` flips nothing. Already-Claude selections are never flipped and
 keep the host's history check. Toward Codex is unchanged: the ordered prefix
 Codex [3,13,10,4] still bounds the first `steps` rows and the Codex slot keeps
-its own placement. Ordinary explicit requests remain eligible.
+its own placement.
 
 For a proposed product review flip, the launcher reads one live `/api/work`
 observation. It takes the preferred route only if that exact cohort fits;
