@@ -577,7 +577,9 @@ function Assert-HandoffAcknowledgementNamespace{
 }
 function Get-HandoffOwnership{
   $productCensus = $Repository -ceq 'chase-sets/chase-sets'
-  $ownership=Get-LiveDispatchOwnership -RuntimeRoot $RuntimeRoot -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $ContainerRoot -ProductCensus:$productCensus -IncludeAttachedProduct:$productCensus
+  $censusBudget = @{}
+  if ($productCensus) { $censusBudget.DeadlineMs = Get-DispatchFleetCensusDeadlineMs }
+  $ownership=Get-LiveDispatchOwnership -RuntimeRoot $RuntimeRoot -TempRoot ([IO.Path]::GetTempPath()) -ContainerRoot $ContainerRoot -ProductCensus:$productCensus -IncludeAttachedProduct:$productCensus @censusBudget
   if($ownership.health.status-cne'ok'){throw "CENSUS_UNKNOWN_ACTIVE_WRITERS diagnostics=$(Get-DispatchBlockingDiagnostics $ownership)"}
   return $ownership
 }

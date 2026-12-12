@@ -7,6 +7,29 @@ try {
 . (Join-Path $PSScriptRoot 'product-census-integration-test-support.ps1')
 if ($RetainedCensusOnly) { Test-PlatformSeatRetainedIntegration -OtherBranch:$OtherBranch -Mutant $CensusMutant; return }
 if ($ProductCensusOnly -or (-not $AuthorityOnly -and -not $OwnershipOnly)) { if(Test-SuitePart $Part 'product'){
+  & {
+    $subject = if ($DispatcherPath) { $DispatcherPath } else { Join-Path $ControllerRoot '.orchestrator/landed-integration-dispatch.ps1' }
+    $ast = [Management.Automation.Language.Parser]::ParseFile($subject, [ref]$null, [ref]$null)
+    $helper = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+      $node.Name -ceq 'Get-HandoffOwnership'}, $false)
+    Assert-CensusFixture ($null -ne $helper) 'landed-integration ownership helper exists'
+    . ([scriptblock]::Create($helper.Extent.Text))
+    function Get-LiveDispatchOwnership {
+      param($RuntimeRoot,$TempRoot,$ContainerRoot,$DeadlineMs,[switch]$ProductCensus,[switch]$IncludeAttachedProduct)
+      if ($ProductCensus -ne $isProduct -or $IncludeAttachedProduct -ne $isProduct) { throw 'unexpected landed-integration census scope' }
+      if ($isProduct -and $DeadlineMs -ne (Get-DispatchFleetCensusDeadlineMs)) { throw 'landed-integration must use the shared fleet census deadline' }
+      if (-not $isProduct -and $PSBoundParameters.ContainsKey('DeadlineMs')) { throw 'non-product landed-integration must retain the default census deadline' }
+      [pscustomobject]@{health=@{status='ok'};activeLanes=@()}
+    }
+    $RuntimeRoot = $PSScriptRoot
+    $ContainerRoot = $ControllerRoot
+    foreach ($Repository in @('chase-sets/chase-sets', $SyntheticIntegrationRepository)) {
+      $isProduct = $Repository -ceq 'chase-sets/chase-sets'
+      $ownership = Get-HandoffOwnership
+      Assert-CensusFixture ($ownership.health.status -ceq 'ok') 'landed-integration returns the census'
+    }
+    Write-Output 'CONTROL landed-integration census deadline PASS product=shared nonProduct=default'
+  }
   Test-PlatformSeatProductIntegration
   Test-PlatformSeatLiveProductOwner
   Test-PlatformSeatRetainedIntegration
