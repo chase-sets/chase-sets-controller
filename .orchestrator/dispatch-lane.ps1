@@ -42,6 +42,14 @@ Gotchas encoded (references/stall-gotchas.md):
 Current next-work JSON file directly under the runtime .orchestrator/logs
 directory. The file and all ancestors must be local and not reparse points.
 
+.PARAMETER OutOfOrderReason
+Use with -NextWorkPath and -OutOfOrderEvidence. Use program-continuation only
+for an open product issue with no milestone and no entry in the ranked file.
+
+.PARAMETER OutOfOrderEvidence
+For program-continuation, supply the exact issue label program:<slug>, where
+the slug is 1 to 48 lowercase ASCII letters, digits or hyphens.
+
 .PARAMETER NextWorkUnavailable
 Current nonzero next-work producer's captured stderr, paired with its failure
 receipt directly under the runtime .orchestrator/logs directory, with no

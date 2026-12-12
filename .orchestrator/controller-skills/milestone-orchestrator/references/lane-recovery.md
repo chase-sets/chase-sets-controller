@@ -79,6 +79,13 @@ artifact or claim `not-dispatchable` to skip it.
 Refresh after 30 minutes. Missing, malformed or stale output after exit zero
 is not an outage and cannot activate the fallback.
 
+To continue a standing program on an open product-owned issue with no milestone
+and no entry in the frontier, keep the fresh `-NextWorkPath` and pass
+`-OutOfOrderReason program-continuation -OutOfOrderEvidence program:<slug>`.
+The label must match exactly, including case. The slug is 1 to 48 lowercase
+ASCII letters, digits or hyphens. For ranked work, follow rank order or use
+another applicable override. All other dispatch guards still apply.
+
 To repair a published product PR, supply `-RepairPr <PR number> -Issue <issue number>`
 instead of ranked or producer-failure inputs. The runtime checks the open
 same-repository PR (drafts qualify), open issue and native ownership labels.

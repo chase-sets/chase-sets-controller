@@ -1125,8 +1125,10 @@ if ($PSBoundParameters.ContainsKey('NextWorkSelection')) {
     if ($null -ne $selection.outOfOrderReason) {
       if ((-not $requiresReason -and -not $structuralExclusion) -or
           ($selection.outOfOrderReason -ceq 'not-dispatchable' -and -not $structuralExclusion) -or $selection.outOfOrderReason -isnot [string] -or
-          [Array]::IndexOf(@('footprint-conflict','breaker-repair','todd-named','not-dispatchable','unblocks-product','p0-emergency'), $selection.outOfOrderReason) -lt 0 -or
+          [Array]::IndexOf(@('footprint-conflict','breaker-repair','todd-named','not-dispatchable','unblocks-product','p0-emergency','program-continuation'), $selection.outOfOrderReason) -lt 0 -or
           $selection.outOfOrderEvidence -isnot [string] -or [string]::IsNullOrWhiteSpace($selection.outOfOrderEvidence) -or
+          ($selection.outOfOrderReason -ceq 'program-continuation' -and
+            ($ranked -or $selection.outOfOrderEvidence -cnotmatch '\Aprogram:[a-z0-9-]{1,48}\z')) -or
           $selection.outOfOrderEvidence.Length -gt 4096 -or $selection.outOfOrderEvidence -match '[\x00-\x1f\x7f]') {
         throw 'NEXT_WORK_SELECTION_INVALID'
       }

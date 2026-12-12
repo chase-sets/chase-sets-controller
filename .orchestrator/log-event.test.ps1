@@ -71,6 +71,14 @@ function Test-NextWorkSelectionPair {
   & $logger @routeArgs | Out-Null
   $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
   Assert-Log ($recorded.outOfOrderReason -ceq 'not-dispatchable' -and $recorded.skippedAbove.Count -eq 0) 'structural exclusion is not an actionable skip'
+  $program = $sample.Clone()
+  $program.laneClass=$null; $program.action=$null; $program.frontierRank=$null; $program.skippedAbove=@()
+  $program.outOfOrderReason='program-continuation'; $program.outOfOrderEvidence='program:corten-native'
+  $routeArgs.NextWorkSelection=$program|ConvertTo-Json -Compress
+  & $logger @routeArgs | Out-Null
+  $recorded=Get-Content -LiteralPath $pairPath -Tail 1|ConvertFrom-Json -DateKind String
+  Assert-Log ($recorded.kind -ceq 'next-work-selection' -and $null -eq $recorded.laneClass -and
+    $recorded.outOfOrderReason -ceq 'program-continuation' -and $recorded.outOfOrderEvidence -ceq 'program:corten-native') 'unranked selection retains the exact program label'
   $unavailable = $planningSelection.Clone(); $unavailable.enforcement='unavailable'; $unavailable.producerExitCode=17
   $routeArgs.NextWorkSelection=$unavailable|ConvertTo-Json -Compress
   & $logger @routeArgs | Out-Null
@@ -85,6 +93,11 @@ function Test-NextWorkSelectionPair {
     $repairRows[1].enforcement -ceq 'exempt:pr-repair' -and $repairRows[1].repairPr -eq 321 -and
     $repairRows[1].repairPrHead -ceq ('c'*40) -and $null -eq $repairRows[1].frontierRank) 'repair receipt preserves the PR head separately from local HEAD'
   $before = (Get-FileHash -LiteralPath $pairPath).Hash
+  foreach ($edit in @(@{outOfOrderEvidence='program:Native'}, @{laneClass='product';action='implement';frontierRank=2;skippedAbove=@(90)})) {
+    $bad=$program.Clone(); foreach ($field in $edit.Keys) {$bad[$field]=$edit[$field]}
+    $routeArgs.NextWorkSelection=$bad|ConvertTo-Json -Compress
+    Assert-Refused { & $logger @routeArgs | Out-Null } 'NEXT_WORK_SELECTION_INVALID'
+  }
   foreach ($edit in @(@{repairPr='321'}, @{repairPr=123}, @{repairPr=0}, @{repairPrHead='invalid'},
       @{repairPrHead=$null}, @{enforcement='exempt:resume'}, @{frontierRank=1}, @{producerExitCode=17})) {
     $bad=$repair.Clone(); foreach ($field in $edit.Keys) {$bad[$field]=$edit[$field]}
