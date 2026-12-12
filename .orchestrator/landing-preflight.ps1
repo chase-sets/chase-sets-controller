@@ -1776,7 +1776,7 @@ function Invoke-StandingRepairReservation(
     Import-Module $standingRepairLogLockPath -ErrorAction Stop
     $path = [IO.Path]::GetFullPath($standingRepairLedgerPath)
     Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $path) -Body {
-      $history = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxRows -MaxBytes $MaxBytes
+      $history = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxRows -MaxBytes $MaxBytes -NoCheckpointPublication
       if (-not $history.complete) { return [ordered]@{ reserved = $false; reason = $history.reason } }
       $breaker = Get-PipelineBreakerObservation $history
       if (-not (Test-StandingRepairClearHistory $breaker $OriginCompletedAt $Incident $Candidate.pr) -or
@@ -2189,7 +2189,7 @@ function Save-ConfirmedQueueSource($Pull, $MutationResult, [string]$StandingGrou
     Import-Module $standingRepairLogLockPath -ErrorAction Stop
     Invoke-WithOrchestrationLogLock -Root (Split-Path -Parent $path) -Body {
       if ($StandingGroup) {
-        $before = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes
+        $before = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes -NoCheckpointPublication
         $retained = Get-RepairQueueLedgerBindings $before $Pr $Pull.id $Pull.head
         $spent = @($before.rows | Where-Object { $_.value.kind -ceq 'repair-attempt-consumed' -and
             $_.value.circuitKey -ceq $Reservation.record.circuitKey })
@@ -2220,7 +2220,7 @@ function Save-ConfirmedQueueSource($Pull, $MutationResult, [string]$StandingGrou
         if ([Convert]::ToHexString($actual) -cne [Convert]::ToHexString($bytes)) { return 'UNAVAILABLE' }
       } finally { $stream.Dispose() }
       if ($StandingGroup) {
-        $after = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes
+        $after = Read-ExactHeadReviewHistory -Path $path -MaxRows $MaxHistoryRows -MaxBytes $MaxHistoryBytes -NoCheckpointPublication
         $bound = Get-RepairQueueLedgerBindings $after $Pr $Pull.id $Pull.head
         if (-not $bound.complete -or $after.rows[-1].line -ne ($before.rows[-1].line + 1) -or
             $after.rows[-1].value.kind -cne 'queue-source-observed' -or

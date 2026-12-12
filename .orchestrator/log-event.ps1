@@ -1226,7 +1226,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
   if ($controllerPrelogVoid -or ($strictController -and $Kind -ceq 'dispatch') -or ($DispatchRoutingSchema -ceq 'watchdog-dispatch-routing/v3' -and $StrictControllerLaunch)) {
     # Read once under the same append lock as v3 publication. A refusal and a
     # launch cannot both win by observing the other's row outside this lock.
-    $history=Read-ExactHeadReviewHistory -Path $target
+    $history=Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     if (-not $history.complete -and $history.reason -cne 'HISTORY_MISSING') { throw "PRELOG_VOID_HISTORY_INVALID: $($history.reason)" }
     if ([IO.File]::Exists($target)) {
       $bytes=[IO.File]::ReadAllBytes($target)
@@ -1258,7 +1258,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     }
   }
   if ($briefPresent) {
-    $history=Read-ExactHeadReviewHistory -Path $target
+    $history=Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     if (-not $history.complete -and $history.reason -cne 'HISTORY_MISSING') { throw 'BRIEF_ATTRIBUTION_INVALID: incomplete history' }
     if ([IO.File]::Exists($target)) {
       $bytes=[IO.File]::ReadAllBytes($target)
@@ -1275,7 +1275,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     Assert-LaneTimeTerminalTarget $target $Lane
   }
   if ($hasObservedTime -or $laneTimePresent) {
-    $observedHistory = Read-ExactHeadReviewHistory -Path $target
+    $observedHistory = Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     if (Test-Path -LiteralPath $target -PathType Leaf) {
       $original = [IO.File]::ReadAllBytes($target)
       if ($original.Length -and $original[-1] -ne 10) { throw 'OBSERVED_HISTORY_INVALID: unterminated history' }
@@ -1319,7 +1319,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     if ($after.state -ceq 'UNKNOWN') { throw 'DISPATCH_DECISION_TRANSITION_INVALID' }
   } }
   if ($controllerCorrection) {
-    $history = Read-ExactHeadReviewHistory -Path $target
+    $history = Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     if (-not $history.complete) { throw "controller audit correction refuses $($history.reason)" }
     $originalBytes = [IO.File]::ReadAllBytes($target)
     if ($originalBytes.Length -eq 0 -or $originalBytes[-1] -ne 10) { throw 'controller audit correction refuses an unterminated original history' }
@@ -1338,7 +1338,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     }
   }
   if ($IntegrationAuthoritySchema) {
-    $history=Read-ExactHeadReviewHistory -Path $target
+    $history=Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     if (-not $history.complete -and $history.reason -cne 'HISTORY_MISSING') { throw "AUTHORITY_INVALID: $($history.reason)" }
     if (Test-Path -LiteralPath $target) {
       $original=[IO.File]::ReadAllBytes($target)
@@ -1362,7 +1362,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     if($lastMatch -gt 0 -and $lastTransition -le $lastMatch){throw 'AUTHORITY_DUPLICATE'}
   }
   if($ContinuationSchema){
-    $finalHistory=Read-ExactHeadReviewHistory -Path $target
+    $finalHistory=Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     $finalSource=Reduce-ExactHeadReview -Pr ([int]$rawPr) -CurrentHead $ReviewedHead -History $finalHistory
     if($finalSource.state-cne'authorized'-or$finalSource.latest.outcome-cne'PASS'-or$finalSource.latest.receiptIdentity-cne$SourcePassReceiptIdentity){throw 'rebase-only continuation source authority moved before append'}
     $finalPredecessor=Reduce-ExactHeadReview -Pr ([int]$rawPr) -CurrentHead $ContinuationPredecessorHead -History $finalHistory
@@ -1373,7 +1373,7 @@ Invoke-WithOrchestrationLogLock -Root $targetParent -ErrorAction Stop -Body {
     if($finalHead-cne$ContinuationNewHead-or-not[string]::IsNullOrWhiteSpace($finalStatus)){throw 'rebase-only continuation worktree moved before append'}
   }
   if (($IntegrationDispatchSchema -or $WatchdogSchema) -and (Test-Path -LiteralPath $target -PathType Leaf)) {
-    $history = Read-ExactHeadReviewHistory -Path $target
+    $history = Read-ExactHeadReviewHistory -Path $target -NoCheckpointPublication
     if (-not $history.complete) { throw "integration dispatch history is not complete: $($history.reason)" }
     $duplicate = if($IntegrationDispatchSchema){@($history.rows | Where-Object {
       $value=$_.value

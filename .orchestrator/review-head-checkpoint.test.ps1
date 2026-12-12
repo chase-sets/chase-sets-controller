@@ -147,11 +147,18 @@ try {
   $null = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 0
 
   # Valid state with wrong metadata must miss, not merely fail its checksum.
+  # Deleting a row and recomputing the state digest is a same-user forgery,
+  # outside the checkpoint trust model. These mutations test binding and
+  # unintentional corruption, not authentication against a local writer.
   $good = [IO.File]::ReadAllText($checkpoint)
   $goodState = $good.Substring(68, $good.Length - 69)
   foreach ($field in @('schema','contract','sourcePath','maxRows','maxBytes')) {
     $pattern = '"' + $field + '":(?:"(?:[^"\\]|\\.)*"|[0-9]+)'
-    $replacement = '"' + $field + '":' + $(if ($field -in @('maxRows','maxBytes')) { '1' } else { '"foreign"' })
+    $replacement = '"' + $field + '":' + $(switch ($field) {
+      'maxRows' { '400001' }
+      'maxBytes' { '268435457' }
+      default { '"foreign"' }
+    })
     $changed = [regex]::Replace($goodState, $pattern, $replacement)
     Assert-Checkpoint ($changed -cne $goodState) "metadata mutant unavailable: $field"
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($changed)))
@@ -166,19 +173,45 @@ try {
   try { $null = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} $uncached.audit.parsedRows }
   finally { $exclusive.Dispose() }
 
-  # Same size, changed committed prefix; then truncate and recreate the ledger.
+  # Same size, changed committed prefix. Refuse first, then bootstrap.
   $all = [IO.File]::ReadAllText($ledger)
+  $quarantine = [IO.Path]::ChangeExtension($checkpoint, '.quarantine')
   [IO.File]::WriteAllText($ledger, $all.Replace('"tag":"A"', '"tag":"B"'), $utf8)
+  Reset-CheckpointMemory
+  $refused = Read-WithParseWitness $ledger
+  Assert-Checkpoint (-not $refused.History.complete -and $refused.History.reason -ceq 'CHECKPOINT_DIGEST_MISMATCH' -and
+    $refused.History.rows.Count -eq 0 -and $refused.Parsed.Count -eq 0) 'same-size prefix mutation did not refuse without rows'
+  $reduction = Reduce-ExactHeadReview -Pr 1 -CurrentHead ('a' * 40) -History $refused.History
+  Assert-Checkpoint ($reduction.state -ceq 'unknown' -and $reduction.reason -ceq 'CHECKPOINT_DIGEST_MISMATCH') 'checkpoint refusal did not reduce to unknown'
+  Assert-Checkpoint (-not [IO.File]::Exists($checkpoint) -and [IO.File]::ReadAllText($quarantine) -ceq $good) 'mismatched checkpoint was not quarantined exactly'
   $tampered = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} $uncached.audit.parsedRows
   Assert-Checkpoint ($tampered.audit.bytes -eq $uncached.audit.bytes -and $tampered.rows[0].value.tag -ceq 'B') 'same-size ledger change retained old row'
-  [IO.File]::WriteAllText($ledger, '{"new":3}' + "`n", $utf8)
-  $new = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 1
-  Assert-Checkpoint ($new.rows[0].value.new -eq 3) 'rewind retained old rows'
+
+  # Create a clean 32-byte generation and rewind to 16. A different caller's
+  # limits allow a full read, but cannot overwrite the higher published cursor.
+  [IO.File]::Delete($checkpoint)
+  $eight = '{"x":1}' + "`n"
+  [IO.File]::WriteAllText($ledger, ($eight * 4), $utf8)
+  $seed = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 4
+  $at32 = [IO.File]::ReadAllText($checkpoint)
+  Assert-Checkpoint ($seed.audit.bytes -eq 32) 'rewind fixture seed is not 32 bytes'
+  [IO.File]::WriteAllText($ledger, ($eight * 2), $utf8)
+  $shorter = Assert-CheckpointParity 'HISTORY_COMPLETE' @{ MaxRows = 400001 } 2
+  Assert-Checkpoint ($shorter.audit.bytes -eq 16 -and [IO.File]::ReadAllText($checkpoint) -ceq $at32) 'a foreign-limit full read published a lower cursor'
+  Reset-CheckpointMemory
+  $refused = Read-WithParseWitness $ledger
+  Assert-Checkpoint (-not $refused.History.complete -and $refused.History.reason -ceq 'CHECKPOINT_REWOUND' -and
+    $refused.History.rows.Count -eq 0 -and $refused.Parsed.Count -eq 0) '32-to-16-byte rewind did not refuse without rows'
+  Assert-Checkpoint (-not [IO.File]::Exists($checkpoint) -and [IO.File]::ReadAllText($quarantine) -ceq $at32 -and
+    @(Get-ChildItem -LiteralPath $checkpointDir -Filter '*.quarantine').Count -eq 1) 'rewind did not replace the single quarantine slot'
+  $new = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 2
+  Assert-Checkpoint ($new.audit.bytes -eq 16 -and $new.rows.Count -eq 2) 'rewind retained old rows'
   $null = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 0
 
   # Prefix row budgets count physical lines, including nonvalues. Byte
   # ceilings include the uncommitted tail as in a full read.
   $bounded = @{ MaxRows = 3; MaxBytes = 90 }
+  [IO.File]::Delete($checkpoint)
   [IO.File]::WriteAllText($ledger, '{"x":1}' + "`n`n", $utf8)
   $null = Assert-CheckpointParity 'HISTORY_COMPLETE' $bounded 1
   [IO.File]::AppendAllText($ledger, '{"x":2}' + "`n" + '{"x":3}' + "`n", $utf8)
@@ -189,6 +222,7 @@ try {
   Assert-Checkpoint ($limited.audit.pathStatus -ceq 'oversize' -and $limited.rows.Count -eq 0) 'checkpoint bypassed the whole byte budget'
 
   [IO.File]::WriteAllText($ledger, '{"x":1}' + "`n", $utf8)
+  [IO.File]::Delete($checkpoint)
   $null = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 1
   [IO.File]::AppendAllText($ledger, '{"v":{"a":1,"\u0061":2}}' + "`n" + '{"valid":true}' + "`n", $utf8)
   $malformed = Assert-CheckpointParity 'HISTORY_MALFORMED' @{} 1
@@ -220,7 +254,85 @@ try {
   Assert-Checkpoint ($newest.rows[-1].value.newer) 'older checkpoint publication replaced a newer one'
   $noTemps = @(Get-ChildItem -LiteralPath $checkpointDir -Filter '*.tmp').Count -eq 0
   Assert-Checkpoint $noTemps 'checkpoint publication left a temporary file'
-  Write-Output 'PASS exact-head checkpoint: cross-process suffix, full parity, invalidation, global limits, malformed, concurrent append and publication'
+
+  $key = [IO.Path]::GetFileNameWithoutExtension($checkpoint)
+  $tempStem = "exact-head-$key-"
+  $staleTemp = Join-Path $checkpointDir ($tempStem + ('a' * 32) + '.tmp')
+  $freshTemp = Join-Path $checkpointDir ($tempStem + ('b' * 32) + '.tmp')
+  $foreignTemp = Join-Path $checkpointDir (('c' * 32) + '.tmp')
+  $nearMatch = Join-Path $checkpointDir ($tempStem + ('d' * 31) + '.tmp')
+  foreach ($file in @($staleTemp, $freshTemp, $foreignTemp, $nearMatch)) { [IO.File]::WriteAllText($file, 'fixture', $utf8) }
+  foreach ($file in @($staleTemp, $foreignTemp, $nearMatch)) { [IO.File]::SetLastWriteTimeUtc($file, [datetime]::UtcNow.AddHours(-2)) }
+  [IO.File]::AppendAllText($ledger, '{"trigger":true}' + "`n", $utf8)
+  $null = Assert-CheckpointParity 'HISTORY_COMPLETE' @{} 1
+  Assert-Checkpoint (-not [IO.File]::Exists($staleTemp) -and [IO.File]::Exists($freshTemp) -and
+    [IO.File]::Exists($foreignTemp) -and [IO.File]::Exists($nearMatch)) 'publication did not clean only its own stale temp'
+
+  # Exercise an actual governed logger call on a canonical-named fixture.
+  # Cold history must not seed, and a newer ledger with a usable checkpoint
+  # must not refresh that checkpoint in the append mutex.
+  $lockedRuntime = Join-Path $root 'writer/.orchestrator'
+  $null = [IO.Directory]::CreateDirectory($lockedRuntime)
+  $lockedLedger = Join-Path $lockedRuntime 'dispatch-log.jsonl'
+  $lockedStore = Join-Path $lockedRuntime '.dispatch-history-checkpoint.d'
+  $logger = Join-Path $PSScriptRoot 'log-event.ps1'
+  $startedAt = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o')
+  [IO.File]::WriteAllText($lockedLedger, '{"kind":"note"}' + "`n", $utf8)
+  & $logger -Log dispatch -Kind dispatch -Issue 908615 -Lane checkpoint-lock-cold -ObservedStartAt $startedAt -ObservedEvidence 'transcript-ctime:cold.jsonl' -OutFile $lockedLedger -NoBoard | Out-Null
+  Assert-Checkpoint (-not [IO.Directory]::Exists($lockedStore) -and [IO.File]::ReadAllLines($lockedLedger).Length -eq 2) 'cold governed writer published a checkpoint or failed to append'
+  $unlocked = Read-ExactHeadReviewHistory $lockedLedger
+  Assert-Checkpoint ($unlocked.complete -and $unlocked.rows.Count -eq 2) 'unlocked read could not seed the writer fixture'
+  $lockedCheckpoint = (Get-ChildItem -LiteralPath $lockedStore -Filter '*.json').FullName
+  $lockedBytes = [IO.File]::ReadAllText($lockedCheckpoint)
+  [IO.File]::AppendAllText($lockedLedger, '{"kind":"note"}' + "`n", $utf8)
+  & $logger -Log dispatch -Kind dispatch -Issue 908615 -Lane checkpoint-lock-warm -ObservedStartAt $startedAt -ObservedEvidence 'transcript-ctime:warm.jsonl' -OutFile $lockedLedger -NoBoard | Out-Null
+  Assert-Checkpoint ([IO.File]::ReadAllText($lockedCheckpoint) -ceq $lockedBytes -and
+    [IO.File]::ReadAllLines($lockedLedger).Length -eq 4) 'governed writer refreshed the checkpoint or failed to append'
+
+  foreach ($site in @(@{ Name = 'log-event.ps1'; Count = 7 }, @{ Name = 'landing-preflight.ps1'; Count = 3 })) {
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $site.Name), [ref]$null, [ref]$null)
+    $reads = @($ast.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Invoke-WithOrchestrationLogLock'
+    }, $true) | ForEach-Object { $_.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Read-ExactHeadReviewHistory'
+    }, $true) })
+    Assert-Checkpoint ($reads.Count -ge $site.Count) "append-lock read inventory disappeared in $($site.Name)"
+    foreach ($read in $reads) {
+      Assert-Checkpoint ($read.CommandElements.ParameterName -ccontains 'NoCheckpointPublication') "unprotected append-lock checkpoint read in $($site.Name)"
+    }
+  }
+  # An owed integration may legitimately start without a prior PASS. A
+  # refused checkpoint observation must not authorize that path.
+  $owedRoot = Join-Path $root 'owed'
+  $owedRuntime = Join-Path $owedRoot '.orchestrator'
+  $null = [IO.Directory]::CreateDirectory($owedRuntime)
+  & git -C $owedRoot init -q -b synthetic-owed
+  Assert-Checkpoint ($LASTEXITCODE -eq 0) 'could not initialize the synthetic owed repository'
+  & git -C $owedRoot -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+  Assert-Checkpoint ($LASTEXITCODE -eq 0) 'could not commit the synthetic owed repository'
+  $owedHead = (& git -C $owedRoot rev-parse HEAD).Trim()
+  $obligation = Join-Path $owedRuntime 'integration-owed-7-synthetic.json'
+  $owed = [ordered]@{
+    schemaVersion='landed-integration-owed/v1'; landedPr=1; landedHead=('e' * 40); pr=7
+    targetHead=$owedHead; newBase=$owedHead; branch='synthetic-owed'; worktree=$owedRoot; integrationLane='synthetic-owed'
+  }
+  [IO.File]::WriteAllText($obligation, ($owed | ConvertTo-Json -Compress), $utf8)
+  $called = Join-Path $owedRuntime 'unexpected-integration'
+  $stub = Join-Path $owedRuntime 'stub.ps1'
+  [IO.File]::WriteAllText($stub, "Set-Content -LiteralPath '$($called.Replace("'","''"))' -Value unexpected", $utf8)
+  $owedHistory = Join-Path $owedRuntime 'dispatch-log.jsonl'
+  $owedCall = @{ Branch='synthetic-owed'; Worktree=$owedRoot; RuntimeRoot=$owedRuntime; HistoryPath=$owedHistory; IntegrationScript=$stub; NoPush=$true }
+  foreach ($case in @(@{ Text=''; Reason='CHECKPOINT_REWOUND' }, @{ Text='{"x":2}' + "`n"; Reason='CHECKPOINT_DIGEST_MISMATCH' })) {
+    [IO.File]::WriteAllText($owedHistory, '{"x":1}' + "`n", $utf8)
+    Assert-Checkpoint ((Read-ExactHeadReviewHistory $owedHistory).complete) 'could not seed owed integration checkpoint'
+    [IO.File]::WriteAllText($owedHistory, $case.Text, $utf8)
+    $message = try { & (Join-Path $PSScriptRoot 'landed-integration-consume.ps1') @owedCall | Out-Null } catch { $_.Exception.Message }
+    Assert-Checkpoint ($message -ceq "OWED_INTEGRATION_HISTORY_UNKNOWN: $($case.Reason)" -and
+      [IO.File]::Exists($obligation) -and -not [IO.File]::Exists($called)) 'owed integration did not refuse before launching a rebase'
+  }
+  Write-Output 'PASS exact-head checkpoint: suffix/full parity, refusal and quarantine, limits, malformed, overlapping append, lock-safe publication and owed integration'
 } finally {
   $resolved = (Resolve-Path -LiteralPath $root).Path
   if (-not $resolved.StartsWith((Join-Path $temp 'review-head-checkpoint-test-'), [StringComparison]::Ordinal)) {
