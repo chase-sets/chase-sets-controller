@@ -992,7 +992,7 @@ Case '9056-shared-product-census-next-page' {
 function Get-LiveDispatchOwnership($Runtime,$Temp,$Container){[pscustomobject]@{health=[pscustomobject]@{status='ok'};activeLanes=@()}}
 '@)
     $logPath=Join-Path $runtime 'dispatch-log.jsonl'
-    [IO.File]::WriteAllText($logPath,(@{ts=$at.AddDays(-30).ToString('o');kind='review-complete';issue=905610;lane='controller-905610-review';reviewTarget='controller'}|ConvertTo-Json -Compress))
+    [IO.File]::WriteAllLines($logPath,@((@{ts=$at.AddDays(-30).ToString('o');kind='review-complete';issue=905610;lane='controller-905610-review';reviewTarget='controller'}|ConvertTo-Json -Compress)))
     function Census-Issue([int]$Number,[string]$Kind='kind:product',[int]$Milestone=148,[string]$Status='committed'){
       [pscustomobject]@{number=$Number;title='Synthetic ordinary issue';body='';labels=[pscustomobject]@{totalCount=1;nodes=@([pscustomobject]@{name=$Kind})};blockedBy=[pscustomobject]@{totalCount=0;nodes=@()};milestone=[pscustomobject]@{number=$Milestone;state='OPEN';description="<!-- outcome: {`"version`":1,`"track`":`"commerce`",`"status`":`"$Status`"} -->"}}
     }
@@ -1041,7 +1041,7 @@ function Get-LiveDispatchOwnership($Runtime,$Temp,$Container){[pscustomobject]@{
     [IO.File]::AppendAllText($logPath,[Environment]::NewLine+($route|ConvertTo-Json -Compress -Depth 30))
     $reentered=Get-VelocityLandingCandidates $root $at
     Assert-Velocity ($reentered.complete -and @($reentered.candidates.pr) -contains 906101) "9056 canonical admitted re-entry is retained: $($reentered.gaps -join ',')"
-    [IO.File]::WriteAllText($logPath,(@{ts=$at.AddDays(-30).ToString('o');kind='review-complete';issue=905610;lane='controller-905610-review';reviewTarget='controller'}|ConvertTo-Json -Compress))
+    [IO.File]::WriteAllLines($logPath,@((@{ts=$at.AddDays(-30).ToString('o');kind='review-complete';issue=905610;lane='controller-905610-review';reviewTarget='controller'}|ConvertTo-Json -Compress)))
     $savedSearch=(Get-Item Function:Invoke-VelocitySearch).ScriptBlock
     try {
       function Invoke-VelocitySearch($SearchQuery,$Fields){if($SearchQuery -like '*is:pr is:open*'){$script:censusPrs|Select-Object -First 100}else{@()}}

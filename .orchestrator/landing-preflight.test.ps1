@@ -2482,7 +2482,7 @@ function Test-StandingRepairReservation {
     @{ path = (New-History @($opening, $cleared)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
     @{ path = (New-History @($opening, $another)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
     @{ path = (New-History @($reopened)); reason = 'REPAIR_RESERVATION_BREAKER_MOVED' },
-    @{ path = $torn; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
+    @{ path = $torn; reason = 'HISTORY_MALFORMED' },
     @{ path = $blank; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
     @{ path = $malformed; reason = 'REPAIR_RESERVATION_HISTORY_INVALID' },
     @{ path = $known; maxBytes = (Get-Item -LiteralPath $known).Length; reason = 'HISTORY_TRUNCATED' },

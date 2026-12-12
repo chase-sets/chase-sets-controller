@@ -18,6 +18,7 @@ function Read-Source([string]$Name) {
 }
 . ([scriptblock]::Create((Read-Source 'dispatch-ownership.ps1')))
 $source = Read-Source 'invoke-heavy-verifier.ps1'
+$script:heavyRoutingSnapshotModule = Join-Path $PSScriptRoot 'review-head-contract.psm1'
 $mutations = @{
   'unbound-root' = @(@{ Find = '$boundDispatchRoot = $false'; Replace = '$boundDispatchRoot = $true' })
   'launcher-start' = @(@{ Find = '$ticks -ne [DateTimeOffset]::Parse($record.launcherStartIdentity).UtcTicks'; Replace = '$false' })

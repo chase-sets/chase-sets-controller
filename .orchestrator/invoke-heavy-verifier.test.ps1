@@ -1467,7 +1467,7 @@ function Test-NativeRoleAdmission {
   $nativeHead = (& git -C $nativeTree rev-parse HEAD).Trim()
   $nativeBranch = (& git -C $nativeTree branch --show-current).Trim()
   $copyRoot = $orchestrator
-  foreach ($dependency in @('dispatch-ownership.ps1','heavy-nested-owner.cs','heavy-nested-client.cjs',
+  foreach ($dependency in @('dispatch-ownership.ps1','review-head-contract.psm1','heavy-nested-owner.cs','heavy-nested-client.cjs',
       'heavy-admission-preload.cjs','heavy-slot.cjs','heavy-admission-holder-launcher.cjs')) {
     Copy-Item (Join-Path $PSScriptRoot $dependency) $copyRoot
   }

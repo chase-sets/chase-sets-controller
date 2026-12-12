@@ -169,7 +169,7 @@ try {
   Check (-not $historicalReceipt.PSObject.Properties['reviewerAttempt']) 'current PR receipt must not restore retired attempt authority'
   $historicalReceipt | Add-Member -NotePropertyName reviewerAttempt -NotePropertyValue 'synthetic-retired-sonnet'
   $historicalPath=Join-Path $root 'historical-sonnet-review.jsonl'
-  [IO.File]::WriteAllText($historicalPath,($historicalReceipt|ConvertTo-Json -Compress -Depth 20))
+  [IO.File]::WriteAllLines($historicalPath,@(($historicalReceipt|ConvertTo-Json -Compress -Depth 20)))
   $beforeHash=(Get-FileHash $historicalPath).Hash
   $r=& (Join-Path $PSScriptRoot 'review-head-reducer.ps1') -Pr 9901 -CurrentHead ('a'*40) -HistoryPath $historicalPath|ConvertFrom-Json
   Check ($r.state-ceq'authorized'-and(Get-FileHash $historicalPath).Hash-ceq$beforeHash) 'historical Sonnet receipt unreadable or rewritten'

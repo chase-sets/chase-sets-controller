@@ -16,6 +16,7 @@ function Read-Source([string]$Name) {
   return $lines -join "`n"
 }
 $guard = Read-Source 'invoke-heavy-verifier.ps1'
+$script:heavyRoutingSnapshotModule = Join-Path $PSScriptRoot 'review-head-contract.psm1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($guard, [ref]$tokens, [ref]$errors)
 Assert-True ($errors.Count -eq 0) 'guard parses'

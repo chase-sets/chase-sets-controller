@@ -21,6 +21,7 @@ function New-CensusClock {
 }
 $ownershipSource = Read-Source 'dispatch-ownership.ps1'
 $source = Read-Source 'invoke-heavy-verifier.ps1'
+$script:heavyRoutingSnapshotModule = Join-Path $PSScriptRoot 'review-head-contract.psm1'
 if ($Mutant -ceq 'omit-truncation') {
   $needle = '$live.health.counts.truncated -gt 0 -or '
   Assert-True ($source.Contains($needle)) 'omit-truncation target exists'

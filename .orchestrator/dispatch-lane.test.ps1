@@ -264,7 +264,7 @@ try {
   $boundaryScripts=Join-Path $boundaryRoot '.orchestrator'
   [void][IO.Directory]::CreateDirectory($boundaryScripts)
   foreach($name in @('dispatch-lane.ps1','routing-data.ps1','dispatch-ownership.ps1','integration-dispatch-contract.ps1',
-      'landed-integration-evidence.psm1','dispatch-claude-stream-audit.ps1','fleet-exclusive-admission.psm1','next-work-dispatch.psm1')){
+      'landed-integration-evidence.psm1','review-head-contract.psm1','dispatch-claude-stream-audit.ps1','fleet-exclusive-admission.psm1','next-work-dispatch.psm1')){
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $boundaryScripts
   }
   $boundaryArgs=$guardArgs.Clone()
@@ -2856,7 +2856,7 @@ function Test-TreeDeathOmissionStillRefuses {
     $text=[IO.File]::ReadAllText($psm)
     Assert-True ([regex]::Matches($text,[regex]::Escape($treeGuard8102Needle)).Count-eq1) "$test`: the omission needle is unique"
     New-Item -ItemType Directory -Path $mutantDir|Out-Null
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ownership.ps1') -Destination $mutantDir
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dispatch-ownership.ps1'),(Join-Path $PSScriptRoot 'review-head-contract.psm1') -Destination $mutantDir
     [IO.File]::WriteAllText((Join-Path $mutantDir 'landed-integration-evidence.psm1'),$text.Replace($treeGuard8102Needle,$treeGuard8102),[Text.UTF8Encoding]::new($false))
     Remove-Module $module -Force
     $mutant=Import-Module (Join-Path $mutantDir 'landed-integration-evidence.psm1') -Force -DisableNameChecking -PassThru

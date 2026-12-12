@@ -1887,7 +1887,7 @@ function Get-HeavyCallerObservation($Evaluation, [long]$RemainingMs) {
     if ($matches.Count -eq 1) {
       $result.Record = $matches[0].Record; $result.Path = $matches[0].Path; $result.Raw = $matches[0].Raw
       if ($result.Record.laneRole -ceq 'implementation') {
-        Import-Module (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Function Read-OrchestrationLogSnapshot
+        Import-Module $script:heavyRoutingSnapshotModule -Function Read-OrchestrationLogSnapshot
         $routing = Get-HeavyRoutingRow $result.Record $runtime
         Assert-DispatchObservationTime
         $result.Row = $routing.Row; $result.RoutingRaw = $routing.Raw
@@ -1966,6 +1966,7 @@ function Assert-HeavyAdmissionAfterLock([bool]$LockCreated) {
 }
 try { . (Join-Path $PSScriptRoot 'dispatch-ownership.ps1') }
 catch { throw "heavy-verifier: caller eligibility: ownership reader unavailable: $($_.Exception.Message)" }
+$script:heavyRoutingSnapshotModule = Join-Path $PSScriptRoot 'review-head-contract.psm1'
 $callerBinding = Invoke-HeavyAdmissionCensus { Assert-HeavyCallerEligibility }
 Assert-HostVerifierGitState
 if (($Gate -ceq 'test:e2e:suite') -ne $PSBoundParameters.ContainsKey('E2eSuite')) {

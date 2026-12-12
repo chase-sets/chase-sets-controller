@@ -1461,6 +1461,7 @@ Copy-Item -LiteralPath $preloadSource -Destination $preload
 Copy-Item -LiteralPath $nestedOwnerSource -Destination $nestedOwner
 Copy-Item -LiteralPath $nestedClientSource -Destination $nestedClient
 Copy-Item -LiteralPath $dispatchOwnershipSource -Destination $dispatchOwnership
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'review-head-contract.psm1') -Destination $orchestrator
 
 $fixtureSource = @'
 const childProcess = require("node:child_process");

@@ -92,7 +92,7 @@ if ($GuardRevision) {
   Set-Content -LiteralPath $guard -Value $baseline
 }
 Copy-Item -LiteralPath $launcherSource -Destination $launcher
-foreach ($dependency in @("heavy-nested-owner.cs", "heavy-nested-client.cjs", "dispatch-ownership.ps1")) {
+foreach ($dependency in @("heavy-nested-owner.cs", "heavy-nested-client.cjs", "dispatch-ownership.ps1", "review-head-contract.psm1")) {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot $dependency) -Destination (Join-Path $orchestrator $dependency)
 }
 
