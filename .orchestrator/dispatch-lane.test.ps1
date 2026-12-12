@@ -1286,7 +1286,13 @@ try {
     $flipChild=Join-Path $testRoot 'controller-flip-child.ps1'
     $flipStarted=Join-Path $controllerRuntime 'controller-flip-started.txt'
     [IO.File]::WriteAllText($flipChild,"param([string]`$StartedPath)`n[IO.File]::AppendAllText(`$StartedPath,""started``n"")`n[void][Console]::In.ReadToEnd()`nWrite-Output '{""type"":""result"",""subtype"":""success"",""is_error"":false,""result"":""SYNTHETIC_CONTROLLER_STARTED""}'`nexit 0`n",[Text.UTF8Encoding]::new($false))
-    $flip=$controllerArgs.Clone();$flip.Remove('PrepareRoute');$flip.Label='synthetic-controller-flip'
+    $pinnedReview=& $controllerLauncher @controllerArgs | ConvertFrom-Json -DateKind String
+    Assert-True ($pinnedReview.harness -ceq 'codex' -and $pinnedReview.model -ceq $controllerArgs.Model -and
+      $pinnedReview.effort -ceq $controllerArgs.Effort -and $pinnedReview.routing.slot -ceq 'explicit' -and
+      $null -eq $pinnedReview.capacityFlip -and $pinnedReview.capacityFlipSkip -ceq 'EXPLICIT_SELECTION') 'controller review keeps the explicit row-11 route'
+    $unpinned=$controllerArgs.Clone()
+    foreach($key in @('Model','Effort','Placement')){$unpinned.Remove($key)}
+    $flip=$unpinned.Clone();$flip.Remove('PrepareRoute');$flip.Label='synthetic-controller-flip'
     $flip.TestArgumentList=@('-NoProfile','-NonInteractive','-File',$flipChild,$flipStarted)
     $prepareFlip=$flip.Clone();$prepareFlip.PrepareRoute=$true
     function Get-ControllerReviewInventory {
@@ -1300,7 +1306,7 @@ try {
       ) -join "`n"
     }
     # The allowance for a prepared Codex route must not follow a later Claude flip.
-    $paced=$controllerArgs.Clone();$paced.Remove('PrepareRoute');$paced.Remove('ReviewTarget')
+    $paced=$unpinned.Clone();$paced.Remove('PrepareRoute');$paced.Remove('ReviewTarget')
     $paced.LaneRole='planning';$paced.Label='synthetic-paced-planning'
     $preparePaced=$paced.Clone();$preparePaced.PrepareRoute=$true
     $forecast.balance.steps=0
@@ -1327,7 +1333,7 @@ try {
     $forecast.balance.steps=1
     [IO.File]::WriteAllText($forecastPath,($forecast|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
     function Test-ProductReviewForecastFit {
-      $productReview=$controllerArgs.Clone()
+      $productReview=$unpinned.Clone()
       $productReview.Remove('ReviewTarget')
       $productReview.ReviewArtifact='code'
       $productReview.Label='synthetic-product-review-fit'
@@ -1409,6 +1415,20 @@ try {
         Where-Object transcript -CEQ 'synthetic-product-review-fit.jsonl')
       Assert-True ($LASTEXITCODE -eq 0 -and $row.Count -eq 1 -and $row[0].harness -ceq 'codex' -and
         $row[0].capacityDecisionDigest -ceq $forecast.decisionDigest -and (Test-DispatchRoutingLedgerEvidence $row[0])) 'ordinary route launches once without any fit, with valid ordinary-route and forecast evidence'
+      $pinned=$controllerArgs.Clone();$pinned.Remove('ReviewTarget')
+      $pinned.ReviewArtifact='code';$pinned.Label='synthetic-product-review-pinned'
+      $requests.Clear();$adviceUnreachable=$true
+      $route=& $controllerLauncher @pinned | ConvertFrom-Json -DateKind String
+      Assert-True ($route.harness -ceq 'codex' -and $route.capacityFlipSkip -ceq 'EXPLICIT_SELECTION' -and
+        $null -eq $route.capacityFlip -and $requests.Count -eq 0) 'explicit product review does not check preferred-route work advice'
+      $pinned.Remove('PrepareRoute');$pinned.ExpectedPacedRoute=$route.pacedRouteIdentity
+      & $controllerLauncher @pinned | Out-Null
+      $row=@(Get-Content -LiteralPath (Join-Path $controllerRuntime 'dispatch-log.jsonl') | ConvertFrom-Json -DateKind String |
+        Where-Object transcript -CEQ 'synthetic-product-review-pinned.jsonl')
+      Assert-True ($LASTEXITCODE -eq 0 -and $requests.Count -eq 0 -and $row.Count -eq 1 -and
+        $row[0].harness -ceq 'codex' -and $row[0].model -ceq $pinned.Model -and $row[0].effort -ceq $pinned.Effort -and
+        $row[0].slot -ceq 'explicit' -and $null -eq $row[0].capacityFlip -and $row[0].capacityFlipSkip -ceq 'EXPLICIT_SELECTION' -and
+        (Test-DispatchRoutingLedgerEvidence $row[0])) 'explicit product review launches once without work advice and logs the skip'
       Write-Output 'PASS product review preferred fit, ordinary route kept without a fit, and exact route recheck'
     }
     Test-ProductReviewForecastFit

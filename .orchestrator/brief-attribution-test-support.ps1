@@ -158,7 +158,7 @@ function Test-BriefAttribution([string]$Mode) {
   $consumerFact=Emit $consumer $a
   $h=Read-BriefFixture 990337
   Assert-True ($h.complete -and $h.models -ccontains 'claude-opus-5-5' -and $h.models -ccontains 'gpt-6-astra' -and $h.models -cnotcontains 'gpt-6.1-sol') 'explicit Packet/AC4 ancestry adds Opus only'
-  $review=@{LaneRole='review';Row=11;Model='gpt-6.1-sol';Effort='high';Placement='provisional';Issue=990337;ReviewArtifact='brief'}
+  $review=@{LaneRole='review';Row=11;Issue=990337;ReviewArtifact='brief'}
   $p=Plan $review
   Assert-True ($null -ne $p.capacityFlip -and $p.routing.model -ceq 'claude-opus-5-5' -and $p.routing.slot -ceq 'claude.fallback') 'producer reader history does not exclude the row-11 Opus policy slot'
   # 30294 shape is explicit nonwriting participation, not publication.
