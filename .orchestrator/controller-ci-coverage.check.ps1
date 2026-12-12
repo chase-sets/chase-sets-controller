@@ -794,8 +794,7 @@ foreach($mutant in $heldDiagnosticMutants){
   Refuses-Coverage { Assert-R3HeldCarrierDiagnostics $r3Source.Replace($mutant[0],$mutant[1]) }
 }
 Write-Output 'PASS r3 held-carrier diagnostics: failure-only stderr publication, closed carrier/pair projections, secret/path suppression, UTF-8 bounds and original failure preservation; removal, unbounded, stdout, unredacted, over-limit and swallowed-throw mutants refused'
-# Keep the historical proof/helper bytes, with only three explicit next-work
-# fixture seams: provision ranked input, pass it, and verify the paired row.
+# Keep the historical proof/helper bytes except for the exact fixture seams.
 function Update-R3CompletedNextWorkExpectation([string]$Source) {
   $source=$Source.Replace("`r`n","`n")
   $configRead="`n"+'$cfg=Get-Content -Raw $env:SYNTHETIC_7926_CONFIG | ConvertFrom-Json -DateKind String'+"`n"+'& $cfg.dispatch'
@@ -816,6 +815,8 @@ function Update-R3CompletedNextWorkExpectation([string]$Source) {
       Assert-SyntheticNextWorkPair $launchRows[0] $launchRows[1] 'enforced'
     }
 '@)}
+    @{before='(Join-Path $PSScriptRoot ''fleet-exclusive-admission.psm1'') -Destination $mutantRoot'
+      after='(Join-Path $PSScriptRoot ''fleet-exclusive-admission.psm1''),(Join-Path $PSScriptRoot ''review-head-contract.psm1'') -Destination $mutantRoot'}
   )
   foreach ($edit in $edits) {
     Assert-Ci ([regex]::Matches($source,[regex]::Escape($edit.before)).Count -eq 1) "completed-rebase next-work fixture seam missing or ambiguous: $($edit.before)"
