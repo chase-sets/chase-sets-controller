@@ -636,14 +636,33 @@ if($hostHold -and -not(Assert-HostHoldRelease $hostHold $runtimeFull $Label)){
   [pscustomobject]@{schemaVersion='watchdog-observation-result/v1';status='OBSERVATION_ONLY';relaunch=$false;diagnosis='HOST_HOLD';holdState='HELD';holdPath=$effectiveHostHoldPath}|ConvertTo-Json -Compress;return
 }
 $fixture=if($ObservationFixture){Get-Content -LiteralPath $ObservationFixture -Raw|ConvertFrom-Json -DateKind String -ErrorAction Stop}else{$null}
+$record=$null
 if(-not$fixture-and(Test-Path -LiteralPath $expectedOwner -PathType Leaf)){
   $record=Get-ValidatedDispatchOwnershipRecord $expectedOwner $runtimeFull ([IO.Path]::GetTempPath())
   if($null-eq$record-or[string]$record.launchId-cne[string]$spec.launchId-or[int64]$record.launcherPid-ne[int64]$spec.launcherPid-or
     [string]$record.launcherStartIdentity-cne[string]$spec.launcherStartIdentity-or
-    ($record.state-ceq'started'-and([int64]$record.childPid-ne[int64]$spec.childPid-or[string]$record.childStartIdentity-cne[string]$spec.childStartIdentity))){throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE'}
+    ($spec.state-cne'launching'-and$record.state-ceq'started'-and([int64]$record.childPid-ne[int64]$spec.childPid-or[string]$record.childStartIdentity-cne[string]$spec.childStartIdentity))){throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE'}
 }
 $partial=[IO.Path]::GetFullPath($(if($TranscriptPath){$TranscriptPath}else{[string]$spec.partialReportPath}))
 if(-not[string]::Equals($partial,[IO.Path]::GetFullPath([string]$spec.partialReportPath),[StringComparison]::OrdinalIgnoreCase)-or-not(Test-Path -LiteralPath $partial -PathType Leaf)){throw 'WATCHDOG_UNKNOWN_PARTIAL'}
+if (-not $fixture -and $spec.state -ceq 'launching') {
+  if (-not $record) { throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE' }
+  if ($record.state -ceq 'started') {
+    # This can be a denied publication or a read during normal publication.
+    # Neither is restart, cleanup, acknowledgement, or terminal authority.
+    if ($record.schemaVersion -notin @(4,5) -or $record.label -cne $Label -or $record.laneRole -cne $laneRole -or
+        [string]$record.head -cne [string]$spec.head -or [string]$record.branch -cne [string]$spec.branch -or
+        -not (Test-DispatchSameCanonicalPath $record.worktree $spec.worktree) -or
+        -not (Test-DispatchSameCanonicalPath $record.transcriptPath $partial) -or
+        $interrupted -ne ($record.schemaVersion -eq 5) -or
+        ($interrupted -and [string]$record.interruptedIntegration -cne [string]$spec.interruptedIntegration) -or
+        (Get-WatchdogProcessIdentityState $record.childPid $record.childStartIdentity) -cne 'live') {
+      throw 'WATCHDOG_UNKNOWN_OWNER_PROVENANCE'
+    }
+    [pscustomobject]@{schemaVersion='watchdog-observation-result/v1';status='OBSERVATION_ONLY';relaunch=$false;laneRole=$laneRole;diagnosis='WATCHDOG_RUNNING_SPEC_DEGRADED'} | ConvertTo-Json -Compress
+    return
+  }
+}
 $ownerState=if($fixture){[string]$fixture.ownerState}else{Get-WatchdogOwnerState $spec}
 $descendantState=if($fixture){[string]$fixture.descendantState}else{Get-WatchdogDescendantState $spec}
 $stopped=if($fixture){$fixture.transcriptStopped-eq$true}else{$true}

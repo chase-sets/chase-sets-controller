@@ -669,6 +669,132 @@ function New-AdmissionLauncherSubject(
   }
 }
 
+function Test-RunningWatchdogSpecPublication {
+  $move = '[IO.File]::Move($temporary,$watchdogSpecPath,$true)'
+  $source = [IO.File]::ReadAllText($launcher)
+  Assert-True ([regex]::Matches($source, [regex]::Escape($move)).Count -eq 1) 'one watchdog spec replace site'
+  # Withhold Windows delete sharing around the real replace, not the owner write.
+  # The transient leg closes the handle before the next attempt, without a race.
+  $inject = @'
+if ($State -ceq 'running' -or ($State -ceq 'exited' -and $env:SPEC_LOCK_MODE -ceq 'persistent')) {
+  $hold = $null
+  try {
+    if ($env:SPEC_LOCK_MODE -ceq 'persistent' -or -not [IO.File]::Exists($env:SPEC_DENIALS)) {
+      $hold = [IO.File]::Open($watchdogSpecPath,'Open','Read','ReadWrite')
+    }
+    [IO.File]::Move($temporary,$watchdogSpecPath,$true)
+  } catch {
+    [IO.File]::AppendAllText($env:SPEC_DENIALS,"$State $($ownershipRecord.state) $('{0:X8}' -f $_.Exception.GetBaseException().HResult)`n")
+    throw
+  } finally {
+    if ($hold) { $hold.Dispose() }
+  }
+} else { [IO.File]::Move($temporary,$watchdogSpecPath,$true) }
+'@
+  $subject = New-AdmissionLauncherSubject 'running-spec-publication' ($source.Replace($move,"$inject`n"))
+  $heldChild = Join-Path $testRoot 'running-spec-child.ps1'
+  @'
+[IO.File]::AppendAllText($env:SPEC_CHILD_ENTRY,"$PID`n")
+$deadline = [datetimeoffset]::UtcNow.AddSeconds(90)
+while (-not [IO.File]::Exists($env:SPEC_CHILD_RELEASE) -and [datetimeoffset]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+if (-not [IO.File]::Exists($env:SPEC_CHILD_RELEASE)) { exit 98 }
+exit 37
+'@ | Set-Content -LiteralPath $heldChild
+  $runner = Join-Path $testRoot 'running-spec-runner.ps1'
+  @'
+$ErrorActionPreference = 'Stop'
+& $env:SPEC_LAUNCHER -Harness codex -Model gpt-6.1-sol -Effort high -LaneRole implementation -Row 4 -Placement provisional `
+  -PromptFile $env:SPEC_PROMPT -Worktree $env:SPEC_WORKTREE -Label $env:SPEC_LABEL -ExecutablePath (Join-Path $PSHOME 'pwsh.exe') `
+  -TestArgumentList @('-NoProfile','-NonInteractive','-File',$env:SPEC_CHILD) -TestRuntimeRoot $env:SPEC_RUNTIME `
+  -StartRequestIdentity $env:SPEC_REQUEST -StartAcknowledgementPath $env:SPEC_ACK
+exit $LASTEXITCODE
+'@ | Set-Content -LiteralPath $runner
+  $noDispatch = Join-Path $testRoot 'running-spec-no-dispatch.ps1'
+  Set-Content -LiteralPath $noDispatch -Value "throw 'unexpected recovery dispatch'"
+  foreach ($mode in @('persistent','transient')) {
+    $runtime = Join-Path $testRoot "spec-$mode"
+    [void][IO.Directory]::CreateDirectory($runtime)
+    $label = "synthetic-$mode-running-spec"
+    $spec = Join-Path $runtime "watchdog-lane-$label.json"
+    $transcript = Join-Path $runtime "$label.jsonl"
+    $stdout = Join-Path $runtime 'wrapper.out'
+    $stderr = Join-Path $runtime 'wrapper.err'
+    $history = Join-Path $runtime 'dispatch-log.jsonl'
+    $request = if ($mode -ceq 'persistent') { 'b'*64 } else { 'c'*64 }
+    $ack = Join-Path $runtime "dispatch-start-$request.json"
+    $denials = Join-Path $runtime 'denials'
+    $entered = Join-Path $runtime 'child-entry'
+    $release = Join-Path $runtime 'child-release'
+    $envForLaunch = @{
+      SPEC_LOCK_MODE=$mode; SPEC_DENIALS=$denials; SPEC_LAUNCHER=$subject.Launcher; SPEC_PROMPT=$prompt
+      SPEC_WORKTREE=$worktree; SPEC_LABEL=$label; SPEC_CHILD=$heldChild; SPEC_RUNTIME=$runtime
+      SPEC_REQUEST=$request; SPEC_ACK=$ack; SPEC_CHILD_ENTRY=$entered; SPEC_CHILD_RELEASE=$release
+    }
+    $wrapper = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-NonInteractive','-File',$runner) `
+      -Environment $envForLaunch -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $owner = $null
+    try {
+      $deadline = [datetimeoffset]::UtcNow.AddSeconds(45)
+      do {
+        $ready = [IO.File]::Exists($entered) -and (Get-Content -LiteralPath $stdout -Raw) -match 'dispatch-lane: pid [0-9]+'
+        if ($ready -or $wrapper.HasExited) { break }
+        Start-Sleep -Milliseconds 50
+      } while ([datetimeoffset]::UtcNow -lt $deadline)
+      $records = @(Get-ChildItem -LiteralPath $runtime -Filter 'dispatch-launch-*.json' -File)
+      if ($records.Count -eq 1) { $owner = Get-ValidatedDispatchOwnershipRecord $records[0].FullName $runtime ([IO.Path]::GetTempPath()) }
+      $blocked = @(Get-Content -LiteralPath $denials -ErrorAction SilentlyContinue)
+      Assert-True ($blocked.Count -gt 0 -and @($blocked | Where-Object { $_ -cnotmatch '^running started 800700(05|20)$' }).Count -eq 0 -and $owner.state -ceq 'started') "$mode real Move denial occurred after exact owner publication"
+      $split = Get-Content -LiteralPath $spec -Raw | ConvertFrom-Json -DateKind String
+      $expectedState = if ($mode -ceq 'persistent') { 'launching' } else { 'running' }
+      Assert-True ($ready -and -not $wrapper.HasExited) "$mode running-spec denial abandoned foreground supervision (spec=$($split.state), owner=$($owner.state), denials=$($blocked.Count), wrapperExited=$($wrapper.HasExited))"
+      Assert-True ($split.state -ceq $expectedState -and $split.launchId -ceq $owner.launchId -and
+        $owner.launcherPid -eq $wrapper.Id -and $owner.childPid -eq [int]([IO.File]::ReadAllText($entered).Trim()) -and
+        (Get-DispatchProcessIdentityState $owner.childPid $owner.childStartIdentity) -ceq 'live') "$mode held the exact original child and owner"
+      if ($mode -ceq 'persistent') {
+        Assert-True ($blocked.Count -eq 4 -and -not [IO.File]::Exists($ack) -and $null -eq $split.childPid -and $null -eq $split.childStartIdentity) 'persistent denial stops after the bounded retry and never acknowledges or guesses child from spec'
+        $paths = @($records[0].FullName,$spec,$transcript,$history)
+        $fingerprint = {
+          foreach ($path in $paths) {
+            $reader = [IO.File]::Open($path,'Open','Read','ReadWrite')
+            try { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($reader)) }
+            finally { $reader.Dispose() }
+          }
+        }
+        $before = @(& $fingerprint)
+        $observed = & (Join-Path $PSScriptRoot 'lane-stall-watchdog.ps1') -Label $label -RuntimeRoot $runtime -HistoryPath $history -DispatchScript $noDispatch | ConvertFrom-Json
+        Assert-True ($observed.status -ceq 'OBSERVATION_ONLY' -and $observed.diagnosis -ceq 'WATCHDOG_RUNNING_SPEC_DEGRADED' -and -not $observed.relaunch -and
+          -not [IO.File]::Exists($ack) -and ($before -join ',') -ceq (@(& $fingerprint) -join ',')) 'real watchdog observes a stopped transcript without changing owner, spec, history, or acknowledgement'
+      } else {
+        $acknowledged = Get-Content -LiteralPath $ack -Raw | ConvertFrom-Json -DateKind String
+        Assert-True ($blocked.Count -eq 1 -and $acknowledged.launchId -ceq $owner.launchId -and $acknowledged.childPid -eq $owner.childPid -and
+          $split.childStartIdentity -ceq $owner.childStartIdentity) 'the same child receives normal running publication and ACK after one transient denial'
+      }
+      [IO.File]::WriteAllText($release,'release')
+      Assert-True ($wrapper.WaitForExit(30000) -and $wrapper.ExitCode -eq 37) "$mode propagates the exact foreground child exit"
+      $tail = Get-Content -LiteralPath $spec -Raw | ConvertFrom-Json -DateKind String
+      $output = [IO.File]::ReadAllText($stdout) + [IO.File]::ReadAllText($stderr)
+      if ($mode -ceq 'persistent') {
+        $terminalDenied = @(Get-Content -LiteralPath $denials | Where-Object { $_ -cmatch '^exited started 800700(05|20)$' })
+        Assert-True ($tail.state -ceq 'launching' -and $terminalDenied.Count -eq 4 -and -not [IO.File]::Exists($ack) -and
+          ([regex]::Matches($output,'WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=running').Count -eq 1) -and
+          ([regex]::Matches($output,'WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited').Count -eq 1)) 'persistent running/exit denial emits one bounded diagnostic per phase with no terminal spec or ACK'
+      } else {
+        Assert-True ($tail.state -ceq 'exited' -and $tail.exitCode -eq 37 -and $output -cnotmatch 'WATCHDOG_SPEC_PUBLICATION_DEGRADED') 'transient retry preserves normal exit publication without degrading'
+      }
+      $dispatches = @(Get-Content -LiteralPath $history | ConvertFrom-Json -DateKind String | Where-Object { $_.kind -ceq 'dispatch' -and $_.label -ceq $label })
+      Assert-True ($dispatches.Count -eq 1 -and -not [IO.File]::Exists($records[0].FullName)) "$mode was one launch and released its exact owner after exit"
+      Write-Output "PASS real running-spec replace $mode, same child and exact exit"
+    } finally {
+      [IO.File]::WriteAllText($release,'release')
+      if (-not $wrapper.WaitForExit(10000)) { $wrapper.Kill(); [void]$wrapper.WaitForExit(5000) }
+      if ($owner -and (Get-DispatchProcessIdentityState $owner.childPid $owner.childStartIdentity) -ceq 'live') {
+        Stop-Process -Id $owner.childPid -Force -ErrorAction SilentlyContinue
+      }
+      $wrapper.Dispose()
+    }
+  }
+}
+
 function Invoke-AdmissionMatrixCase(
   [pscustomobject]$Subject,
   [pscustomobject]$Fixture,
@@ -1302,6 +1428,7 @@ try {
   if (& $runPart 'refusal-foundation') {
   $refusalFoundationTimer=Start-DispatchCase 'refusal-foundation' 'refusal-foundation'
   try {
+  Test-RunningWatchdogSpecPublication
   Invoke-FleetLauncherOrderingControls
   # --- direct ownership validator: no launcher, provider, or live runtime -----
   function New-OwnershipFixture(

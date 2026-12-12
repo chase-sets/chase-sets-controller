@@ -1281,6 +1281,7 @@ Write-Output "dispatch-lane: watchdog watch path $watchHint"
 $reviewIsolationRoot = $null
 $launchPromptFile = $null
 $childExitCode = $null
+$observedChildExitCode = $null
 $launchId = $null
 $ownershipRecordPath = $null
 $ownershipRecord = $null
@@ -1314,7 +1315,24 @@ function Write-WatchdogSpec([string]$State, $ChildPid = $null, $ChildStart = $nu
     $spec.interruptedIntegration = $integrationResume | ConvertTo-Json -Depth 12 -Compress
   }
   $temporary="$watchdogSpecPath.$([guid]::NewGuid().ToString('N')).tmp"
-  try{[IO.File]::WriteAllText($temporary,($spec|ConvertTo-Json -Compress -Depth 4),[Text.UTF8Encoding]::new($false));[IO.File]::Move($temporary,$watchdogSpecPath,$true)}finally{Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue}
+  try {
+    [IO.File]::WriteAllText($temporary,($spec|ConvertTo-Json -Compress -Depth 4),[Text.UTF8Encoding]::new($false))
+    $delays = @(50,100,200)
+    for ($attempt = 0; ; $attempt++) {
+      try {
+        [IO.File]::Move($temporary,$watchdogSpecPath,$true)
+        break
+      } catch {
+        # On Windows, readers without delete sharing can cause either
+        # ERROR_SHARING_VIOLATION or ERROR_ACCESS_DENIED on replacement.
+        if ($State -ceq 'launching' -or $attempt -ge $delays.Count -or
+            $_.Exception.GetBaseException().HResult -cnotin @(0x80070020,0x80070005)) { throw }
+        [Threading.Thread]::Sleep($delays[$attempt])
+      }
+    }
+  } finally {
+    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+  }
 }
 try {
   if ($integrationTarget) {
@@ -1563,8 +1581,16 @@ try {
     if (Test-DispatchOwnershipRecordExact $publishedRecord $ownershipRecord) {
       Write-DispatchOwnershipRecord $ownershipRecordPath $startedRecord
       $ownershipRecord = $startedRecord
-      Write-WatchdogSpec 'running' $process.Id $startedRecord.childStartIdentity
-      if ($StartAcknowledgementPath) {
+      $runningSpecPublished = $false
+      try {
+        Write-WatchdogSpec 'running' $process.Id $startedRecord.childStartIdentity
+        $runningSpecPublished = $true
+      } catch {
+        # The exact child is already owned. Do not acknowledge an incomplete
+        # publication or abandon its declaration, wait, and terminal accounting.
+        Write-Warning "WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=running launch=$launchId" -WarningAction Continue
+      }
+      if ($runningSpecPublished -and $StartAcknowledgementPath) {
         $acknowledgement = [ordered]@{
           schemaVersion='dispatch-start-ack/v1';requestIdentity=$StartRequestIdentity;label=$Label
           launchId=$launchId;ownershipRecordPath=[IO.Path]::GetFullPath($ownershipRecordPath)
@@ -1619,8 +1645,11 @@ try {
   }
   $process.WaitForExit()
   $childExitCode = $process.ExitCode
+  $observedChildExitCode = $childExitCode
   try {
     Write-WatchdogSpec 'exited' $process.Id $startedRecord.childStartIdentity $childExitCode
+  } catch {
+    Write-Warning "WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited launch=$launchId" -WarningAction Continue
   } finally {
     if ($agentPoolsWork) {
       try { Complete-AgentPoolsLaneWork $agentPoolsWork }
@@ -1721,7 +1750,10 @@ try {
       }
     }
   }
-  if ($integrationResume -and $process -and $startedRecord.childStartIdentity) { Write-WatchdogSpec 'exited' $startedRecord.childPid $startedRecord.childStartIdentity $childExitCode }
+  if ($integrationResume -and $null -ne $observedChildExitCode -and $childExitCode -ne $observedChildExitCode -and $startedRecord.childStartIdentity) {
+    try { Write-WatchdogSpec 'exited' $startedRecord.childPid $startedRecord.childStartIdentity $childExitCode }
+    catch { Write-Warning "WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited launch=$launchId" -WarningAction Continue }
+  }
 }
 
 exit $childExitCode

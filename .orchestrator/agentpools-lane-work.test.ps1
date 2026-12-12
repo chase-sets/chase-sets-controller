@@ -31,7 +31,7 @@ function Invoke-WebRequest {
   $request = ConvertFrom-Json -InputObject $Body -AsHashtable
   if ($script:lifecycleProcess) {
     if ($request.ended) {
-      Assert-LaneWork ($script:lifecycleProcess.exited -and $script:lifecycleProcess.receipt) 'terminal transport follows verified wait and terminal watchdog receipt'
+      Assert-LaneWork ($script:lifecycleProcess.exited -and $script:lifecycleProcess.terminalAttempted) 'terminal transport follows verified wait and exact terminal watchdog publication attempt'
     } else {
       Assert-LaneWork (-not $script:lifecycleProcess.exited) 'start and root reconciliation precede child exit'
     }
@@ -203,6 +203,13 @@ try {
     $n.Clauses[0].Item2.Extent.Text.Contains('Start-AgentPoolsLaneWork') -and
     $n.Clauses[0].Item1.Extent.Text.Contains('$ownershipRecord.state')}, $true)
   Assert-LaneWork ($null -ne $startHook) 'canonical launcher contains a verified start hook'
+  $runningHook = $ast.Find({param($n) $n -is [Management.Automation.Language.TryStatementAst] -and
+    $n.Body.Extent.Text.Contains("Write-WatchdogSpec 'running'") -and
+    $n.CatchClauses.Count -and $n.CatchClauses[0].Extent.Text.Contains('WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=running')}, $true)
+  $ackHook = $ast.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and
+    $n.Clauses[0].Item1.Extent.Text -ceq '$runningSpecPublished -and $StartAcknowledgementPath'}, $true)
+  Assert-LaneWork ($runningHook -and $ackHook -and $runningHook.Parent -eq $ackHook.Parent -and
+    $runningHook.Extent.StartOffset -lt $startHook.Extent.StartOffset) 'successful running publication gates acknowledgement, not the later owner-bound start hook'
   $terminalHook = $ast.Find({param($n) $n -is [Management.Automation.Language.TryStatementAst] -and
     $n.Body.Extent.Text.Contains("Write-WatchdogSpec 'exited'") -and
     $n.Finally -and $n.Finally.Extent.Text.Contains('Complete-AgentPoolsLaneWork')}, $true)
@@ -216,6 +223,7 @@ try {
   foreach ($name in 'agentpools-lane-work.ps1','agentpools-endpoint.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root
   }
+  $lifecycle = "$($runningHook.Extent.Text)`n$lifecycle"
   [IO.File]::WriteAllText($fixture, $lifecycle)
   [IO.File]::WriteAllText($startOnly, $startHook.Extent.Text)
   [IO.File]::WriteAllText($mutant, $lifecycle.Replace($guard, '$true'))
@@ -231,8 +239,8 @@ try {
     $LongProductGate = $Variant.verifier
     $launchId=$id; $ReviewTarget=if ($Variant.product) { 'product' } else { 'controller' }; $LaneRole='review'
     $Harness='codex'; $Model='gpt-6.2-sol'; $Effort='high'; $Row=11; $Label=$ownershipRecord.label; $stdoutPath=$path; $runtimeRoot=$root
-    $agentPoolsWork=$null; $startedRecord=$ownershipRecord
-    $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
+    $agentPoolsWork=$null; $startedRecord=$ownershipRecord; $runningSpecPublished=$false
+    $process = [pscustomobject]@{Id=42;ExitCode=17;exited=$false;receipt=$false;terminalAttempted=$false;waited=0;path=$path;record=$codex+"`n";lateRoot=$Variant.lateRoot}
     $process | Add-Member ScriptMethod WaitForExit {
       if ($args.Count -eq 0) { $this.exited=$true; return }
       $this.waited += $args[0]
@@ -240,18 +248,30 @@ try {
       return $this.waited -gt 120000
     }
     function Write-WatchdogSpec($Status,$PidValue,$Identity,$Code) {
-      $process.receipt = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq 42 -and $Identity -ceq $ownershipRecord.childStartIdentity -and $Code -eq 17
+      if ($Status -ceq 'running') {
+        if ($Variant.failRunningSpec) { throw 'synthetic running publication refusal' }
+        return
+      }
+      $process.terminalAttempted = $process.exited -and $Status -ceq 'exited' -and $PidValue -eq 42 -and $Identity -ceq $ownershipRecord.childStartIdentity -and $Code -eq 17
+      if ($Variant.failTerminalSpec) { throw 'synthetic terminal publication refusal' }
+      $process.receipt = $process.terminalAttempted
     }
     $script:requests.Clear()
     [IO.File]::Delete($proofPath)
     Set-RootRecord $(if ($Variant.lateRoot) { $codex } else { $codex+"`n" })
     if ($Variant.failStart) { $script:fail.Enqueue($true) }
+    if ($Variant.failEnd) { $script:endFailures = 2 }
     $script:lifecycleProcess=$process
     try { $messages = @(. $Script 3>&1) }
-    finally { $script:lifecycleProcess=$null }
+    finally { $script:lifecycleProcess=$null; $script:endFailures = 0 }
     $hookFailure = [bool]($messages -match 'declaration observation failed|terminal declaration failed')
     Assert-LaneWork ($hookFailure -eq ($Script -ceq $mutant -and $Variant.state -cne 'started')) "isolated lifecycle must not swallow an unexpected hook error: $messages"
-    if ($Script -cne $startOnly) { Assert-LaneWork ($process.receipt) 'canonical terminal seam runs after foreground wait with the exact child exit code' }
+    if ($Script -cne $startOnly) {
+      Assert-LaneWork ($process.terminalAttempted -and $childExitCode -eq 17 -and $process.receipt -eq (-not $Variant.failTerminalSpec)) 'canonical terminal seam runs after foreground wait with the exact child exit code and no fabricated receipt'
+      Assert-LaneWork ($runningSpecPublished -eq (-not $Variant.failRunningSpec) -and
+        [bool]($messages -match 'WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=running') -eq [bool]$Variant.failRunningSpec -and
+        [bool]($messages -match 'WATCHDOG_SPEC_PUBLICATION_DEGRADED: state=exited') -eq [bool]$Variant.failTerminalSpec) 'spec refusal retains bounded degradation and does not authorize an ACK'
+    }
   }
 
   foreach ($case in @(@{}, @{failStart=$true}, @{lateRoot=$true}, @{product=$true;lateRoot=$true})) {
@@ -264,6 +284,17 @@ try {
     Assert-LaneWork (@($script:requests | Where-Object { -not $_.ended -and ($_.row -isnot [string] -or $_.row -cne '11' -or $_.label -cne 'test-lane') }).Count -eq 0) 'launcher start and reconciliation send the selected row and exact label'
     $expectedProject = if ($case.product) { 'chase-sets' } else { 'chase-sets-controller' }
     Assert-LaneWork ($script:requests[$count-2].project -ceq $expectedProject) 'launcher project survives metadata reconciliation'
+  }
+  foreach ($failEnd in @($false,$true)) {
+    Invoke-LifecycleFixture @{state='started';lateRoot=$true;failStart=$true;failRunningSpec=$true;failTerminalSpec=$true;failEnd=$failEnd}
+    $expectedCount = if ($failEnd) { 5 } else { 4 }
+    Assert-LaneWork ($script:requests.Count -eq $expectedCount -and -not $script:requests[0].Contains('rootSid') -and
+      -not $script:requests[1].Contains('rootSid') -and -not $script:requests[2].ended -and $script:requests[2].rootSid -ceq $sid -and
+      @($script:requests | Where-Object id -CNE $id).Count -eq 0 -and
+      @($script:requests | Where-Object ended).Count -eq ($expectedCount-3)) "degraded lifecycle attempts start, links only observed root, then ends or retries terminal under the same ID (expected=$expectedCount, observed=$($script:requests.Count))"
+    $receipt = Get-AgentPoolsEndReceipt $root (New-LifecycleOwner 'started') 'codex' 'gpt-6.2-sol' 'high' $path
+    $expectedReceipt = if ($failEnd) { Get-AgentPoolsEndReceiptLine $receipt.binding 'chase-sets-controller' } else { '' }
+    Assert-LaneWork ([IO.File]::ReadAllText($proofPath) -ceq $expectedReceipt) 'failed terminal transport after degraded spec retains exact pending receipt, accepted transport clears it'
   }
   foreach ($variant in @(
     @{state='launching';fake=$false;verifier=$false},
