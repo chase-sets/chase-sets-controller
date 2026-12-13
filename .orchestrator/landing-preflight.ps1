@@ -1321,9 +1321,11 @@ function Get-PlatformDeployObservation {
     $previousRunId = $runId
   }
 
+  $failureConclusions = @("failure", "timed_out", "startup_failure", "action_required")
   foreach ($run in $runs) {
     $runId = [long]$run.databaseId
     $inFlight = $run.status -cne "completed"
+    $workflowFailed = $run.conclusion -cin $failureConclusions
 
     $jobsResult = Invoke-ExternalProcess $GhCommand @(
       "api",
@@ -1368,6 +1370,9 @@ function Get-PlatformDeployObservation {
       return New-IncompleteDeployObservation "STAGING_JOB_AMBIGUOUS" @($nonAuthority) $runId
     }
     if ($stagingJobs.Count -eq 0) {
+      if ($jobs.Count -eq 0 -and $workflowFailed) {
+        return New-IncompleteDeployObservation "STAGING_JOB_UNOBSERVABLE" @($nonAuthority) $runId
+      }
       if ($jobs.Count -gt 0 -and
           [string]$run.status -ceq "completed" -and
           [string]$run.conclusion -cne "cancelled") {
@@ -1395,7 +1400,18 @@ function Get-PlatformDeployObservation {
     }
     $jobId = [long]$staging.id
     $steps = @($staging.steps)
-    if ($steps.Count -eq 0) {
+    # A finished workflow cannot still be executing staging. An empty step
+    # list also cannot erase a terminal failure or prove a successful deploy.
+    $stagingFailed = $staging.status -ceq "completed" -and $staging.conclusion -cin $failureConclusions
+    if (-not $inFlight -and $staging.status -ceq "in_progress") {
+      return New-IncompleteDeployObservation "STAGING_JOB_INVALID" @($nonAuthority) $runId
+    }
+    if ($steps.Count -eq 0 -and -not $stagingFailed) {
+      $queued = $staging.status -ceq "queued" -and [string]::IsNullOrEmpty($staging.conclusion)
+      $notStarted = $staging.status -ceq "completed" -and $staging.conclusion -cin @("skipped", "cancelled")
+      if ($workflowFailed -or (-not $inFlight -and -not ($queued -or $notStarted))) {
+        return New-IncompleteDeployObservation "STAGING_JOB_INVALID" @($nonAuthority) $runId
+      }
       $nonAuthority.Add([pscustomobject][ordered]@{
           runId = $runId
           jobId = $jobId
@@ -4577,6 +4593,12 @@ function Test-DirectLandingAuthorityComplete($Observation, $Review) {
   if ($ControllerCandidate -or $null -eq $Observation -or $Observation.complete -ne $true -or
       $null -eq $Observation.pr) { return $false }
   $pull = $Observation.pr
+  # Falling back to completed health is safe for ordinary preflight, but
+  # unreadable intervening jobs cannot authorize a direct repair on either read.
+  if ($Observation.deploy.nonAuthority.reason -ccontains 'RUN_IN_FLIGHT_JOBS_UNAVAILABLE' -and
+      -not (Test-DeployScopeExemption $Observation.deploy $Observation.changeScope ([string]$pull.head))) {
+    return $false
+  }
   if (-not (Test-WholeNumber $pull.number 1) -or [int]$pull.number -ne $Pr -or
       [string]$pull.id -cnotmatch '^[A-Za-z0-9_=-]+$' -or
       [string]$pull.head -cnotmatch '^[a-f0-9]{40}$' -or

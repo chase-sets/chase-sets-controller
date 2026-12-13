@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "suite-parts.ps1")
 Assert-SuiteSelection $Part @('candidate','exact-head','executed-red','focused-mutants') $PSBoundParameters @('SuiteResultOut')
-$expectedLandingPreflightBlob = "8e47e3ccaf7636a9556a834ff771dda487d72115"
+$expectedLandingPreflightBlob = "8d74049963cc7e263f372f51fe0b81482bcceace"
 $controller = [IO.Path]::GetFullPath($ControllerRoot)
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("issue-6254-guard-evidence-" + [guid]::NewGuid().ToString("N"))
 $cloneRoot = Join-Path $testRoot "controller"
@@ -107,7 +107,7 @@ $mutations = @(
   [ordered]@{
     guardId = "LP-ZERO-STEPS"
     mutantId = "zero-steps"
-    find = 'if ($steps.Count -eq 0) {'
+    find = 'if ($steps.Count -eq 0 -and -not $stagingFailed) {'
     replace = 'if ($false) {'
   },
   [ordered]@{

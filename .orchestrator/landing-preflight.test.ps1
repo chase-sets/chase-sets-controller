@@ -250,13 +250,17 @@ function Test-DeployRunAuthority {
     if ($Arguments[1] -notmatch '/actions/runs/(\d+)/jobs\?') { throw 'Unexpected deploy request' }
     $id = $Matches[1]
     $queries.Add($id)
-    if ($id -eq '33') { return @{ exitCode = 1; stdout = '' } }
+    if ($id -eq '33' -and -not $jobsById.ContainsKey($id)) { return @{ exitCode = 1; stdout = '' } }
     return @{ exitCode = 0; stdout = ConvertTo-Json -InputObject $jobsById[$id] -Depth 10 }
   }
 
-  # The direct repair path already qualifies a fully reviewed product head on
-  # completed red. A pending run must neither confer nor remove that authority.
-  foreach ($runList in @(@($red, $green), @($pending, $red, $green))) {
+  # A measured pending run is different from one whose jobs could not be read.
+  foreach ($case in @('completed', 'unavailable', 'empty', 'queued')) {
+    $runList = @($red, $green)
+    if ($case -cne 'completed') { $runList = @($pending, $red, $green) }
+    if ($case -ceq 'empty') { $jobsById['33'] = @{ total_count = 0; jobs = @() } }
+    if ($case -ceq 'queued') { $jobsById['33'] = New-SyntheticStagingJobs 330 'queued' $null 0 }
+    $expectedQueries = if ($case -ceq 'completed') { '22' } else { '33,22' }
     $queries.Clear()
     $observation.deploy = Get-PlatformDeployObservation
     $observation.complete = $observation.deploy.complete
@@ -265,12 +269,48 @@ function Test-DeployRunAuthority {
       $decision = Test-PreflightObservation $observation $review
       $direct = Test-DirectLandingAuthorityComplete $observation $review
       Assert-True ($decision.status -ceq 'refused' -and $decision.reason -ceq 'DEPLOY_UNHEALTHY' -and
-        $direct -and $observation.deploy.runId -eq 22 -and $queries -cnotcontains '11') `
-        "$scope runs=$($runList.Count) completed red: $($decision.status)/$($decision.reason) direct=$direct queries=$queries"
+        $direct -eq ($case -cne 'unavailable') -and $observation.deploy.runId -eq 22 -and
+        ($queries -join ',') -ceq $expectedQueries) `
+        "$scope $case completed red: $($decision.status)/$($decision.reason) direct=$direct queries=$queries"
       $ControllerCandidate = $true
       Assert-True (-not (Test-DirectLandingAuthorityComplete $observation $review)) 'controller candidates never qualify for direct repair'
       $ControllerCandidate = $false
       Assert-True (-not (Test-DirectLandingAuthorityComplete $observation $null)) 'in-flight rows cannot authorize an unreviewed head'
+    }
+    $observation.changeScope = New-SyntheticChangeScope 'non-deployable'
+    Assert-True ((Test-PreflightObservation $observation $review).status -ceq 'eligible') `
+      "$case completed red must preserve the exact-head non-deployable exemption"
+    $jobsById.Remove('33')
+  }
+
+  $observation.changeScope = New-SyntheticChangeScope 'deployable'
+  foreach ($case in @(
+      @{ workflow = 'failure'; staging = 'in_progress'; conclusion = $null; steps = 1 },
+      @{ workflow = 'cancelled'; staging = 'in_progress'; conclusion = $null; steps = 1 },
+      @{ workflow = 'failure'; staging = 'absent'; steps = 0 },
+      @{ workflow = 'failure'; staging = 'completed'; conclusion = 'success'; steps = 0 },
+      @{ workflow = 'failure'; staging = 'completed'; conclusion = 'failure'; steps = 0 },
+      @{ workflow = 'success'; staging = 'completed'; conclusion = 'failure'; steps = 0 }
+    )) {
+    $runList = Copy-TestValue @($red, $green)
+    $runList[0].conclusion = $case.workflow
+    $jobsById['22'] = if ($case.staging -ceq 'absent') { @{ total_count = 0; jobs = @() } }
+      else { New-SyntheticStagingJobs 220 $case.staging $case.conclusion $case.steps }
+    $queries.Clear()
+    $observation.deploy = Get-PlatformDeployObservation
+    $observation.complete = $observation.deploy.complete
+    $observation['reason'] = $observation.deploy.reason
+    $decision = Test-PreflightObservation $observation $review
+    $label = "completed $($case.workflow) with $($case.staging)/$($case.conclusion) staging steps=$($case.steps)"
+    Assert-True ($decision.status -cne 'eligible' -and ($queries -join ',') -ceq '22') `
+      "${label}: $($decision.reason) run=$($observation.deploy.runId) queries=$queries"
+    if ($case.conclusion -cne 'failure') {
+      Assert-True ($decision.reason -ceq 'DEPLOY_AUTHORITY_UNREADABLE' -and
+        $observation.deploy.unobservableRunId -eq 22 -and -not (Test-DirectLandingAuthorityComplete $observation $review)) `
+        "$label must be unreadable"
+    } else {
+      Assert-True ($decision.reason -ceq 'DEPLOY_UNHEALTHY' -and $observation.deploy.runId -eq 22) `
+        "$label must retain the completed failure"
     }
   }
 
